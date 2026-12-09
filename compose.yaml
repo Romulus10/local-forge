@@ -1,6 +1,6 @@
 services:
   llama-cpp:
-    image: ghcr.io/ggerganov/llama.cpp:server
+    image: ghcr.io/ggml-org/llama.cpp:full
     container_name: local-forge-llm
     restart: unless-stopped
     volumes:
@@ -8,6 +8,7 @@ services:
     ports:
       - "8080:8080"
     command:
+      - "--server"
       - "-m"
       - "/models/${LLAMA_MODEL_FILE:-qwen3.5-9b-q3_k_m.gguf}"
       - "--host"

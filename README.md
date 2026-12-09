@@ -22,6 +22,6 @@ A local-only, self-improving coding agent system built to run in **Podman** cont
 
 ## Architecture
 
-- **`llama-cpp`**: CPU-only `llama.cpp` server (`--parallel 1` to serialize inference cleanly).
+- **`llama-cpp`**: `ghcr.io/ggml-org/llama.cpp:full` (`--server --parallel 1` with `q8_0` KV cache to serialize CPU inference cleanly while keeping conversion/quantize/bench tools available).
 - **`backend`**: FastAPI + SQLite (FTS5 for episodic memory & skills) + ReAct coding agent loop + background Kanban worker.
 - **`frontend`**: React + Vite + TypeScript UI served via Nginx, proxying `/api` and `/ws` to `backend`.
