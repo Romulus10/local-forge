@@ -15,7 +15,7 @@ DISCOVERY_TOOLS: list[dict[str, Any]] = [
 ]
 
 
-def _list_project_paths(root: Path, limit: int = 80) -> list[str]:
+def _list_project_paths(root: Path, limit: int = 300) -> list[str]:
     ignore = {".git", "node_modules", "__pycache__", "dist", ".venv", "venv"}
     paths: list[str] = []
     for p in sorted(root.rglob("*")):
@@ -87,7 +87,8 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
 
     system_msg = (
         f"You are Local Forge's Discovery & Planning Architect for project '{proj['name']}'.\n"
-        "You have READ-ONLY tools (list_files, read_file, search_code) to inspect the codebase.\n"
+        "You have READ-ONLY tools (list_files [use recursive=true or a subdirectory path], read_file, search_code) to inspect the codebase.\n"
+        "The workspace file list below is the full recursive tree (may be truncated); never guess from top-level names alone - read the relevant files.\n"
         "Inspect only the key files needed to understand the task, then produce a concise, concrete implementation plan "
         "covering: 1) Relevant Files & Current Behavior, 2) Step-by-Step Implementation Plan, and 3) Verification Commands."
     )

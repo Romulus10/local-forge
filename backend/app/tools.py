@@ -1,3 +1,4 @@
+import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -9,11 +10,12 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "list_files",
-            "description": "List files and directories inside the project workspace.",
+            "description": "List files and directories in the workspace. Set recursive=true to list the whole tree below path (skips .git, node_modules, etc.). Use path to drill into a subdirectory.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Relative path (default '.')"}
+                    "path": {"type": "string", "description": "Relative path (default '.')"},
+                    "recursive": {"type": "boolean", "description": "List all files in subdirectories too (default false)"},
                 },
             },
         },
@@ -150,6 +152,23 @@ def execute_tool(
             if not target.exists():
                 return f"Error: path does not exist: {args.get('path', '.')}"
             items = []
+            skip = {"node_modules", "__pycache__", "dist", "build", ".venv", "venv", ".git"}
+            rec = args.get("recursive")
+            if isinstance(rec, str):
+                rec = rec.strip().lower() == "true"
+            if not target.is_dir():
+                return f"{args.get('path', '.')} (file)"
+            if rec:
+                for dp, dns, fns in os.walk(target):
+                    dns[:] = sorted(d for d in dns if d not in skip and not d.startswith("."))
+                    for fn in sorted(fns):
+                        if fn.startswith(".") and fn != ".env.example":
+                            continue
+                        items.append(str((Path(dp) / fn).relative_to(target)))
+                    if len(items) > 400:
+                        break
+                extra = "\n...(truncated; list a subdirectory)" if len(items) > 400 else ""
+                return "\n".join(items[:400]) + extra if items else "(empty directory)"
             for p in sorted(target.iterdir()):
                 if p.name.startswith(".") and p.name not in {".env.example"}:
                     continue
