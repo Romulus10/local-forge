@@ -47,15 +47,23 @@ def _parse_fallback_tool_call(text: str) -> tuple[str, dict[str, Any]] | None:
     return None
 
 
-def _log_card_message(project_id: int, card_id: int, role: str, content: str) -> None:
+def _log_card_message(project_id: int, card_id: int, role: str, content: str) -> dict[str, Any]:
     with get_conn() as conn:
-        conn.execute(
+        cur = conn.execute(
             """
             INSERT INTO messages (project_id, card_id, role, content, created_at)
             VALUES (?, ?, ?, ?, ?)
             """,
             (project_id, card_id, role, content, utc_now()),
         )
+        row = conn.execute("SELECT * FROM messages WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return dict(row)
+
+
+async def _emit_card_message(project_id: int, card_id: int, role: str, content: str) -> None:
+    msg = _log_card_message(project_id, card_id, role, content)
+    from .agent import emit
+    await emit({"type": "message", "data": msg})
 
 
 def _memory_block(project_id: int, query: str) -> str:
@@ -116,6 +124,7 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
         {"role": "system", "content": system_msg},
         {"role": "user", "content": user_msg},
     ]
+    await _emit_card_message(project_id, card_id, "user", f"[Triage Prompt]\n{user_msg[:1500]}")
 
     plan_text = ""
     # Bounded 4-step discovery loop so CPU stays snappy
@@ -141,6 +150,9 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
             plan_text = _clean_plan_text(content)
             break
 
+        if content.strip():
+            await _emit_card_message(project_id, card_id, "assistant", content.strip()[:1500])
+
         llm_messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
         for tc in tool_calls:
             fn_name = tc["function"]["name"]
@@ -153,7 +165,7 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
                 except Exception:
                     args = {}
                 result = await asyncio.to_thread(execute_tool, project_path, fn_name, args)
-                _log_card_message(project_id, card_id, "tool", f"[triage:{fn_name}] {result[:1200]}")
+                await _emit_card_message(project_id, card_id, "tool", f"[triage:{fn_name}] {result[:1200]}")
 
             llm_messages.append({
                 "role": "tool",
@@ -199,7 +211,7 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
         )
         updated_card = dict(conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone())
 
-    _log_card_message(project_id, card_id, "assistant", f"Triage Discovery & Plan completed:\n\n{plan_text}")
+    await _emit_card_message(project_id, card_id, "assistant", f"Triage Discovery & Plan completed:\n\n{plan_text}")
     create_inbox_item(
         project_id=project_id,
         card_id=card_id,
