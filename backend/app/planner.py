@@ -107,8 +107,10 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
 
     system_msg = (
         f"You are Local Forge's Discovery & Planning Architect for project '{proj['name']}'.\n"
-        "You have READ-ONLY tools (list_files [use recursive=true or a subdirectory path], read_file, search_code) to inspect the codebase.\n"
-        "The workspace file list below is the full recursive tree (may be truncated); never guess from top-level names alone - read the relevant files.\n"
+        "You have READ-ONLY tools (search_code, list_files, read_file) to inspect the codebase.\n"
+        "Prefer search_code to find where symbols, routes, or features live across the repo. "
+        "list_files only shows one directory at a time—pass a subdirectory path (e.g. 'src/components') to drill down when needed. "
+        "Never guess from top-level names alone; read the relevant files.\n"
         "Inspect only the key files needed to understand the task, then produce a concise, concrete implementation plan "
         "covering: 1) Relevant Files & Current Behavior, 2) Step-by-Step Implementation Plan, and 3) Verification Commands."
     )
