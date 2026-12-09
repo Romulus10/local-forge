@@ -390,10 +390,10 @@ def get_work_queue() -> dict[str, Any]:
             for r in rows:
                 if _current_job and _current_job["card_id"] == r["id"]:
                     continue
+                if (r["id"], status) in _failed_cards:
+                    continue
                 pending.append({"card_id": r["id"], "project_id": r["project_id"], "title": r["title"],
                                 "stage": status, "stage_label": label, "priority": r["priority"]})
-        if _current_job:
-            row = conn.execute("SELECT status FROM cards WHERE id = ?", (_current_job["card_id"],)).fetchone()
     for n, item in enumerate(pending, 1):
         item["position"] = n
     return {"current": _current_job, "pending": pending, "llm": get_queue_stats()}
@@ -493,14 +493,19 @@ async def kanban_worker_loop() -> None:
         except Exception as exc:
             if _current_job:
                 _failed_cards.add((_current_job["card_id"], _current_job["stage"]))
-                if _current_job["stage"] == "ready":
-                    # don't leave the card stranded in 'in_progress'
-                    with get_conn() as conn:
-                        conn.execute("UPDATE cards SET status = 'on_deck', updated_at = ? WHERE id = ? AND status = 'in_progress'",
-                                     (utc_now(), _current_job["card_id"]))
-                    create_inbox_item(_current_job["project_id"], _current_job["card_id"], "blocker",
-                                      f"Execution failed: {_current_job['title']}", f"Moved back to On Deck. Error: {exc}")
-                    await emit({"type": "card_updated", "data": {"id": _current_job["card_id"], "status": "on_deck"}})
+                with get_conn() as conn:
+                    conn.execute(
+                        "UPDATE cards SET status = 'on_deck', updated_at = ? WHERE id = ? AND status IN ('triage', 'breakdown', 'ready', 'in_progress')",
+                        (utc_now(), _current_job["card_id"]),
+                    )
+                create_inbox_item(
+                    _current_job["project_id"],
+                    _current_job["card_id"],
+                    "blocker",
+                    f"{_current_job['stage_label']} failed: {_current_job['title']}",
+                    f"Moved back to On Deck. Error: {exc}",
+                )
+                await emit({"type": "card_updated", "data": {"id": _current_job["card_id"], "status": "on_deck"}})
             _current_job = None
             await emit({"type": "error", "data": str(exc)})
             await emit({"type": "queue_updated", "data": {}})
