@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import QueueBar from "./components/QueueBar";
 import { Bot, Brain, ChevronLeft, ChevronRight, Eye, FolderGit2, GitBranch, Inbox, Kanban, MessageSquare, Network, Plus, Send, Sparkles, Trash2 } from "lucide-react";
 import { api } from "./api";
 import { GitSettingsModal } from "./components/GitSettingsModal";
@@ -23,6 +24,7 @@ export default function App() {
   const [activeProject, setActiveProject] = useState<Project | null>(null);
   const [chatCollapsed, setChatCollapsed] = useState<boolean>(() => localStorage.getItem("chatCollapsed") === "1");
   const toggleChat = () => setChatCollapsed((c) => { localStorage.setItem("chatCollapsed", c ? "0" : "1"); return !c; });
+  const [queueKey, setQueueKey] = useState(0);
   const [cards, setCards] = useState<Card[]>([]);
   const [selectedCardId, setSelectedCardId] = useState<number | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
@@ -91,6 +93,8 @@ export default function App() {
       } else if (event.type === "learning_saved" && activeProject) {
         api.listMemories(activeProject.id).then(setMemories);
         api.listSkills().then(setSkills);
+      } else if (event.type === "queue_updated") {
+        setQueueKey((k) => k + 1);
       } else if (event.type === "agent_status") {
         setBusy(Boolean(event.data?.busy));
       }
@@ -248,6 +252,8 @@ export default function App() {
             </button>
           </div>
         </header>
+
+        <QueueBar refreshKey={queueKey} onJumpToCard={(pid, cid) => { const pr = projects.find((x) => x.id === pid); if (pr) setActiveProject(pr); setSelectedCardId(cid); setTab("workspace"); setMobileTab("kanban"); }} />
 
         {/* Mobile Projects View */}
         {mobileTab === "projects" && (

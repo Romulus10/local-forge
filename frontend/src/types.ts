@@ -126,3 +126,18 @@ export interface InboxItem {
   archived: number;
   created_at: string;
 }
+
+export interface QueueJob {
+  card_id: number;
+  project_id: number;
+  title: string;
+  stage: string;
+  stage_label: string;
+  started_at?: string;
+}
+
+export interface WorkQueue {
+  current: QueueJob | null;
+  pending: (QueueJob & { position: number; priority: number })[];
+  llm: { queued: number; in_flight: boolean };
+}

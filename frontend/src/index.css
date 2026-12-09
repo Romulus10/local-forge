@@ -176,3 +176,11 @@ input:focus, textarea:focus, select:focus {
     border-bottom: 1px solid var(--border);
   }
 }
+
+.queue-bar { border-bottom: 1px solid var(--border); background: var(--panel); font-size: 12px; }
+.queue-head { display: flex; align-items: center; gap: 8px; padding: 6px 12px; cursor: pointer; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.queue-lane { display: flex; gap: 8px; padding: 4px 12px 8px; overflow-x: auto; }
+.queue-chip { flex: 0 0 auto; max-width: 220px; padding: 4px 8px; border: 1px solid var(--border); border-left-width: 3px; border-radius: 4px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.queue-chip.active { background: rgba(80, 200, 220, 0.08); }
+.pulse { animation: qpulse 1.2s ease-in-out infinite; }
+@keyframes qpulse { 50% { opacity: 0.35; } }

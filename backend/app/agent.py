@@ -351,76 +351,91 @@ async def execute_kanban_card(card: Any) -> None:
         await emit({"type": "inbox_updated", "data": epic_item})
 
 
+_STAGE_ORDER = [("triage", "Discovery & Planning"), ("breakdown", "Breakdown"), ("ready", "Execution")]
+_current_job: dict[str, Any] | None = None
+_failed_cards: set[tuple[int, str]] = set()  # skipped until restart so one bad ticket cannot block the queue
+
+
+def get_work_queue() -> dict[str, Any]:
+    """Single-file ticket queue: one active job, everything else waits in order."""
+    from .llm import get_queue_stats
+    pending: list[dict[str, Any]] = []
+    with get_conn() as conn:
+        for status, label in _STAGE_ORDER:
+            rows = conn.execute(
+                "SELECT id, project_id, title, priority FROM cards WHERE status = ? ORDER BY priority DESC, id ASC",
+                (status,),
+            ).fetchall()
+            for r in rows:
+                if _current_job and _current_job["card_id"] == r["id"]:
+                    continue
+                pending.append({"card_id": r["id"], "project_id": r["project_id"], "title": r["title"],
+                                "stage": status, "stage_label": label, "priority": r["priority"]})
+        if _current_job:
+            row = conn.execute("SELECT status FROM cards WHERE id = ?", (_current_job["card_id"],)).fetchone()
+    for n, item in enumerate(pending, 1):
+        item["position"] = n
+    return {"current": _current_job, "pending": pending, "llm": get_queue_stats()}
+
+
+async def _next_job() -> dict[str, Any] | None:
+    with get_conn() as conn:
+        for status, label in _STAGE_ORDER:
+            row = conn.execute(
+                "SELECT * FROM cards WHERE status = ? ORDER BY priority DESC, id ASC", (status,)
+            ).fetchall()
+            for row in rows:
+                if (row["id"], status) in _failed_cards:
+                    continue
+                return {"card": row, "stage": status, "stage_label": label}
+    return None
+
+
+async def _run_job(job: dict[str, Any]) -> None:
+    card = job["card"]
+    stage = job["stage"]
+    if stage == "triage":
+        enriched = await run_triage_discovery(card["id"])
+        if enriched:
+            await emit({"type": "card_updated", "data": enriched})
+            await emit({"type": "inbox_updated", "data": {"card_id": card["id"]}})
+    elif stage == "breakdown":
+        created = await decompose_breakdown_card(card["id"])
+        await emit({"type": "card_updated", "data": {"id": card["id"], "status": "on_deck"}})
+        if created:
+            await emit({"type": "inbox_updated", "data": {"card_id": card["id"]}})
+    else:
+        await execute_kanban_card(card)
+
+
 async def kanban_worker_loop() -> None:
-    global _kanban_running
+    """Process exactly ONE ticket at a time, in queue order (triage -> breakdown -> ready)."""
+    global _kanban_running, _current_job
     _kanban_running = True
     while _kanban_running:
+        worked = False
         try:
-            with get_conn() as conn:
-                triage_card = conn.execute(
-                    """
-                    SELECT * FROM cards
-                    WHERE status = 'triage'
-                    ORDER BY priority DESC, id ASC
-                    LIMIT 1
-                    """
-                ).fetchone()
-
-            if triage_card:
-                await emit({
-                    "type": "agent_status",
-                    "data": {"busy": True, "project_id": triage_card["project_id"], "card_id": triage_card["id"]},
-                })
+            job = await _next_job()
+            if job:
+                worked = True
+                card = job["card"]
+                _current_job = {
+                    "card_id": card["id"], "project_id": card["project_id"], "title": card["title"],
+                    "stage": job["stage"], "stage_label": job["stage_label"], "started_at": utc_now(),
+                }
+                await emit({"type": "agent_status", "data": {"busy": True, "project_id": card["project_id"], "card_id": card["id"]}})
+                await emit({"type": "queue_updated", "data": {}})
                 try:
-                    enriched = await run_triage_discovery(triage_card["id"])
-                    if enriched:
-                        await emit({"type": "card_updated", "data": enriched})
-                        await emit({"type": "inbox_updated", "data": {"card_id": triage_card["id"]}})
+                    await _run_job(job)
                 finally:
-                    await emit({
-                        "type": "agent_status",
-                        "data": {"busy": False, "project_id": triage_card["project_id"], "card_id": triage_card["id"]},
-                    })
-
-            with get_conn() as conn:
-                breakdown_card = conn.execute(
-                    """
-                    SELECT * FROM cards
-                    WHERE status = 'breakdown'
-                    ORDER BY priority DESC, id ASC
-                    LIMIT 1
-                    """
-                ).fetchone()
-
-            if breakdown_card:
-                await emit({
-                    "type": "agent_status",
-                    "data": {"busy": True, "project_id": breakdown_card["project_id"], "card_id": breakdown_card["id"]},
-                })
-                try:
-                    created_subtasks = await decompose_breakdown_card(breakdown_card["id"])
-                    await emit({"type": "card_updated", "data": {"id": breakdown_card["id"], "status": "on_deck"}})
-                    if created_subtasks:
-                        await emit({"type": "inbox_updated", "data": {"card_id": breakdown_card["id"]}})
-                finally:
-                    await emit({
-                        "type": "agent_status",
-                        "data": {"busy": False, "project_id": breakdown_card["project_id"], "card_id": breakdown_card["id"]},
-                    })
-
-            with get_conn() as conn:
-                ready_card = conn.execute(
-                    """
-                    SELECT * FROM cards
-                    WHERE status = 'ready'
-                    ORDER BY priority DESC, id ASC
-                    LIMIT 1
-                    """
-                ).fetchone()
-
-            if ready_card:
-                await execute_kanban_card(ready_card)
+                    _current_job = None
+                    await emit({"type": "agent_status", "data": {"busy": False, "project_id": card["project_id"], "card_id": card["id"]}})
+                    await emit({"type": "queue_updated", "data": {}})
         except Exception as exc:
+            if _current_job:
+                _failed_cards.add((_current_job["card_id"], _current_job["stage"]))
+            _current_job = None
             await emit({"type": "error", "data": str(exc)})
+            await emit({"type": "queue_updated", "data": {}})
 
-        await asyncio.sleep(3.0)
+        await asyncio.sleep(1.0 if worked else 3.0)

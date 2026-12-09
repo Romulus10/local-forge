@@ -31,6 +31,7 @@ vi.mock("./api", () => ({
     getMindMap: vi.fn(),
     annotateMindMapNode: vi.fn(),
     listInbox: vi.fn(),
+    getQueue: vi.fn().mockResolvedValue({ current: null, pending: [], llm: { queued: 0, in_flight: false } }),
     updateInboxItem: vi.fn(),
     markAllInboxRead: vi.fn(),
     deleteInboxItem: vi.fn(),

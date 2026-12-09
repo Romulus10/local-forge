@@ -9,7 +9,7 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from .agent import emit, kanban_worker_loop, register_listener, run_agent_turn, unregister_listener
+from .agent import get_work_queue, emit, kanban_worker_loop, register_listener, run_agent_turn, unregister_listener
 from .config import settings
 from .db import get_conn, init_db, sync_projects_from_disk, utc_now
 from .git_ops import (
@@ -488,6 +488,11 @@ class InboxCreateRequest(BaseModel):
 class InboxUpdateRequest(BaseModel):
     is_read: bool | None = None
     archived: bool | None = None
+
+
+@app.get("/api/queue")
+def get_queue() -> dict[str, Any]:
+    return get_work_queue()
 
 
 @app.get("/api/inbox")

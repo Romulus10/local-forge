@@ -1,4 +1,4 @@
-import {
+import { WorkQueue,
   Card,
   CardDiffResponse,
   CardStatus,
@@ -114,5 +114,6 @@ export const api = {
       method: "POST",
     });
   },
+  getQueue: () => req<WorkQueue>("/api/queue"),
   deleteInboxItem: (itemId: number) => req<{ ok: boolean }>(`/api/inbox/${itemId}`, { method: "DELETE" }),
 };

@@ -147,3 +147,19 @@ def test_mindmap_file_edit_diff_and_review(tmp_path: Path) -> None:
     cards = client.get("/api/projects/1/cards").json()
     parent_after = next(c for c in cards if c["id"] == card["id"])
     assert parent_after["status"] == "done"
+
+
+def test_work_queue_orders_single_file(tmp_path, monkeypatch):
+    from app import agent
+    from app.db import get_conn, utc_now, init_db
+    init_db()
+    now = utc_now()
+    with get_conn() as conn:
+        pid = conn.execute("INSERT INTO projects (name, path, created_at) VALUES ('q', ?, ?)", (str(tmp_path), now)).lastrowid
+        for t, st in [("a", "ready"), ("b", "triage"), ("c", "breakdown"), ("d", "backlog")]:
+            conn.execute("INSERT INTO cards (project_id, title, description, status, created_at, updated_at) VALUES (?,?,?,?,?,?)",
+                         (pid, t, "", st, now, now))
+    q = agent.get_work_queue()
+    assert q["current"] is None
+    assert [p["stage"] for p in q["pending"]] == ["triage", "breakdown", "ready"]
+    assert [p["position"] for p in q["pending"]] == [1, 2, 3]
