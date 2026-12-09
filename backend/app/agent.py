@@ -9,7 +9,7 @@ from .db import get_conn, utc_now
 from .git_ops import auto_commit_subtask, ensure_parent_worktree, get_root_card, resolve_card_workspace
 from .inbox import create_inbox_item
 from .llm import Priority, chat_completion
-from .memory import record_skill_outcome, reflect_and_learn, retrieve_context
+from .memory import add_memory, extract_existing_paths, record_skill_outcome, reflect_and_learn, retrieve_context
 from .planner import decompose_breakdown_card, run_triage_discovery
 from .tools import TOOL_DEFINITIONS, execute_tool
 
@@ -274,6 +274,7 @@ async def execute_kanban_card(card: Any) -> None:
     if m_verify and m_verify.group(1).strip():
         verify_cmd = m_verify.group(1).strip()
         verify_passed, v_res = await _run_deterministic_verify(project_id, card_id, verify_cmd)
+        first_fail = None if verify_passed else v_res
         if not verify_passed:
             fix_prompt = (
                 f"Deterministic verification failed (`{verify_cmd}`):\n{v_res[:1200]}\n\n"
@@ -281,7 +282,14 @@ async def execute_kanban_card(card: Any) -> None:
             )
             retry_transcript = await run_agent_turn(project_id, card_id, fix_prompt, used_skill_ids=used_skills)
             transcript += "\n" + retry_transcript
-            verify_passed, _ = await _run_deterministic_verify(project_id, card_id, verify_cmd)
+            verify_passed, v_res2 = await _run_deterministic_verify(project_id, card_id, verify_cmd)
+            try:  # learn from the failure (zero LLM): what broke, and whether the retry fixed it
+                paths = extract_existing_paths(first_fail or "", wt_path)
+                outcome = "then fixed on retry" if verify_passed else "and was NOT fixed on retry"
+                add_memory(project_id, f"Verify `{verify_cmd}` failed ({outcome}) while doing '{card['title']}'. "
+                           f"Output tail: {(first_fail or '')[-300:]}", "verify,failure,gotcha", card_id, paths, wt_path)
+            except Exception:
+                pass
 
     # Auto-commit completed subtask changes onto the parent worktree branch
     commit_sha = await asyncio.to_thread(auto_commit_subtask, card_id, card["title"])

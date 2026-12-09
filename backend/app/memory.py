@@ -1,5 +1,7 @@
+import hashlib
 import json
 import re
+from pathlib import Path
 from typing import Any
 
 from .config import settings
@@ -14,6 +16,70 @@ def _fts_query(text: str) -> str:
     if not tokens:
         return ""
     return " OR ".join(dict.fromkeys(t.lower() for t in tokens[:12]))
+
+
+_PATH_RE = re.compile(r"[\w./-]+\.[A-Za-z0-9]{1,5}")
+
+
+def extract_existing_paths(text: str, root: Path, limit: int = 4) -> list[str]:
+    """Deterministically find file paths mentioned in text that really exist under root."""
+    found: list[str] = []
+    for tok in _PATH_RE.findall(text or ""):
+        tok = tok.lstrip("./")
+        if tok in found or ".." in tok:
+            continue
+        try:
+            if (root / tok).is_file():
+                found.append(tok)
+        except OSError:
+            continue
+        if len(found) >= limit:
+            break
+    return found
+
+
+def anchor_signature(root: Path, paths: list[str]) -> str:
+    h = hashlib.sha1()
+    for rel in paths:
+        try:
+            h.update(rel.encode() + (root / rel).read_bytes())
+        except OSError:
+            h.update(rel.encode() + b"<missing>")
+    return h.hexdigest()
+
+
+def add_memory(
+    project_id: int,
+    content: str,
+    tags: str = "",
+    card_id: int | None = None,
+    file_paths: list[str] | None = None,
+    root: Path | None = None,
+) -> bool:
+    """Insert a (deduplicated) memory anchored to files; returns True if saved."""
+    content = content.strip()
+    if not content:
+        return False
+    paths = file_paths or []
+    sig = anchor_signature(root, paths) if (root and paths) else ""
+    with get_conn() as conn:
+        if conn.execute(
+            "SELECT id FROM memories WHERE (project_id = ? OR project_id IS NULL) AND content = ?",
+            (project_id, content),
+        ).fetchone():
+            return False
+        conn.execute(
+            "INSERT INTO memories (project_id, content, tags, source_card_id, file_paths, anchor_sig, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (project_id, content, tags, card_id, ",".join(paths), sig, utc_now()),
+        )
+    return True
+
+
+def _project_root(project_id: int) -> Path | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT path FROM projects WHERE id = ?", (project_id,)).fetchone()
+    return Path(row["path"]) if row else None
 
 
 def retrieve_context(
@@ -33,7 +99,7 @@ def retrieve_context(
     with get_conn() as conn:
         m_rows = conn.execute(
             """
-            SELECT m.id, m.content, m.tags, m.created_at
+            SELECT m.id, m.content, m.tags, m.created_at, m.file_paths, m.anchor_sig
             FROM memories_fts f
             JOIN memories m ON m.id = f.rowid
             WHERE memories_fts MATCH ? AND (m.project_id = ? OR m.project_id IS NULL)
@@ -43,6 +109,15 @@ def retrieve_context(
             (fts_q, project_id, limit_memories),
         ).fetchall()
         raw_memories = [dict(r) for r in m_rows]
+        root = _project_root(project_id)
+        for m in raw_memories:
+            m["stale"] = False
+            if root and m.get("file_paths") and m.get("anchor_sig"):
+                paths = [x for x in m["file_paths"].split(",") if x]
+                m["stale"] = anchor_signature(root, paths) != m["anchor_sig"]
+            if m["stale"]:
+                m["content"] = "[unverified: referenced files changed since this was learned] " + m["content"]
+        raw_memories.sort(key=lambda m: m["stale"])  # fresh knowledge first
 
         s_rows = conn.execute(
             """
@@ -155,9 +230,13 @@ async def reflect_and_learn(project_id: int, card_id: int | None, task_title: st
                 (project_id, clean_mem),
             ).fetchone()
             if not dup:
+                root = _project_root(project_id)
+                paths = extract_existing_paths(clean_mem + "\n" + transcript[-3500:], root) if root else []
                 conn.execute(
-                    "INSERT INTO memories (project_id, content, tags, source_card_id, created_at) VALUES (?, ?, ?, ?, ?)",
-                    (project_id, clean_mem, str(data.get("tags", "")), card_id, now),
+                    "INSERT INTO memories (project_id, content, tags, source_card_id, file_paths, anchor_sig, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (project_id, clean_mem, str(data.get("tags", "")), card_id, ",".join(paths),
+                     anchor_signature(root, paths) if (root and paths) else "", now),
                 )
                 saved["memory"] = clean_mem
 

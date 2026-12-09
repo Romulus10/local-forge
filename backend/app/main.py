@@ -377,6 +377,7 @@ def update_git_settings_endpoint(body: GitSettingsRequest) -> dict[str, Any]:
 async def submit_card_review(card_id: int, body: ReviewSubmitRequest) -> dict[str, Any]:
     now = utc_now()
     created_children: list[dict[str, Any]] = []
+    review_notes: list[tuple[str, str, str]] = []
     with get_conn() as conn:
         parent = conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()
         if not parent:
@@ -400,6 +401,7 @@ async def submit_card_review(card_id: int, body: ReviewSubmitRequest) -> dict[st
             )
             child = dict(conn.execute("SELECT * FROM cards WHERE id = ?", (cur.lastrowid,)).fetchone())
             created_children.append(child)
+            review_notes.append((item.file_path, loc, item.comment.strip()))
 
         if body.approve and not body.comments:
             conn.execute("UPDATE cards SET status = 'done', updated_at = ? WHERE id = ?", (now, card_id))
@@ -413,6 +415,19 @@ async def submit_card_review(card_id: int, body: ReviewSubmitRequest) -> dict[st
                     )
 
     await emit({"type": "card_updated", "data": {"id": card_id}})
+    # Learn from reviewer feedback (deterministic, anchored to the file)
+    try:
+        from .memory import add_memory
+        with get_conn() as conn:
+            prow = conn.execute("SELECT project_id, title FROM cards WHERE id = ?", (card_id,)).fetchone()
+            proot = conn.execute("SELECT path FROM projects WHERE id = ?", (prow["project_id"],)).fetchone() if prow else None
+        if prow and proot:
+            for fp, loc, text in review_notes:
+                add_memory(prow["project_id"], f"Reviewer feedback on {loc}: {text[:400]}", "review,convention,feedback",
+                           card_id, [fp] if fp else [], Path(proot["path"]))
+    except Exception:
+        pass
+
     return {"ok": True, "created_children": created_children}
 
 
@@ -488,6 +503,16 @@ class InboxCreateRequest(BaseModel):
 class InboxUpdateRequest(BaseModel):
     is_read: bool | None = None
     archived: bool | None = None
+
+
+@app.get("/api/projects/{project_id}/repomap")
+def get_project_repomap(project_id: int) -> dict[str, Any]:
+    from .repomap import get_repo_map
+    with get_conn() as conn:
+        row = conn.execute("SELECT path FROM projects WHERE id = ?", (project_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return {"repomap": get_repo_map(project_id, Path(row["path"]))}
 
 
 @app.get("/api/queue")

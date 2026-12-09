@@ -2,6 +2,8 @@ import asyncio
 import json
 import re
 from pathlib import Path
+
+from .repomap import get_repo_map
 from typing import Any
 
 from .db import get_conn, utc_now
@@ -56,6 +58,16 @@ def _log_card_message(project_id: int, card_id: int, role: str, content: str) ->
         )
 
 
+def _memory_block(project_id: int, query: str) -> str:
+    """Relevant project memories (incl. past review feedback) for planning."""
+    from .memory import retrieve_context
+    ctx = retrieve_context(project_id, query, limit_memories=5, limit_skills=0, max_chars=1200)
+    mems = ctx["memories"]
+    if not mems:
+        return ""
+    return "Known project knowledge:\n" + "\n".join(f"- {m['content']}" for m in mems) + "\n\n"
+
+
 def _clean_plan_text(text: str) -> str:
     """Strip tool-call markup so it never leaks into a saved plan."""
     import re
@@ -95,7 +107,8 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
     user_msg = (
         f"Ticket: {title}\n"
         f"Initial Details: {original_desc or '(none provided)'}\n\n"
-        f"Workspace files:\n{chr(10).join(files) or '(empty workspace)'}\n\n"
+        f"Repo map (files and key symbols, auto-maintained):\n{get_repo_map(project_id, project_path) or chr(10).join(files) or '(empty workspace)'}\n\n"
+        f"{_memory_block(project_id, title + ' ' + original_desc)}"
         "Explore any relevant files if needed, then write the fleshed-out Discovery & Implementation Plan."
     )
 
@@ -219,7 +232,8 @@ async def decompose_breakdown_card(card_id: int) -> list[dict[str, Any]]:
         "- Each subtask must touch at most 1-2 files and have 1 clear, single-responsibility goal.\n"
         "- Order subtasks sequentially (dependencies first).\n"
         "- Include exact target file paths and a deterministic shell verify_cmd whenever possible.\n\n"
-        f"Project files:\n{chr(10).join(files) or '(empty)'}\n\n"
+        f"Repo map (files and key symbols):\n{get_repo_map(project_id, Path(proj['path'])) or chr(10).join(files) or '(empty)'}\n\n"
+        f"{_memory_block(project_id, title + ' ' + description[:300])}"
         f"Parent Ticket: {title}\n"
         f"Fleshed-Out Plan:\n{description}\n\n"
         "Respond ONLY with a JSON array:\n"
