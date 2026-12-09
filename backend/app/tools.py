@@ -98,6 +98,20 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "finish_task",
+            "description": "Call this as soon as you have finished the job (in Triage, pass the full Discovery & Implementation Plan; in Execution, pass a concise summary of changes and verification).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "summary": {"type": "string", "description": "Final plan/report (for Triage) or completion summary (for Execution)."},
+                },
+                "required": ["summary"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "send_inbox_report",
             "description": "Send a structured report, blocker alert, or status update to the user's global Inbox.",
             "parameters": {

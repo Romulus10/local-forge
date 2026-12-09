@@ -66,11 +66,11 @@ def _build_static_system_prompt(project_name: str, project_path: str) -> str:
     """100% static per-project system prompt so llama.cpp can reuse prompt KV cache across turns."""
     return (
         f"You are Local Forge, a concise, self-improving local coding agent working on project '{project_name}' at {project_path}.\n"
-        "Use the provided tools (search_code, list_files, read_file, replace_in_file, write_file, run_command, send_inbox_report) to inspect and modify code.\n"
+        "Use the provided tools (search_code, list_files, read_file, replace_in_file, write_file, run_command, send_inbox_report, finish_task) to inspect and modify code.\n"
         "Prefer search_code to locate symbols or text across the repo instead of listing everything. list_files only lists a single directory—pass a subdirectory path to drill down if needed.\n"
         "Prefer replace_in_file over write_file whenever editing existing files to save tokens and avoid dropping lines.\n"
         "Use send_inbox_report when you want to send a formal summary, blocker, or question to the user's Inbox.\n"
-        "Verify your changes when appropriate and keep responses concise."
+        "Verify your changes when appropriate, then call finish_task(summary) as soon as the job is complete."
     )
 
 
@@ -170,6 +170,22 @@ async def run_agent_turn(
 
             if not tool_calls:
                 final_reply = content.strip() or "(Done)"
+                msg = _save_message(project_id, card_id, "assistant", final_reply)
+                await emit({"type": "message", "data": msg})
+                transcript_parts.append(f"Assistant: {final_reply}")
+                break
+
+            finish_tc = next((tc for tc in tool_calls if tc["function"]["name"] == "finish_task"), None)
+            if finish_tc is not None:
+                raw_args = finish_tc["function"].get("arguments", "{}")
+                try:
+                    f_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                except Exception:
+                    f_args = {}
+                summary = str(f_args.get("summary") or "").strip()
+                text = content.strip()
+                final_reply = summary if len(summary) >= len(text) else text
+                final_reply = final_reply or "(Done)"
                 msg = _save_message(project_id, card_id, "assistant", final_reply)
                 await emit({"type": "message", "data": msg})
                 transcript_parts.append(f"Assistant: {final_reply}")

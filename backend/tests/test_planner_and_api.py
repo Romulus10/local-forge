@@ -196,3 +196,42 @@ async def test_next_job_picks_up_triage_card(tmp_path):
     assert job is not None
     assert job["card"]["id"] == cid
     assert job["stage"] == "triage"
+
+
+@pytest.mark.asyncio
+async def test_triage_stops_immediately_on_finish_task(tmp_path, monkeypatch):
+    from app import planner
+    from app.db import get_conn, utc_now, init_db
+    init_db()
+    now = utc_now()
+    with get_conn() as conn:
+        pid = conn.execute("INSERT INTO projects (name, path, created_at) VALUES ('ft', ?, ?)", (str(tmp_path), now)).lastrowid
+        cid = conn.execute("INSERT INTO cards (project_id, title, description, status, created_at, updated_at) VALUES (?,?,?,?,?,?)",
+                           (pid, "Finish early", "", "triage", now, now)).lastrowid
+
+    calls = 0
+
+    async def fake_chat(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return {
+            "choices": [{
+                "message": {
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "tc1",
+                        "function": {
+                            "name": "finish_task",
+                            "arguments": '{"summary": "## Plan\\n1. Do the thing\\n2. Verify"}',
+                        },
+                    }],
+                }
+            }]
+        }
+
+    monkeypatch.setattr(planner, "chat_completion", fake_chat)
+    res = await planner.run_triage_discovery(cid)
+    assert calls == 1
+    assert res is not None
+    assert res["status"] == "breakdown"
+    assert "1. Do the thing" in res["description"]

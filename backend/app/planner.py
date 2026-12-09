@@ -11,9 +11,9 @@ from .inbox import create_inbox_item
 from .llm import Priority, chat_completion
 from .tools import TOOL_DEFINITIONS, execute_tool
 
-# Strictly read-only tools for Triage discovery runs
+# Strictly read-only tools (+ finish_task) for Triage discovery runs
 DISCOVERY_TOOLS: list[dict[str, Any]] = [
-    t for t in TOOL_DEFINITIONS if t["function"]["name"] in {"list_files", "read_file", "search_code"}
+    t for t in TOOL_DEFINITIONS if t["function"]["name"] in {"list_files", "read_file", "search_code", "finish_task"}
 ]
 
 
@@ -40,7 +40,7 @@ def _parse_fallback_tool_call(text: str) -> tuple[str, dict[str, Any]] | None:
         args = data.get("arguments", {})
         if isinstance(args, str):
             args = json.loads(args)
-        if name in {"list_files", "read_file", "search_code"}:
+        if name in {"list_files", "read_file", "search_code", "finish_task"}:
             return name, args
     except Exception:
         return None
@@ -107,11 +107,11 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
 
     system_msg = (
         f"You are Local Forge's Discovery & Planning Architect for project '{proj['name']}'.\n"
-        "You have READ-ONLY tools (search_code, list_files, read_file) to inspect the codebase.\n"
+        "You have READ-ONLY tools (search_code, list_files, read_file) and finish_task(summary) to complete Triage.\n"
         "Prefer search_code to find where symbols, routes, or features live across the repo. "
         "list_files only shows one directory at a time—pass a subdirectory path (e.g. 'src/components') to drill down when needed. "
         "Never guess from top-level names alone; read the relevant files.\n"
-        "Inspect only the key files needed to understand the task, then produce a concise, concrete implementation plan "
+        "As soon as you have enough context, call finish_task(summary) with a concise, concrete implementation plan "
         "covering: 1) Relevant Files & Current Behavior, 2) Step-by-Step Implementation Plan, and 3) Verification Commands."
     )
     user_msg = (
@@ -119,7 +119,7 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
         f"Initial Details: {original_desc or '(none provided)'}\n\n"
         f"Repo map (files and key symbols, auto-maintained):\n{get_repo_map(project_id, project_path) or chr(10).join(files) or '(empty workspace)'}\n\n"
         f"{_memory_block(project_id, title + ' ' + original_desc)}"
-        "Explore any relevant files if needed, then write the fleshed-out Discovery & Implementation Plan."
+        "Explore any relevant files if needed, then call finish_task with the Discovery & Implementation Plan."
     )
 
     llm_messages: list[dict[str, Any]] = [
@@ -155,6 +155,18 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
 
         if not tool_calls:
             plan_text = _clean_plan_text(content)
+            break
+
+        finish_tc = next((tc for tc in tool_calls if tc["function"]["name"] == "finish_task"), None)
+        if finish_tc is not None:
+            raw_args = finish_tc["function"].get("arguments", "{}")
+            try:
+                f_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+            except Exception:
+                f_args = {}
+            summary = _clean_plan_text(str(f_args.get("summary") or ""))
+            cleaned_content = _clean_plan_text(content)
+            plan_text = summary if len(summary) >= len(cleaned_content) else cleaned_content
             break
 
         if content.strip():
