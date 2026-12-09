@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Bot, Brain, Eye, FolderGit2, GitBranch, Inbox, Kanban, MessageSquare, Network, Plus, Send, Sparkles, Trash2 } from "lucide-react";
+import { Bot, Brain, ChevronLeft, ChevronRight, Eye, FolderGit2, GitBranch, Inbox, Kanban, MessageSquare, Network, Plus, Send, Sparkles, Trash2 } from "lucide-react";
 import { api } from "./api";
 import { GitSettingsModal } from "./components/GitSettingsModal";
 import { InboxTab } from "./components/InboxTab";
@@ -21,6 +21,8 @@ const COLUMNS: { key: CardStatus; label: string; accent: string; badge: string }
 export default function App() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [activeProject, setActiveProject] = useState<Project | null>(null);
+  const [chatCollapsed, setChatCollapsed] = useState<boolean>(() => localStorage.getItem("chatCollapsed") === "1");
+  const toggleChat = () => setChatCollapsed((c) => { localStorage.setItem("chatCollapsed", c ? "0" : "1"); return !c; });
   const [cards, setCards] = useState<Card[]>([]);
   const [selectedCardId, setSelectedCardId] = useState<number | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
@@ -409,12 +411,15 @@ export default function App() {
             </section>
 
             {/* Chat */}
-            <section className="chat-pane" style={{ display: mobileTab === "kanban" ? undefined : undefined }}>
-              <div style={{ padding: "8px 12px", borderBottom: "1px solid var(--border)", fontSize: 12, display: "flex", justifyContent: "space-between", alignItems: "center", background: "var(--panel)" }}>
-                <span style={{ color: "var(--cyan)", fontWeight: 600 }}>
+            <section className={`chat-pane${chatCollapsed ? " collapsed" : ""}`}>
+              <div className="chat-head" style={{ padding: "8px 12px", borderBottom: "1px solid var(--border)", fontSize: 12, display: "flex", justifyContent: "space-between", alignItems: "center", background: "var(--panel)" }}>
+                <button className="chat-toggle" onClick={toggleChat} title={chatCollapsed ? "Expand comms" : "Collapse comms"} style={{ padding: "2px 6px" }}>
+                  {chatCollapsed ? <ChevronLeft size={14} /> : <ChevronRight size={14} />}
+                </button>
+                <span className="chat-title" style={{ color: "var(--cyan)", fontWeight: 600, flex: 1, marginLeft: 8 }}>
                   {selectedCardId ? `TASK #${selectedCardId} COMMS` : `PROJECT COMMS (${activeProject?.name ?? ""})`}
                 </span>
-                {selectedCardId && (
+                {selectedCardId && !chatCollapsed && (
                   <button onClick={() => setSelectedCardId(null)} style={{ fontSize: 11, padding: "2px 8px" }}>
                     Project Chat
                   </button>

@@ -140,7 +140,15 @@ input:focus, textarea:focus, select:focus {
   background: var(--panel);
 }
 
+.chat-pane.collapsed { flex: 0 0 44px !important; width: 44px; min-width: 44px !important; overflow: hidden; }
+.chat-pane.collapsed > :not(.chat-head) { display: none !important; }
+.chat-pane.collapsed .chat-head { flex-direction: column; padding: 8px 4px !important; }
+.chat-pane.collapsed .chat-title { writing-mode: vertical-rl; margin: 10px 0 0 !important; flex: none !important; font-size: 11px; white-space: nowrap; }
+
 @media (max-width: 768px) {
+  .chat-pane.collapsed { flex: 1 !important; width: auto; }
+  .chat-pane.collapsed > :not(.chat-head) { display: revert !important; }
+  .chat-toggle { display: none; }
   .sidebar { display: none; }
   .desktop-only { display: none !important; }
   .workspace-split { flex-direction: column; }
