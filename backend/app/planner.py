@@ -56,6 +56,16 @@ def _log_card_message(project_id: int, card_id: int, role: str, content: str) ->
         )
 
 
+def _clean_plan_text(text: str) -> str:
+    """Strip tool-call markup so it never leaks into a saved plan."""
+    import re
+    t = re.sub(r"<tool_call>.*?(</tool_call>|$)", "", text or "", flags=re.S)
+    t = re.sub(r"</?tool_call>|</?think>", "", t).strip()
+    if t.startswith("{") and '"name"' in t and '"arguments"' in t:
+        return ""
+    return t
+
+
 async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
     """
     Run a read-only discovery & planning pass on a 'triage' ticket, enrich its description
@@ -114,7 +124,7 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
                 tool_calls = [{"id": f"disc_{step}", "function": {"name": fb[0], "arguments": json.dumps(fb[1])}}]
 
         if not tool_calls:
-            plan_text = content.strip()
+            plan_text = _clean_plan_text(content)
             break
 
         llm_messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
@@ -138,7 +148,25 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
             })
 
     if not plan_text:
-        plan_text = f"Target files: {', '.join(files[:5]) or 'auto'}\nImplement: {title}"
+        # Loop ended on tool calls / junk: force a tool-free synthesis from gathered context
+        llm_messages.append({"role": "user", "content": (
+            "Stop using tools. Using what you've read, write the final report in plain markdown with sections: "
+            "Summary, Relevant Files & Current Behavior, Step-by-Step Implementation Plan, Verification Commands, "
+            "Risks / Open Questions. Do not emit tool calls.")})
+        try:
+            resp = await chat_completion(llm_messages, temperature=0.15, max_tokens=1100, tools=None, priority=Priority.NORMAL)
+            plan_text = _clean_plan_text(resp["choices"][0]["message"].get("content") or "")
+        except Exception:
+            plan_text = ""
+    if not plan_text:
+        read_files = [m["content"][:300] for m in llm_messages if m.get("role") == "tool"]
+        plan_text = (
+            f"### Summary\n{title}\n\n### Relevant Files\n"
+            + "\n".join(f"- {f}" for f in files[:10] or ["(empty workspace)"])
+            + "\n\n### Implementation Plan\n1. Implement: " + title
+            + "\n2. Verify the change runs and existing tests pass."
+            + ("\n\n### Notes from discovery\n" + "\n---\n".join(read_files[:3]) if read_files else "")
+        )
 
     enriched_desc = (
         f"{original_desc}\n\n## Discovery & Implementation Plan\n{plan_text}".strip()
