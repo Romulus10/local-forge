@@ -126,6 +126,10 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
     ]
     await _emit_card_message(project_id, card_id, "user", f"[Triage Prompt]\n{user_msg[:1500]}")
 
+    async def _on_token(delta: str) -> None:
+        from .agent import emit
+        await emit({"type": "token", "data": {"project_id": project_id, "card_id": card_id, "delta": delta}})
+
     plan_text = ""
     # Bounded 4-step discovery loop so CPU stays snappy
     for step in range(4):
@@ -136,6 +140,7 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
             max_tokens=1100,
             tools=use_tools,
             priority=Priority.NORMAL,
+            on_token=_on_token,
         )
         choice = resp["choices"][0]["message"]
         content = choice.get("content") or ""

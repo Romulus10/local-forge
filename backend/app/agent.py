@@ -152,9 +152,12 @@ async def run_agent_turn(
     prio = Priority.HIGH if card_id is None else Priority.NORMAL
     max_steps = 8 if card_id is not None else settings.max_agent_steps
 
+    async def _on_token(delta: str) -> None:
+        await emit({"type": "token", "data": {"project_id": project_id, "card_id": card_id, "delta": delta}})
+
     try:
         for _ in range(max_steps):
-            resp = await chat_completion(llm_messages, tools=TOOL_DEFINITIONS, priority=prio)
+            resp = await chat_completion(llm_messages, tools=TOOL_DEFINITIONS, priority=prio, on_token=_on_token)
             choice = resp["choices"][0]["message"]
             content = choice.get("content") or ""
             tool_calls = choice.get("tool_calls") or []

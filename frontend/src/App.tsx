@@ -28,6 +28,7 @@ export default function App() {
   const [cards, setCards] = useState<Card[]>([]);
   const [selectedCardId, setSelectedCardId] = useState<number | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
+  const [streamingContent, setStreamingContent] = useState<string>("");
   const [memories, setMemories] = useState<Memory[]>([]);
   const [skills, setSkills] = useState<Skill[]>([]);
   const [inboxItems, setInboxItems] = useState<InboxItem[]>([]);
@@ -68,12 +69,13 @@ export default function App() {
 
   useEffect(() => {
     if (!activeProject) return;
+    setStreamingContent("");
     api.listMessages(activeProject.id, selectedCardId).then(setMessages);
   }, [activeProject, selectedCardId]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages]);
+  }, [messages, streamingContent]);
 
   useEffect(() => {
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
@@ -84,6 +86,12 @@ export default function App() {
         const msg: Message = event.data;
         if (activeProject && msg.project_id === activeProject.id && msg.card_id === selectedCardId) {
           setMessages((prev) => [...prev, msg]);
+          setStreamingContent("");
+        }
+      } else if (event.type === "token") {
+        const d = event.data;
+        if (activeProject && d?.project_id === activeProject.id && (d?.card_id ?? null) === selectedCardId && d?.delta) {
+          setStreamingContent((prev) => prev + d.delta);
         }
       } else if (event.type === "card_updated") {
         if (activeProject) api.listCards(activeProject.id).then(setCards);
@@ -96,7 +104,9 @@ export default function App() {
       } else if (event.type === "queue_updated") {
         setQueueKey((k) => k + 1);
       } else if (event.type === "agent_status") {
-        setBusy(Boolean(event.data?.busy));
+        const b = Boolean(event.data?.busy);
+        setBusy(b);
+        if (!b) setStreamingContent("");
       }
     };
     return () => ws.close();
@@ -454,6 +464,23 @@ export default function App() {
                     {m.content}
                   </div>
                 ))}
+                {streamingContent && (
+                  <div
+                    style={{
+                      alignSelf: "flex-start",
+                      maxWidth: "88%",
+                      padding: "8px 10px",
+                      borderRadius: 4,
+                      fontSize: 12,
+                      whiteSpace: "pre-wrap",
+                      background: "#131720",
+                      border: "1px solid var(--cyan)",
+                    }}
+                  >
+                    <div style={{ fontSize: 10, color: "var(--cyan)", marginBottom: 3 }}>assistant · streaming</div>
+                    {streamingContent}
+                  </div>
+                )}
                 <div ref={chatEndRef} />
               </div>
 
