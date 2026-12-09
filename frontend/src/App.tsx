@@ -8,7 +8,8 @@ import { Card, CardStatus, InboxItem, Memory, Message, Project, Skill } from "./
 
 const COLUMNS: { key: CardStatus; label: string; accent: string; badge: string }[] = [
   { key: "backlog", label: "Backlog", accent: "var(--muted)", badge: "HUMAN" },
-  { key: "triage", label: "Triage", accent: "var(--amber)", badge: "AUTO SPLIT" },
+  { key: "triage", label: "Triage", accent: "var(--amber)", badge: "AUTO PLAN" },
+  { key: "breakdown", label: "Breakdown", accent: "var(--cyan)", badge: "AUTO SPLIT" },
   { key: "on_deck", label: "On Deck", accent: "var(--lavender)", badge: "HUMAN" },
   { key: "ready", label: "Ready", accent: "var(--cyan)", badge: "AUTO RUN" },
   { key: "in_progress", label: "In Progress", accent: "var(--amber)", badge: "AGENT" },
@@ -323,7 +324,20 @@ export default function App() {
                               </div>
                             )}
                             <div style={{ fontWeight: 600, marginBottom: 4 }}>{c.title}</div>
-                            {c.description && <div style={{ color: "var(--muted)", fontSize: 11, marginBottom: 6 }}>{c.description}</div>}
+                            {c.description && (
+                              <div
+                                style={{
+                                  color: "var(--muted)",
+                                  fontSize: 11,
+                                  marginBottom: 6,
+                                  whiteSpace: "pre-wrap",
+                                  maxHeight: selectedCardId === c.id ? 260 : 72,
+                                  overflowY: selectedCardId === c.id ? "auto" : "hidden",
+                                }}
+                              >
+                                {c.description}
+                              </div>
+                            )}
                             {children.length > 0 && (
                               <div style={{ fontSize: 10, color: "var(--amber)", marginBottom: 6 }}>
                                 Subtasks: {doneChildren}/{children.length} ready for review/done

@@ -9,6 +9,7 @@ export interface Project {
 export type CardStatus =
   | "backlog"
   | "triage"
+  | "breakdown"
   | "on_deck"
   | "ready"
   | "in_progress"

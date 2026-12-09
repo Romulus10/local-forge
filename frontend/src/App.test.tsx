@@ -109,7 +109,7 @@ describe("Local Forge UI", () => {
     });
   });
 
-  it("renders 7-column Kanban workflow with Add to Triage and Promote Subtasks to Ready", async () => {
+  it("renders 8-column Kanban workflow (including Triage & Breakdown) and Promote Subtasks to Ready", async () => {
     vi.mocked(api.planTask).mockResolvedValue({
       id: 10,
       project_id: 1,
@@ -128,7 +128,7 @@ describe("Local Forge UI", () => {
 
     fireEvent.click(screen.getByText("Kanban & Comms"));
 
-    for (const col of ["Backlog", "Triage", "On Deck", "Ready", "In Progress", "Reviewing", "Done"]) {
+    for (const col of ["Backlog", "Triage", "Breakdown", "On Deck", "Ready", "In Progress", "Reviewing", "Done"]) {
       expect(screen.getAllByText(col).length).toBeGreaterThan(0);
     }
 

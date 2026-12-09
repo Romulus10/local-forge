@@ -19,6 +19,8 @@ function categoryAccent(category: string): string {
     case "triage":
     case "question":
       return "var(--amber)";
+    case "breakdown":
+      return "var(--cyan)";
     case "review":
     case "epic":
       return "var(--lavender)";
@@ -214,7 +216,7 @@ export function InboxTab({ items, activeProject, onRefresh, onJumpToCard, onOpen
               {/* Actionable Workflow Controls */}
               {selected.card_id !== null && (
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                  {(selected.card_status === "on_deck" || selected.category === "triage") && (
+                  {(selected.card_status === "on_deck" || selected.category === "breakdown" || selected.category === "triage") && (
                     <button className="primary" onClick={() => handlePromote(selected.card_id!)}>
                       <Play size={12} style={{ verticalAlign: "middle", marginRight: 4 }} />
                       Promote Subtasks to Ready

@@ -1,3 +1,4 @@
+import asyncio
 import json
 import re
 from pathlib import Path
@@ -6,6 +7,12 @@ from typing import Any
 from .db import get_conn, utc_now
 from .inbox import create_inbox_item
 from .llm import Priority, chat_completion
+from .tools import TOOL_DEFINITIONS, execute_tool
+
+# Strictly read-only tools for Triage discovery runs
+DISCOVERY_TOOLS: list[dict[str, Any]] = [
+    t for t in TOOL_DEFINITIONS if t["function"]["name"] in {"list_files", "read_file", "search_code"}
+]
 
 
 def _list_project_paths(root: Path, limit: int = 80) -> list[str]:
@@ -21,11 +28,151 @@ def _list_project_paths(root: Path, limit: int = 80) -> list[str]:
     return paths
 
 
-async def decompose_triage_card(card_id: int) -> list[dict[str, Any]]:
-    """Decompose a ticket ONLY if it is currently in 'triage', then move parent and subtasks to 'on_deck'."""
+def _parse_fallback_tool_call(text: str) -> tuple[str, dict[str, Any]] | None:
+    match = re.search(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", text, re.DOTALL)
+    if not match:
+        return None
+    try:
+        data = json.loads(match.group(1))
+        name = data.get("name")
+        args = data.get("arguments", {})
+        if isinstance(args, str):
+            args = json.loads(args)
+        if name in {"list_files", "read_file", "search_code"}:
+            return name, args
+    except Exception:
+        return None
+    return None
+
+
+def _log_card_message(project_id: int, card_id: int, role: str, content: str) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO messages (project_id, card_id, role, content, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (project_id, card_id, role, content, utc_now()),
+        )
+
+
+async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
+    """
+    Run a read-only discovery & planning pass on a 'triage' ticket, enrich its description
+    with codebase findings and a fleshed-out plan, and advance it to 'breakdown'.
+    """
     with get_conn() as conn:
         card = conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()
         if not card or card["status"] != "triage":
+            return None
+        project_id = card["project_id"]
+        title = card["title"]
+        original_desc = (card["description"] or "").strip()
+        proj = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not proj:
+            return None
+
+    project_path = Path(proj["path"])
+    files = _list_project_paths(project_path)
+
+    system_msg = (
+        f"You are Local Forge's Discovery & Planning Architect for project '{proj['name']}'.\n"
+        "You have READ-ONLY tools (list_files, read_file, search_code) to inspect the codebase.\n"
+        "Inspect only the key files needed to understand the task, then produce a concise, concrete implementation plan "
+        "covering: 1) Relevant Files & Current Behavior, 2) Step-by-Step Implementation Plan, and 3) Verification Commands."
+    )
+    user_msg = (
+        f"Ticket: {title}\n"
+        f"Initial Details: {original_desc or '(none provided)'}\n\n"
+        f"Workspace files:\n{chr(10).join(files) or '(empty workspace)'}\n\n"
+        "Explore any relevant files if needed, then write the fleshed-out Discovery & Implementation Plan."
+    )
+
+    llm_messages: list[dict[str, Any]] = [
+        {"role": "system", "content": system_msg},
+        {"role": "user", "content": user_msg},
+    ]
+
+    plan_text = ""
+    # Bounded 4-step discovery loop so CPU stays snappy
+    for step in range(4):
+        use_tools = DISCOVERY_TOOLS if step < 3 else None
+        resp = await chat_completion(
+            llm_messages,
+            temperature=0.15,
+            max_tokens=1100,
+            tools=use_tools,
+            priority=Priority.NORMAL,
+        )
+        choice = resp["choices"][0]["message"]
+        content = choice.get("content") or ""
+        tool_calls = (choice.get("tool_calls") or []) if use_tools else []
+
+        if not tool_calls and content and use_tools:
+            fb = _parse_fallback_tool_call(content)
+            if fb:
+                tool_calls = [{"id": f"disc_{step}", "function": {"name": fb[0], "arguments": json.dumps(fb[1])}}]
+
+        if not tool_calls:
+            plan_text = content.strip()
+            break
+
+        llm_messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
+        for tc in tool_calls:
+            fn_name = tc["function"]["name"]
+            if fn_name not in {"list_files", "read_file", "search_code"}:
+                result = f"Error: tool '{fn_name}' is not allowed during read-only Triage discovery."
+            else:
+                raw_args = tc["function"].get("arguments", "{}")
+                try:
+                    args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                except Exception:
+                    args = {}
+                result = await asyncio.to_thread(execute_tool, project_path, fn_name, args)
+                _log_card_message(project_id, card_id, "tool", f"[triage:{fn_name}] {result[:1200]}")
+
+            llm_messages.append({
+                "role": "tool",
+                "tool_call_id": tc.get("id", f"call_{step}"),
+                "content": result[:2500],
+            })
+
+    if not plan_text:
+        plan_text = f"Target files: {', '.join(files[:5]) or 'auto'}\nImplement: {title}"
+
+    enriched_desc = (
+        f"{original_desc}\n\n## Discovery & Implementation Plan\n{plan_text}".strip()
+        if original_desc
+        else f"## Discovery & Implementation Plan\n{plan_text}"
+    )
+
+    now = utc_now()
+    with get_conn() as conn:
+        current = conn.execute("SELECT status FROM cards WHERE id = ?", (card_id,)).fetchone()
+        if not current or current["status"] != "triage":
+            return None
+        conn.execute(
+            "UPDATE cards SET description = ?, status = 'breakdown', updated_at = ? WHERE id = ?",
+            (enriched_desc, now, card_id),
+        )
+        updated_card = dict(conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone())
+
+    _log_card_message(project_id, card_id, "assistant", f"Triage Discovery & Plan completed:\n\n{plan_text}")
+    create_inbox_item(
+        project_id=project_id,
+        card_id=card_id,
+        category="triage",
+        title=f"Triage Plan Complete: {title}",
+        body=f"Discovery and planning finished for ticket #{card_id}. Advancing to Breakdown.\n\n{plan_text}",
+    )
+    return updated_card
+
+
+async def decompose_breakdown_card(card_id: int) -> list[dict[str, Any]]:
+    """Decompose a ticket ONLY if it is currently in 'breakdown', then move parent and atomic subtasks to 'on_deck'."""
+    with get_conn() as conn:
+        card = conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()
+        if not card or card["status"] != "breakdown":
             return []
         project_id = card["project_id"]
         title = card["title"]
@@ -37,17 +184,17 @@ async def decompose_triage_card(card_id: int) -> list[dict[str, Any]]:
     files = _list_project_paths(Path(proj["path"]))
 
     prompt = (
-        "You are an Aider-style task planner for a low-RAM, CPU-bound 9B coding agent.\n"
-        "Break the following task into the SMALLEST POSSIBLE atomic subtasks.\n"
+        "You are an Aider-style task decomposer for a low-RAM, CPU-bound 9B coding agent.\n"
+        "Convert the fleshed-out implementation plan below into the SMALLEST POSSIBLE atomic subtasks.\n"
         "Rules:\n"
-        "- Each subtask must touch at most 1-2 files and have 1 clear, verifiable goal.\n"
+        "- Each subtask must touch at most 1-2 files and have 1 clear, single-responsibility goal.\n"
         "- Order subtasks sequentially (dependencies first).\n"
-        "- Keep instructions concise.\n\n"
+        "- Include exact target file paths and a deterministic shell verify_cmd whenever possible.\n\n"
         f"Project files:\n{chr(10).join(files) or '(empty)'}\n\n"
-        f"Task: {title}\n"
-        f"Details: {description}\n\n"
+        f"Parent Ticket: {title}\n"
+        f"Fleshed-Out Plan:\n{description}\n\n"
         "Respond ONLY with a JSON array:\n"
-        '[{"title": "short action", "target_files": ["path/file"], "instructions": "exact change", "verify_cmd": "optional command"}]'
+        '[{"title": "short atomic action", "target_files": ["path/file"], "instructions": "exact surgical change", "verify_cmd": "optional command"}]'
     )
 
     resp = await chat_completion(
@@ -70,9 +217,9 @@ async def decompose_triage_card(card_id: int) -> list[dict[str, Any]]:
     created: list[dict[str, Any]] = []
     total = len(items)
     with get_conn() as conn:
-        # Re-check that the card is still in 'triage' (human hasn't moved it away while LLM ran)
+        # Re-check that the card is still in 'breakdown'
         current = conn.execute("SELECT status FROM cards WHERE id = ?", (card_id,)).fetchone()
-        if not current or current["status"] != "triage":
+        if not current or current["status"] != "breakdown":
             return []
 
         for idx, item in enumerate(items):
@@ -85,7 +232,6 @@ async def decompose_triage_card(card_id: int) -> list[dict[str, Any]]:
                 f"Instructions: {instr}\n"
                 + (f"Verify: {verify}" if verify else "")
             ).strip()
-            # Higher priority for earlier steps so FIFO/priority executes in order once promoted to 'ready'
             prio = 100 + (total - idx)
             cur = conn.execute(
                 """
@@ -102,10 +248,10 @@ async def decompose_triage_card(card_id: int) -> list[dict[str, Any]]:
     create_inbox_item(
         project_id=project_id,
         card_id=card_id,
-        category="triage",
-        title=f"Triage Split: {title} ({len(created)} subtasks)",
+        category="breakdown",
+        title=f"Breakdown Complete: {title} ({len(created)} atomic subtasks)",
         body=(
-            f"Decomposed ticket #{card_id} into {len(created)} atomic subtasks staged in On Deck:\n\n"
+            f"Split plan for ticket #{card_id} into {len(created)} atomic subtasks staged in On Deck:\n\n"
             f"{bullets}\n\n"
             "Review and promote subtasks to Ready when you want execution to begin."
         ),

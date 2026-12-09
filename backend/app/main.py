@@ -16,7 +16,16 @@ from .inbox import create_inbox_item, get_inbox_item, list_inbox_items
 from .llm import chat_completion, llm_health
 from .tools import _resolve_safe
 
-VALID_CARD_STATUSES = {"backlog", "triage", "on_deck", "ready", "in_progress", "reviewing", "done"}
+VALID_CARD_STATUSES = {
+    "backlog",
+    "triage",
+    "breakdown",
+    "on_deck",
+    "ready",
+    "in_progress",
+    "reviewing",
+    "done",
+}
 
 
 @asynccontextmanager

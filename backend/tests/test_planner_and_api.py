@@ -4,14 +4,50 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.main import app
-from app.planner import decompose_triage_card
+from app.planner import decompose_breakdown_card, run_triage_discovery
 
 
 @pytest.mark.asyncio
-async def test_triage_only_decomposition_and_promote_to_ready(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    (tmp_path / "projects" / "demo" / "app.py").write_text("print('hello')\n", encoding="utf-8")
+async def test_triage_discovery_to_breakdown_to_on_deck_and_promote(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    (tmp_path / "projects" / "demo" / "app.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
 
-    async def fake_chat(*args, **kwargs):
+    step = 0
+
+    async def fake_chat(messages, tools=None, **kwargs):
+        nonlocal step
+        step += 1
+        # Step 1: Triage read-only discovery uses read_file
+        if tools and step == 1:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "disc_1",
+                                    "function": {
+                                        "name": "read_file",
+                                        "arguments": json.dumps({"path": "app.py", "start_line": 1, "end_line": 10}),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+        # Step 2: Triage outputs fleshed-out plan
+        if tools is not None and step == 2:
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "1) app.py currently returns 'hi'.\n2) Update greet(name) in app.py.\n3) Verify with python3 -m py_compile app.py."
+                        }
+                    }
+                ]
+            }
+        # Step 3: Breakdown splits plan into atomic subtasks
         return {
             "choices": [
                 {
@@ -19,9 +55,9 @@ async def test_triage_only_decomposition_and_promote_to_ready(monkeypatch: pytes
                         "content": json.dumps(
                             [
                                 {
-                                    "title": "Update app.py",
+                                    "title": "Update greet signature in app.py",
                                     "target_files": ["app.py"],
-                                    "instructions": "Add greeting function",
+                                    "instructions": "Add name parameter to greet()",
                                     "verify_cmd": "python3 -m py_compile app.py",
                                 }
                             ]
@@ -35,15 +71,26 @@ async def test_triage_only_decomposition_and_promote_to_ready(monkeypatch: pytes
 
     client = TestClient(app)
 
-    # Backlog tickets MUST NOT be decomposed
+    # Backlog tickets are ignored by both Triage and Breakdown
     backlog_card = client.post("/api/projects/1/cards", json={"title": "Raw idea", "status": "backlog"}).json()
-    assert await decompose_triage_card(backlog_card["id"]) == []
+    assert await run_triage_discovery(backlog_card["id"]) is None
+    assert await decompose_breakdown_card(backlog_card["id"]) == []
 
-    # Triage tickets ARE decomposed and move parent + subtasks to 'on_deck'
-    triage_card = client.post("/api/projects/1/plan", json={"title": "Big feature", "description": "Add greeting"}).json()
+    # Add to Triage -> run_triage_discovery enriches description with plan and moves card to 'breakdown'
+    triage_card = client.post("/api/projects/1/plan", json={"title": "Big feature", "description": "Initial note"}).json()
     assert triage_card["status"] == "triage"
 
-    children = await decompose_triage_card(triage_card["id"])
+    # Breakdown must NOT run while card is still in 'triage'
+    assert await decompose_breakdown_card(triage_card["id"]) == []
+
+    enriched = await run_triage_discovery(triage_card["id"])
+    assert enriched is not None
+    assert enriched["status"] == "breakdown"
+    assert "## Discovery & Implementation Plan" in enriched["description"]
+    assert "Initial note" in enriched["description"]
+
+    # Breakdown splits the fleshed-out plan into atomic subtasks and moves parent + subtasks to 'on_deck'
+    children = await decompose_breakdown_card(triage_card["id"])
     assert len(children) == 1
     assert children[0]["parent_card_id"] == triage_card["id"]
     assert children[0]["status"] == "on_deck"
@@ -75,18 +122,15 @@ def test_mindmap_file_edit_diff_and_review(tmp_path: Path) -> None:
     names = [c["name"] for c in mm.json()["root"]["children"]]
     assert "main.py" in names
 
-    # Edit file via review endpoint
     put_res = client.put("/api/projects/1/file", json={"path": "main.py", "content": "def foo():\n    return 2\n"})
     assert put_res.status_code == 200
     assert "return 2" in (proj / "main.py").read_text(encoding="utf-8")
 
-    # Create parent card in 'reviewing' & inspect diff
     card = client.post("/api/projects/1/cards", json={"title": "Reviewable", "status": "reviewing"}).json()
     diff_res = client.get(f"/api/cards/{card['id']}/diff")
     assert diff_res.status_code == 200
     assert any(f["path"] == "main.py" for f in diff_res.json()["files"])
 
-    # Submit review with 1 comment -> creates 1 child task in 'on_deck' (human-gated)
     rev = client.post(
         f"/api/cards/{card['id']}/review",
         json={"comments": [{"file_path": "main.py", "line_number": 2, "comment": "Return 42 instead"}], "approve": False},
@@ -98,7 +142,6 @@ def test_mindmap_file_edit_diff_and_review(tmp_path: Path) -> None:
     assert children[0]["status"] == "on_deck"
     assert "[Review] main.py:2" in children[0]["title"]
 
-    # Approve with 0 comments -> marks card done
     approve = client.post(f"/api/cards/{card['id']}/review", json={"comments": [], "approve": True})
     assert approve.status_code == 200
     cards = client.get("/api/projects/1/cards").json()

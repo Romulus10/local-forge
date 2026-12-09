@@ -9,7 +9,7 @@ from .db import get_conn, utc_now
 from .inbox import create_inbox_item
 from .llm import Priority, chat_completion
 from .memory import record_skill_outcome, reflect_and_learn, retrieve_context
-from .planner import decompose_triage_card
+from .planner import decompose_breakdown_card, run_triage_discovery
 from .tools import TOOL_DEFINITIONS, execute_tool
 
 EventCallback = Callable[[dict[str, Any]], Coroutine[Any, Any, None]]
@@ -363,14 +363,40 @@ async def kanban_worker_loop() -> None:
                     "data": {"busy": True, "project_id": triage_card["project_id"], "card_id": triage_card["id"]},
                 })
                 try:
-                    created_subtasks = await decompose_triage_card(triage_card["id"])
-                    await emit({"type": "card_updated", "data": {"id": triage_card["id"], "status": "on_deck"}})
-                    if created_subtasks:
+                    enriched = await run_triage_discovery(triage_card["id"])
+                    if enriched:
+                        await emit({"type": "card_updated", "data": enriched})
                         await emit({"type": "inbox_updated", "data": {"card_id": triage_card["id"]}})
                 finally:
                     await emit({
                         "type": "agent_status",
                         "data": {"busy": False, "project_id": triage_card["project_id"], "card_id": triage_card["id"]},
+                    })
+
+            with get_conn() as conn:
+                breakdown_card = conn.execute(
+                    """
+                    SELECT * FROM cards
+                    WHERE status = 'breakdown'
+                    ORDER BY priority DESC, id ASC
+                    LIMIT 1
+                    """
+                ).fetchone()
+
+            if breakdown_card:
+                await emit({
+                    "type": "agent_status",
+                    "data": {"busy": True, "project_id": breakdown_card["project_id"], "card_id": breakdown_card["id"]},
+                })
+                try:
+                    created_subtasks = await decompose_breakdown_card(breakdown_card["id"])
+                    await emit({"type": "card_updated", "data": {"id": breakdown_card["id"], "status": "on_deck"}})
+                    if created_subtasks:
+                        await emit({"type": "inbox_updated", "data": {"card_id": breakdown_card["id"]}})
+                finally:
+                    await emit({
+                        "type": "agent_status",
+                        "data": {"busy": False, "project_id": breakdown_card["project_id"], "card_id": breakdown_card["id"]},
                     })
 
             with get_conn() as conn:
