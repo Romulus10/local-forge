@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { Bot, Brain, Eye, FolderGit2, Inbox, Kanban, MessageSquare, Network, Plus, Send, Sparkles, Trash2 } from "lucide-react";
+import { Bot, Brain, Eye, FolderGit2, GitBranch, Inbox, Kanban, MessageSquare, Network, Plus, Send, Sparkles, Trash2 } from "lucide-react";
 import { api } from "./api";
+import { GitSettingsModal } from "./components/GitSettingsModal";
 import { InboxTab } from "./components/InboxTab";
 import { MindMapTab } from "./components/MindMapTab";
 import { ReviewModal } from "./components/ReviewModal";
@@ -38,6 +39,7 @@ export default function App() {
   const [newCardDesc, setNewCardDesc] = useState("");
   const [newProjName, setNewProjName] = useState("");
   const [reviewCard, setReviewCard] = useState<Card | null>(null);
+  const [showGitSettings, setShowGitSettings] = useState(false);
   const chatEndRef = useRef<HTMLDivElement>(null);
 
   const refreshInbox = () => {
@@ -232,11 +234,17 @@ export default function App() {
               </button>
             </div>
           </div>
-          {busy && (
-            <span style={{ fontSize: 11, color: "var(--amber)", background: "rgba(255,159,67,0.12)", padding: "4px 10px", borderRadius: 999, border: "1px solid var(--amber)" }}>
-              ● AGENT ACTIVE
-            </span>
-          )}
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            {busy && (
+              <span style={{ fontSize: 11, color: "var(--amber)", background: "rgba(255,159,67,0.12)", padding: "4px 10px", borderRadius: 999, border: "1px solid var(--amber)" }}>
+                ● AGENT ACTIVE
+              </span>
+            )}
+            <button onClick={() => setShowGitSettings(true)} title="Configure Git Author & HTTPS Push Token">
+              <GitBranch size={13} style={{ verticalAlign: "middle", marginRight: 5 }} />
+              Git Auth
+            </button>
+          </div>
         </header>
 
         {/* Mobile Projects View */}
@@ -319,8 +327,14 @@ export default function App() {
                             }}
                           >
                             {c.parent_card_id && (
-                              <div style={{ fontSize: 10, color: "var(--cyan)", marginBottom: 2 }}>
-                                ↳ Subtask of #{c.parent_card_id}
+                              <div style={{ fontSize: 10, color: "var(--cyan)", marginBottom: 2, display: "flex", justifyContent: "space-between" }}>
+                                <span>↳ Subtask of #{c.parent_card_id}</span>
+                                {c.commit_sha && <span style={{ color: "var(--amber)", fontFamily: "monospace" }}>{c.commit_sha}</span>}
+                              </div>
+                            )}
+                            {c.branch_name && (
+                              <div style={{ fontSize: 10, color: "var(--cyan)", marginBottom: 3, display: "flex", alignItems: "center", gap: 4 }}>
+                                <GitBranch size={10} /> {c.branch_name}
                               </div>
                             )}
                             <div style={{ fontWeight: 600, marginBottom: 4 }}>{c.title}</div>
@@ -533,6 +547,7 @@ export default function App() {
           }}
         />
       )}
+      {showGitSettings && <GitSettingsModal onClose={() => setShowGitSettings(false)} />}
     </div>
   );
 }

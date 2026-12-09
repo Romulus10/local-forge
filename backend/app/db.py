@@ -14,6 +14,7 @@ def init_db() -> None:
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     settings.skills_dir.mkdir(parents=True, exist_ok=True)
     settings.projects_dir.mkdir(parents=True, exist_ok=True)
+    settings.worktrees_dir.mkdir(parents=True, exist_ok=True)
 
     with get_conn() as conn:
         conn.executescript(
@@ -37,6 +38,10 @@ def init_db() -> None:
                 description TEXT DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'backlog',
                 priority INTEGER NOT NULL DEFAULT 0,
+                worktree_path TEXT,
+                branch_name TEXT,
+                base_branch TEXT,
+                commit_sha TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -118,11 +123,19 @@ def init_db() -> None:
                 archived INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS settings_kv (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             """
         )
         cols = [r["name"] for r in conn.execute("PRAGMA table_info(cards)").fetchall()]
         if "parent_card_id" not in cols:
             conn.execute("ALTER TABLE cards ADD COLUMN parent_card_id INTEGER REFERENCES cards(id) ON DELETE CASCADE")
+        for col_name in ("worktree_path", "branch_name", "base_branch", "commit_sha"):
+            if col_name not in cols:
+                conn.execute(f"ALTER TABLE cards ADD COLUMN {col_name} TEXT")
         skill_cols = [r["name"] for r in conn.execute("PRAGMA table_info(skills)").fetchall()]
         if "fail_count" not in skill_cols:
             conn.execute("ALTER TABLE skills ADD COLUMN fail_count INTEGER NOT NULL DEFAULT 0")

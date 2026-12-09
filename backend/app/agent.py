@@ -6,6 +6,7 @@ from typing import Any, Callable, Coroutine
 
 from .config import settings
 from .db import get_conn, utc_now
+from .git_ops import auto_commit_subtask, ensure_parent_worktree, get_root_card, resolve_card_workspace
 from .inbox import create_inbox_item
 from .llm import Priority, chat_completion
 from .memory import record_skill_outcome, reflect_and_learn, retrieve_context
@@ -124,6 +125,7 @@ async def run_agent_turn(
             (project_id, card_id, card_id),
         ).fetchall()
 
+    workspace_path = resolve_card_workspace(project_id, card_id)
     user_msg = _save_message(project_id, card_id, "user", user_text)
     await emit({"type": "message", "data": user_msg})
 
@@ -182,7 +184,7 @@ async def run_agent_turn(
                 except Exception:
                     args = {}
 
-                result = await asyncio.to_thread(execute_tool, project_path, fn_name, args, project_id, card_id)
+                result = await asyncio.to_thread(execute_tool, workspace_path, fn_name, args, project_id, card_id)
                 tool_msg = _save_message(project_id, card_id, "tool", f"[{fn_name}] {result[:1500]}")
                 await emit({"type": "message", "data": tool_msg})
                 if fn_name == "send_inbox_report":
@@ -205,13 +207,10 @@ async def run_agent_turn(
 
 
 async def _run_deterministic_verify(project_id: int, card_id: int, verify_cmd: str) -> tuple[bool, str]:
-    with get_conn() as conn:
-        proj_row = conn.execute("SELECT path FROM projects WHERE id = ?", (project_id,)).fetchone()
-    if not proj_row:
-        return True, ""
+    workspace_path = resolve_card_workspace(project_id, card_id)
     v_res = await asyncio.to_thread(
         execute_tool,
-        Path(proj_row["path"]),
+        workspace_path,
         "run_command",
         {"command": verify_cmd},
     )
@@ -235,23 +234,23 @@ async def execute_kanban_card(card: Any) -> None:
             "UPDATE cards SET status = 'in_progress', updated_at = ? WHERE id = ?",
             (now, card_id),
         )
+
+    # Provision (or reuse) the top-level parent's isolated Git worktree
+    wt_path = await asyncio.to_thread(ensure_parent_worktree, card_id)
     await emit({"type": "card_updated", "data": {"id": card_id, "status": "in_progress"}})
 
     desc = card["description"] or "No extra details."
     preflight_ctx = ""
     m_files = re.search(r"Target files:\s*(.+)", desc)
     if m_files and m_files.group(1).strip() != "auto":
-        with get_conn() as conn:
-            proj_row = conn.execute("SELECT path FROM projects WHERE id = ?", (project_id,)).fetchone()
-        if proj_row:
-            snippets = []
-            for rel in [x.strip() for x in m_files.group(1).split(",") if x.strip()][:3]:
-                snippets.append(
-                    f"--- {rel} ---\n"
-                    f"{execute_tool(Path(proj_row['path']), 'read_file', {'path': rel, 'start_line': 1, 'end_line': 120})}"
-                )
-            if snippets:
-                preflight_ctx = "\n\nPre-loaded target files:\n" + "\n".join(snippets)
+        snippets = []
+        for rel in [x.strip() for x in m_files.group(1).split(",") if x.strip()][:3]:
+            snippets.append(
+                f"--- {rel} ---\n"
+                f"{execute_tool(wt_path, 'read_file', {'path': rel, 'start_line': 1, 'end_line': 120})}"
+            )
+        if snippets:
+            preflight_ctx = "\n\nPre-loaded target files:\n" + "\n".join(snippets)
 
     used_skills: list[int] = []
     prompt = f"Execute Kanban task: {card['title']}\n\nDetails:\n{desc}{preflight_ctx}"
@@ -270,6 +269,12 @@ async def execute_kanban_card(card: Any) -> None:
             retry_transcript = await run_agent_turn(project_id, card_id, fix_prompt, used_skill_ids=used_skills)
             transcript += "\n" + retry_transcript
             verify_passed, _ = await _run_deterministic_verify(project_id, card_id, verify_cmd)
+
+    # Auto-commit completed subtask changes onto the parent worktree branch
+    commit_sha = await asyncio.to_thread(auto_commit_subtask, card_id, card["title"])
+    if commit_sha:
+        c_msg = _save_message(project_id, card_id, "tool", f"[git worktree commit] {commit_sha} — task(#{card_id}): {card['title']}")
+        await emit({"type": "message", "data": c_msg})
 
     disabled = record_skill_outcome(used_skills, passed=verify_passed)
     if disabled:
@@ -304,6 +309,9 @@ async def execute_kanban_card(card: Any) -> None:
                     p_row = conn.execute("SELECT title FROM cards WHERE id = ?", (parent_card_id,)).fetchone()
                     parent_title = p_row["title"] if p_row else f"#{parent_card_id}"
 
+    root_info = get_root_card(card_id) or {}
+    branch_label = root_info.get("branch_name") or "main"
+
     # Build deterministic zero-LLM Inbox completion report
     has_verify = bool(m_verify and m_verify.group(1).strip())
     verify_line = "PASS" if (has_verify and verify_passed) else ("FAIL" if has_verify else "Not configured")
@@ -313,6 +321,7 @@ async def execute_kanban_card(card: Any) -> None:
     )
     report_lines = [
         f"Ticket #{card_id} ({card['title']}) moved to Reviewing.",
+        f"Worktree Branch: {branch_label}" + (f" (commit {commit_sha})" if commit_sha else ""),
         f"Verification: {verify_line}",
         "",
         "Agent Summary:",
@@ -335,8 +344,8 @@ async def execute_kanban_card(card: Any) -> None:
             project_id,
             parent_card_id,
             "epic",
-            f"Epic Ready for Review: {parent_title}",
-            f"All subtasks under #{parent_card_id} ({parent_title}) have reached Reviewing/Done.",
+            f"Epic Ready to Ship: {parent_title}",
+            f"All subtasks under #{parent_card_id} ({parent_title}) are complete on worktree branch '{branch_label}'. Open Code Review on the parent card to Commit, Merge, or Push.",
         )
         await emit({"type": "card_updated", "data": {"id": parent_card_id, "status": "reviewing"}})
         await emit({"type": "inbox_updated", "data": epic_item})

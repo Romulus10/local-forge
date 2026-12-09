@@ -25,6 +25,9 @@ vi.mock("./api", () => ({
     getCardDiff: vi.fn(),
     saveFile: vi.fn(),
     submitReview: vi.fn(),
+    shipCard: vi.fn(),
+    getGitSettings: vi.fn(),
+    saveGitSettings: vi.fn(),
     getMindMap: vi.fn(),
     annotateMindMapNode: vi.fn(),
     listInbox: vi.fn(),
@@ -197,6 +200,61 @@ describe("Local Forge UI", () => {
         [{ file_path: "app.py", line_number: 12, comment: "Handle None" }],
         false
       )
+    );
+  });
+
+  it("allows Commit & Ship on a root parent card with an active Git worktree", async () => {
+    vi.mocked(api.getCardDiff).mockResolvedValue({
+      is_git: true,
+      is_root_card: true,
+      worktree_active: true,
+      branch_name: "forge/task-100-epic",
+      base_branch: "main",
+      has_origin: true,
+      commits: ["a1b2c3d task(#101): Step 1"],
+      files: [{ path: "app.py", status: "M", diff: "+VALUE = 42", content: "VALUE = 42" }],
+    });
+    vi.mocked(api.shipCard).mockResolvedValue({
+      ok: true,
+      merged: true,
+      pushed_ref: "origin/main",
+      worktree_cleaned: true,
+    });
+
+    const onClose = vi.fn();
+    const onSubmitted = vi.fn();
+    render(
+      <ReviewModal
+        card={{
+          id: 100,
+          project_id: 1,
+          parent_card_id: null,
+          title: "Epic Feature",
+          description: "",
+          status: "reviewing",
+          priority: 0,
+          branch_name: "forge/task-100-epic",
+          base_branch: "main",
+          created_at: "2026-01-01",
+          updated_at: "2026-01-01",
+        }}
+        onClose={onClose}
+        onSubmitted={onSubmitted}
+      />
+    );
+
+    await waitFor(() => expect(screen.getByText("Commit & Ship Worktree")).toBeTruthy());
+    expect(screen.getByText("a1b2c3d task(#101): Step 1")).toBeTruthy();
+
+    fireEvent.click(screen.getByText("Commit & Ship"));
+    await waitFor(() =>
+      expect(api.shipCard).toHaveBeenCalledWith(100, {
+        commit_message: "feat: Epic Feature (#100)",
+        merge_to_base: true,
+        squash: false,
+        push_to_origin: false,
+        cleanup_worktree: true,
+      })
     );
   });
 });

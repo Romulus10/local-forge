@@ -1,4 +1,17 @@
-import { Card, CardStatus, DiffFile, InboxItem, Memory, Message, MindMapNode, Project, ReviewComment, Skill } from "./types";
+import {
+  Card,
+  CardDiffResponse,
+  CardStatus,
+  GitSettings,
+  InboxItem,
+  Memory,
+  Message,
+  MindMapNode,
+  Project,
+  ReviewComment,
+  ShipOptions,
+  Skill,
+} from "./types";
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -52,16 +65,31 @@ export const api = {
     req<Skill>(`/api/skills/${id}`, { method: "PATCH", body: JSON.stringify({ enabled }) }),
   deleteSkill: (id: number) => req<{ ok: boolean }>(`/api/skills/${id}`, { method: "DELETE" }),
 
-  getCardDiff: (cardId: number) => req<{ is_git: boolean; files: DiffFile[] }>(`/api/cards/${cardId}/diff`),
-  saveFile: (projectId: number, path: string, content: string) =>
+  getCardDiff: (cardId: number) => req<CardDiffResponse>(`/api/cards/${cardId}/diff`),
+  saveFile: (projectId: number, path: string, content: string, cardId?: number | null) =>
     req<{ ok: boolean }>(`/api/projects/${projectId}/file`, {
       method: "PUT",
-      body: JSON.stringify({ path, content }),
+      body: JSON.stringify({ path, content, card_id: cardId ?? null }),
     }),
   submitReview: (cardId: number, comments: ReviewComment[], approve: boolean) =>
     req<{ ok: boolean; created_children: Card[] }>(`/api/cards/${cardId}/review`, {
       method: "POST",
       body: JSON.stringify({ comments, approve }),
+    }),
+  shipCard: (cardId: number, opts: ShipOptions) =>
+    req<{ ok: boolean; merged: boolean; pushed_ref: string | null; worktree_cleaned: boolean }>(
+      `/api/cards/${cardId}/ship`,
+      {
+        method: "POST",
+        body: JSON.stringify(opts),
+      }
+    ),
+
+  getGitSettings: () => req<GitSettings>("/api/git/settings"),
+  saveGitSettings: (body: { author_name?: string; author_email?: string; https_token?: string }) =>
+    req<GitSettings>("/api/git/settings", {
+      method: "PUT",
+      body: JSON.stringify(body),
     }),
 
   getMindMap: (projectId: number) => req<{ root: MindMapNode }>(`/api/projects/${projectId}/mindmap`),

@@ -12,6 +12,13 @@ from pydantic import BaseModel
 from .agent import emit, kanban_worker_loop, register_listener, run_agent_turn, unregister_listener
 from .config import settings
 from .db import get_conn, init_db, sync_projects_from_disk, utc_now
+from .git_ops import (
+    get_public_git_settings,
+    inspect_card_diff,
+    resolve_card_workspace,
+    save_git_settings,
+    ship_card_worktree,
+)
 from .inbox import create_inbox_item, get_inbox_item, list_inbox_items
 from .llm import chat_completion, llm_health
 from .tools import _resolve_safe
@@ -79,6 +86,7 @@ class SkillUpdate(BaseModel):
 class FileWriteRequest(BaseModel):
     path: str
     content: str
+    card_id: int | None = None
 
 
 class ReviewCommentInput(BaseModel):
@@ -90,6 +98,20 @@ class ReviewCommentInput(BaseModel):
 class ReviewSubmitRequest(BaseModel):
     comments: list[ReviewCommentInput] = []
     approve: bool = False
+
+
+class ShipCardRequest(BaseModel):
+    commit_message: str = ""
+    merge_to_base: bool = True
+    squash: bool = False
+    push_to_origin: bool = False
+    cleanup_worktree: bool = True
+
+
+class GitSettingsRequest(BaseModel):
+    author_name: str | None = None
+    author_email: str | None = None
+    https_token: str | None = None
 
 
 @app.get("/api/health")
@@ -196,6 +218,16 @@ async def promote_subtasks(card_id: int) -> dict[str, Any]:
 @app.delete("/api/cards/{card_id}")
 def delete_card(card_id: int) -> dict[str, bool]:
     with get_conn() as conn:
+        row = conn.execute("SELECT project_id, worktree_path FROM cards WHERE id = ?", (card_id,)).fetchone()
+        if row and row["worktree_path"]:
+            proj = conn.execute("SELECT path FROM projects WHERE id = ?", (row["project_id"],)).fetchone()
+            wt = Path(row["worktree_path"])
+            if proj and wt.exists():
+                subprocess.run(
+                    ["git", "worktree", "remove", "--force", str(wt)],
+                    cwd=Path(proj["path"]),
+                    capture_output=True,
+                )
         conn.execute("DELETE FROM cards WHERE id = ?", (card_id,))
     return {"ok": True}
 
@@ -287,82 +319,58 @@ def delete_skill(skill_id: int) -> dict[str, bool]:
 
 @app.get("/api/cards/{card_id}/diff")
 def get_card_diff(card_id: int) -> dict[str, Any]:
-    with get_conn() as conn:
-        card = conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()
-        if not card:
-            raise HTTPException(status_code=404, detail="Card not found")
-        proj = conn.execute("SELECT * FROM projects WHERE id = ?", (card["project_id"],)).fetchone()
-        if not proj:
-            raise HTTPException(status_code=404, detail="Project not found")
-
-    root = Path(proj["path"]).resolve()
-    is_git = subprocess.run(
-        ["git", "rev-parse", "--is-inside-work-tree"],
-        cwd=root,
-        capture_output=True,
-        text=True,
-    ).returncode == 0
-
-    files: list[dict[str, Any]] = []
-    if is_git:
-        status_proc = subprocess.run(
-            ["git", "status", "--porcelain"],
-            cwd=root,
-            capture_output=True,
-            text=True,
-        )
-        seen: set[str] = set()
-        for line in status_proc.stdout.splitlines():
-            if len(line) < 4:
-                continue
-            rel = line[3:].strip().strip('"')
-            if " -> " in rel:
-                rel = rel.split(" -> ", 1)[1]
-            if rel in seen:
-                continue
-            seen.add(rel)
-            diff_proc = subprocess.run(
-                ["git", "diff", "HEAD", "--", rel],
-                cwd=root,
-                capture_output=True,
-                text=True,
-            )
-            target = root / rel
-            content = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
-            files.append({
-                "path": rel,
-                "status": line[:2].strip() or "M",
-                "diff": diff_proc.stdout or "(untracked or new file)",
-                "content": content,
-            })
-    else:
-        candidates = [
-            p for p in root.rglob("*")
-            if p.is_file() and not any(part.startswith(".") for part in p.relative_to(root).parts)
-        ]
-        candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-        for p in candidates[:15]:
-            rel = str(p.relative_to(root))
-            files.append({
-                "path": rel,
-                "status": "recent",
-                "diff": "(non-git project: showing current file)",
-                "content": p.read_text(encoding="utf-8", errors="replace"),
-            })
-
-    return {"is_git": is_git, "files": files}
+    try:
+        return inspect_card_diff(card_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
 
 
 @app.put("/api/projects/{project_id}/file")
 def save_project_file(project_id: int, body: FileWriteRequest) -> dict[str, Any]:
-    with get_conn() as conn:
-        proj = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
-        if not proj:
-            raise HTTPException(status_code=404, detail="Project not found")
-    target = _resolve_safe(Path(proj["path"]), body.path)
+    try:
+        workspace = resolve_card_workspace(project_id, body.card_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    target = _resolve_safe(workspace, body.path)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(body.content, encoding="utf-8")
     return {"ok": True, "path": body.path}
+
+
+@app.post("/api/cards/{card_id}/ship")
+async def ship_card(card_id: int, body: ShipCardRequest) -> dict[str, Any]:
+    try:
+        res = await asyncio.to_thread(
+            ship_card_worktree,
+            card_id,
+            body.commit_message,
+            body.merge_to_base,
+            body.squash,
+            body.push_to_origin,
+            body.cleanup_worktree,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    await emit({"type": "card_updated", "data": {"id": card_id, "status": "done"}})
+    await emit({"type": "inbox_updated", "data": {"card_id": card_id}})
+    return res
+
+
+@app.get("/api/git/settings")
+def read_git_settings() -> dict[str, Any]:
+    return get_public_git_settings()
+
+
+@app.put("/api/git/settings")
+def update_git_settings_endpoint(body: GitSettingsRequest) -> dict[str, Any]:
+    return save_git_settings(
+        author_name=body.author_name,
+        author_email=body.author_email,
+        https_token=body.https_token,
+    )
 
 
 @app.post("/api/cards/{card_id}/review")

@@ -9,6 +9,9 @@ class Settings(BaseSettings):
     data_dir: Path = Path("/app/data")
     projects_dir: Path = Path("/app/projects")
     max_agent_steps: int = 15
+    git_author_name: str = "Local Forge"
+    git_author_email: str = "local-forge@localhost"
+    git_https_token: str = ""
 
     @property
     def db_path(self) -> Path:
@@ -17,6 +20,10 @@ class Settings(BaseSettings):
     @property
     def skills_dir(self) -> Path:
         return self.data_dir / "skills"
+
+    @property
+    def worktrees_dir(self) -> Path:
+        return self.data_dir / "worktrees"
 
 
 settings = Settings()

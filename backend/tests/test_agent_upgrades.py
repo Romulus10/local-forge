@@ -33,10 +33,12 @@ async def test_static_system_prompt_keeps_kv_cache_clean(monkeypatch: pytest.Mon
 
 
 @pytest.mark.asyncio
-async def test_kanban_ready_only_execution_retry_and_parent_auto_advance(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+async def test_kanban_ready_only_execution_retry_worktree_and_parent_auto_advance(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     proj = tmp_path / "projects" / "demo"
-    broken_file = proj / "mod.py"
-    broken_file.write_text("def val():\n    return 1\n", encoding="utf-8")
+    main_file = proj / "mod.py"
+    main_file.write_text("def val():\n    return 1\n", encoding="utf-8")
 
     now = utc_now()
     with get_conn() as conn:
@@ -58,11 +60,13 @@ async def test_kanban_ready_only_execution_retry_and_parent_auto_advance(monkeyp
         )
         on_deck_card = dict(conn.execute("SELECT * FROM cards WHERE id = ?", (cur.lastrowid,)).fetchone())
 
-    # Cards in 'on_deck' MUST NOT be executed
+    # Cards in 'on_deck' MUST NOT be executed or provision a worktree
     await execute_kanban_card(on_deck_card)
     with get_conn() as conn:
         still_on_deck = conn.execute("SELECT status FROM cards WHERE id = ?", (on_deck_card["id"],)).fetchone()
+        parent_before = conn.execute("SELECT worktree_path FROM cards WHERE id = ?", (parent_id,)).fetchone()
     assert still_on_deck["status"] == "on_deck"
+    assert parent_before["worktree_path"] is None
 
     # Promote subtask to 'ready'
     with get_conn() as conn:
@@ -108,14 +112,19 @@ async def test_kanban_ready_only_execution_retry_and_parent_auto_advance(monkeyp
 
     await execute_kanban_card(ready_card)
 
-    assert "return 42" in broken_file.read_text(encoding="utf-8")
     with get_conn() as conn:
         msgs = [r["content"] for r in conn.execute("SELECT content FROM messages WHERE card_id = ?", (ready_card["id"],)).fetchall()]
-        updated_child = conn.execute("SELECT status FROM cards WHERE id = ?", (ready_card["id"],)).fetchone()
-        updated_parent = conn.execute("SELECT status FROM cards WHERE id = ?", (parent_id,)).fetchone()
+        updated_child = conn.execute("SELECT status, commit_sha FROM cards WHERE id = ?", (ready_card["id"],)).fetchone()
+        updated_parent = conn.execute("SELECT status, worktree_path, branch_name FROM cards WHERE id = ?", (parent_id,)).fetchone()
+
+    # Main repo branch stays untouched while isolated parent worktree has the committed change!
+    assert "return 1" in main_file.read_text(encoding="utf-8")
+    wt_file = Path(updated_parent["worktree_path"]) / "mod.py"
+    assert "return 42" in wt_file.read_text(encoding="utf-8")
+    assert updated_child["commit_sha"] is not None
+    assert updated_parent["branch_name"].startswith(f"forge/task-{parent_id}-")
 
     assert any("[deterministic verify: FAIL]" in m for m in msgs)
     assert any("[deterministic verify: PASS]" in m for m in msgs)
     assert updated_child["status"] == "reviewing"
-    # Parent auto-advanced from 'on_deck' to 'reviewing' because all subtasks reached 'reviewing'
     assert updated_parent["status"] == "reviewing"
