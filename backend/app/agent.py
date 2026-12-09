@@ -402,7 +402,7 @@ def get_work_queue() -> dict[str, Any]:
 async def _next_job() -> dict[str, Any] | None:
     with get_conn() as conn:
         for status, label in _STAGE_ORDER:
-            row = conn.execute(
+            rows = conn.execute(
                 "SELECT * FROM cards WHERE status = ? ORDER BY priority DESC, id ASC", (status,)
             ).fetchall()
             for row in rows:

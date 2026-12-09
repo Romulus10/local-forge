@@ -180,3 +180,19 @@ def test_recover_interrupted_in_progress_cards(tmp_path):
     with get_conn() as conn:
         assert conn.execute("SELECT status FROM cards WHERE id=?", (a,)).fetchone()["status"] == "ready"
         assert conn.execute("SELECT status FROM cards WHERE id=?", (b,)).fetchone()["status"] == "on_deck"
+
+
+@pytest.mark.asyncio
+async def test_next_job_picks_up_triage_card(tmp_path):
+    from app import agent
+    from app.db import get_conn, utc_now, init_db
+    init_db()
+    now = utc_now()
+    with get_conn() as conn:
+        pid = conn.execute("INSERT INTO projects (name, path, created_at) VALUES ('nj', ?, ?)", (str(tmp_path), now)).lastrowid
+        cid = conn.execute("INSERT INTO cards (project_id, title, description, status, created_at, updated_at) VALUES (?,?,?,?,?,?)",
+                           (pid, "triage-job", "", "triage", now, now)).lastrowid
+    job = await agent._next_job()
+    assert job is not None
+    assert job["card"]["id"] == cid
+    assert job["stage"] == "triage"
