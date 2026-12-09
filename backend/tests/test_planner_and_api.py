@@ -163,3 +163,20 @@ def test_work_queue_orders_single_file(tmp_path, monkeypatch):
     assert q["current"] is None
     assert [p["stage"] for p in q["pending"]] == ["triage", "breakdown", "ready"]
     assert [p["position"] for p in q["pending"]] == [1, 2, 3]
+
+
+def test_recover_interrupted_in_progress_cards(tmp_path):
+    from app import agent
+    from app.db import get_conn, utc_now, init_db
+    init_db()
+    now = utc_now()
+    with get_conn() as conn:
+        pid = conn.execute("INSERT INTO projects (name, path, created_at) VALUES ('r', ?, ?)", (str(tmp_path), now)).lastrowid
+        a = conn.execute("INSERT INTO cards (project_id, title, description, status, run_attempts, created_at, updated_at) VALUES (?,?,?,?,?,?,?)",
+                         (pid, "fresh", "", "in_progress", 1, now, now)).lastrowid
+        b = conn.execute("INSERT INTO cards (project_id, title, description, status, run_attempts, created_at, updated_at) VALUES (?,?,?,?,?,?,?)",
+                         (pid, "stuck", "", "in_progress", 3, now, now)).lastrowid
+    agent.recover_interrupted_work()
+    with get_conn() as conn:
+        assert conn.execute("SELECT status FROM cards WHERE id=?", (a,)).fetchone()["status"] == "ready"
+        assert conn.execute("SELECT status FROM cards WHERE id=?", (b,)).fetchone()["status"] == "on_deck"

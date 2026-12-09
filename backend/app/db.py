@@ -136,6 +136,8 @@ def init_db() -> None:
         for col_name in ("worktree_path", "branch_name", "base_branch", "commit_sha"):
             if col_name not in cols:
                 conn.execute(f"ALTER TABLE cards ADD COLUMN {col_name} TEXT")
+        if "run_attempts" not in cols:
+            conn.execute("ALTER TABLE cards ADD COLUMN run_attempts INTEGER NOT NULL DEFAULT 0")
         skill_cols = [r["name"] for r in conn.execute("PRAGMA table_info(skills)").fetchall()]
         if "fail_count" not in skill_cols:
             conn.execute("ALTER TABLE skills ADD COLUMN fail_count INTEGER NOT NULL DEFAULT 0")

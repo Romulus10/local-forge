@@ -231,9 +231,14 @@ async def execute_kanban_card(card: Any) -> None:
         if not current or current["status"] != "ready":
             return
         conn.execute(
-            "UPDATE cards SET status = 'in_progress', updated_at = ? WHERE id = ?",
+            "UPDATE cards SET status = 'in_progress', run_attempts = run_attempts + 1, updated_at = ? WHERE id = ?",
             (now, card_id),
         )
+        attempts = conn.execute("SELECT run_attempts FROM cards WHERE id = ?", (card_id,)).fetchone()["run_attempts"]
+        prior = conn.execute(
+            "SELECT role, content FROM messages WHERE card_id = ? AND role IN ('tool','assistant') ORDER BY id DESC LIMIT 8",
+            (card_id,),
+        ).fetchall() if attempts > 1 else []
 
     # Provision (or reuse) the top-level parent's isolated Git worktree
     wt_path = await asyncio.to_thread(ensure_parent_worktree, card_id)
@@ -253,7 +258,15 @@ async def execute_kanban_card(card: Any) -> None:
             preflight_ctx = "\n\nPre-loaded target files:\n" + "\n".join(snippets)
 
     used_skills: list[int] = []
-    prompt = f"Execute Kanban task: {card['title']}\n\nDetails:\n{desc}{preflight_ctx}"
+    resume_ctx = ""
+    if prior:
+        recap = "\n".join(f"- [{r['role']}] {r['content'][:300]}" for r in reversed(prior))
+        resume_ctx = (
+            "\n\nRESUMING: a previous attempt was interrupted (app restart/crash). The workspace may already contain "
+            "some of its edits. Inspect current file contents before changing anything and do NOT redo finished work. "
+            f"Most recent activity:\n{recap}"
+        )
+    prompt = f"Execute Kanban task: {card['title']}\n\nDetails:\n{desc}{preflight_ctx}{resume_ctx}"
     transcript = await run_agent_turn(project_id, card_id, prompt, used_skill_ids=used_skills)
 
     verify_passed = True
@@ -408,10 +421,48 @@ async def _run_job(job: dict[str, Any]) -> None:
         await execute_kanban_card(card)
 
 
+MAX_RUN_ATTEMPTS = 3
+
+
+def recover_interrupted_work() -> list[dict[str, Any]]:
+    """
+    Run once at startup. Cards left 'in_progress' by a crash/quit are re-queued to 'ready' so the
+    worker resumes them (edits already made in the worktree are kept; the prompt tells the agent
+    to inspect before redoing). After MAX_RUN_ATTEMPTS they go to 'on_deck' with an Inbox blocker.
+    Triage/Breakdown are stateless (card stays in its column), so they simply re-run.
+    """
+    recovered: list[dict[str, Any]] = []
+    now = utc_now()
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM cards WHERE status = 'in_progress'").fetchall()
+        for r in rows:
+            if r["run_attempts"] >= MAX_RUN_ATTEMPTS:
+                new_status = "on_deck"
+            else:
+                new_status = "ready"
+            conn.execute("UPDATE cards SET status = ?, updated_at = ? WHERE id = ?", (new_status, now, r["id"]))
+            recovered.append({"card": dict(r), "status": new_status})
+    for item in recovered:
+        c = item["card"]
+        if item["status"] == "ready":
+            body = (f"Ticket #{c['id']} ({c['title']}) was interrupted by an app restart. It has been re-queued "
+                    f"(attempt {c['run_attempts'] + 1}/{MAX_RUN_ATTEMPTS}) and will resume from the worktree's current state.")
+            create_inbox_item(c["project_id"], c["id"], "report", f"Resumed after restart: {c['title']}", body)
+        else:
+            body = (f"Ticket #{c['id']} ({c['title']}) was interrupted {c['run_attempts']} times and was moved back to "
+                    "On Deck for human review. Check its worktree and promote it to Ready to retry.")
+            create_inbox_item(c["project_id"], c["id"], "blocker", f"Needs attention: {c['title']}", body)
+    return recovered
+
+
 async def kanban_worker_loop() -> None:
     """Process exactly ONE ticket at a time, in queue order (triage -> breakdown -> ready)."""
     global _kanban_running, _current_job
     _kanban_running = True
+    try:
+        recover_interrupted_work()
+    except Exception as exc:
+        await emit({"type": "error", "data": f"recovery failed: {exc}"})
     while _kanban_running:
         worked = False
         try:
@@ -434,6 +485,14 @@ async def kanban_worker_loop() -> None:
         except Exception as exc:
             if _current_job:
                 _failed_cards.add((_current_job["card_id"], _current_job["stage"]))
+                if _current_job["stage"] == "ready":
+                    # don't leave the card stranded in 'in_progress'
+                    with get_conn() as conn:
+                        conn.execute("UPDATE cards SET status = 'on_deck', updated_at = ? WHERE id = ? AND status = 'in_progress'",
+                                     (utc_now(), _current_job["card_id"]))
+                    create_inbox_item(_current_job["project_id"], _current_job["card_id"], "blocker",
+                                      f"Execution failed: {_current_job['title']}", f"Moved back to On Deck. Error: {exc}")
+                    await emit({"type": "card_updated", "data": {"id": _current_job["card_id"], "status": "on_deck"}})
             _current_job = None
             await emit({"type": "error", "data": str(exc)})
             await emit({"type": "queue_updated", "data": {}})
