@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+
+# Runtime data & models (keep .gitkeep)
+models/*
+!models/.gitkeep
+data/*
+!data/.gitkeep
+
+# Environment
+.env

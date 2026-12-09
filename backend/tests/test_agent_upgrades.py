@@ -1,0 +1,121 @@
+import json
+from pathlib import Path
+import pytest
+
+from app.agent import execute_kanban_card, run_agent_turn
+from app.db import get_conn, utc_now
+
+
+@pytest.mark.asyncio
+async def test_static_system_prompt_keeps_kv_cache_clean(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = utc_now()
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO memories (project_id, content, tags, created_at) VALUES (1, 'Always run ruff check', 'ruff,lint', ?)",
+            (now,),
+        )
+
+    captured_messages: list[list[dict]] = []
+
+    async def fake_chat(messages, **kwargs):
+        captured_messages.append(messages)
+        return {"choices": [{"message": {"content": "Checked!"}}]}
+
+    monkeypatch.setattr("app.agent.chat_completion", fake_chat)
+
+    await run_agent_turn(1, None, "Please run ruff lint")
+    await run_agent_turn(1, None, "Unrelated question about architecture")
+
+    assert captured_messages[0][0]["role"] == "system"
+    assert captured_messages[0][0]["content"] == captured_messages[1][0]["content"]
+    assert "Always run ruff check" not in captured_messages[0][0]["content"]
+    assert "Always run ruff check" in captured_messages[0][-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_kanban_ready_only_execution_retry_and_parent_auto_advance(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    proj = tmp_path / "projects" / "demo"
+    broken_file = proj / "mod.py"
+    broken_file.write_text("def val():\n    return 1\n", encoding="utf-8")
+
+    now = utc_now()
+    with get_conn() as conn:
+        p_cur = conn.execute(
+            """
+            INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at)
+            VALUES (1, 'Parent epic', '', 'on_deck', 5, ?, ?)
+            """,
+            (now, now),
+        )
+        parent_id = p_cur.lastrowid
+
+        cur = conn.execute(
+            """
+            INSERT INTO cards (project_id, parent_card_id, title, description, status, priority, created_at, updated_at)
+            VALUES (1, ?, 'Make val return 42', 'Target files: mod.py\nInstructions: Return 42\nVerify: python3 -c "import mod; assert mod.val() == 42"', 'on_deck', 10, ?, ?)
+            """,
+            (parent_id, now, now),
+        )
+        on_deck_card = dict(conn.execute("SELECT * FROM cards WHERE id = ?", (cur.lastrowid,)).fetchone())
+
+    # Cards in 'on_deck' MUST NOT be executed
+    await execute_kanban_card(on_deck_card)
+    with get_conn() as conn:
+        still_on_deck = conn.execute("SELECT status FROM cards WHERE id = ?", (on_deck_card["id"],)).fetchone()
+    assert still_on_deck["status"] == "on_deck"
+
+    # Promote subtask to 'ready'
+    with get_conn() as conn:
+        conn.execute("UPDATE cards SET status = 'ready' WHERE id = ?", (on_deck_card["id"],))
+        ready_card = dict(conn.execute("SELECT * FROM cards WHERE id = ?", (on_deck_card["id"],)).fetchone())
+
+    turn_count = 0
+
+    async def fake_chat(messages, **kwargs):
+        nonlocal turn_count
+        user_last = messages[-1]["content"]
+        if "Deterministic verification failed" in user_last and turn_count == 1:
+            turn_count += 1
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "fix_1",
+                                    "function": {
+                                        "name": "replace_in_file",
+                                        "arguments": json.dumps(
+                                            {
+                                                "path": "mod.py",
+                                                "search": "return 1",
+                                                "replace": "return 42",
+                                            }
+                                        ),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+        turn_count += 1
+        return {"choices": [{"message": {"content": "Done."}}]}
+
+    monkeypatch.setattr("app.agent.chat_completion", fake_chat)
+    monkeypatch.setattr("app.memory.chat_completion", fake_chat)
+
+    await execute_kanban_card(ready_card)
+
+    assert "return 42" in broken_file.read_text(encoding="utf-8")
+    with get_conn() as conn:
+        msgs = [r["content"] for r in conn.execute("SELECT content FROM messages WHERE card_id = ?", (ready_card["id"],)).fetchall()]
+        updated_child = conn.execute("SELECT status FROM cards WHERE id = ?", (ready_card["id"],)).fetchone()
+        updated_parent = conn.execute("SELECT status FROM cards WHERE id = ?", (parent_id,)).fetchone()
+
+    assert any("[deterministic verify: FAIL]" in m for m in msgs)
+    assert any("[deterministic verify: PASS]" in m for m in msgs)
+    assert updated_child["status"] == "reviewing"
+    # Parent auto-advanced from 'on_deck' to 'reviewing' because all subtasks reached 'reviewing'
+    assert updated_parent["status"] == "reviewing"

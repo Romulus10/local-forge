@@ -1,0 +1,541 @@
+import asyncio
+import re
+import subprocess
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+
+from .agent import emit, kanban_worker_loop, register_listener, run_agent_turn, unregister_listener
+from .config import settings
+from .db import get_conn, init_db, sync_projects_from_disk, utc_now
+from .inbox import create_inbox_item, get_inbox_item, list_inbox_items
+from .llm import chat_completion, llm_health
+from .tools import _resolve_safe
+
+VALID_CARD_STATUSES = {"backlog", "triage", "on_deck", "ready", "in_progress", "reviewing", "done"}
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    init_db()
+    worker_task = asyncio.create_task(kanban_worker_loop())
+    try:
+        yield
+    finally:
+        worker_task.cancel()
+
+
+app = FastAPI(title="Local Forge API", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+class ProjectCreate(BaseModel):
+    name: str
+    description: str = ""
+
+
+class CardCreate(BaseModel):
+    title: str
+    description: str = ""
+    status: str = "backlog"
+    priority: int = 0
+
+
+class CardUpdate(BaseModel):
+    title: str | None = None
+    description: str | None = None
+    status: str | None = None
+    priority: int | None = None
+
+
+class ChatRequest(BaseModel):
+    message: str
+    card_id: int | None = None
+
+
+class SkillUpdate(BaseModel):
+    enabled: bool | None = None
+    instructions: str | None = None
+
+
+class FileWriteRequest(BaseModel):
+    path: str
+    content: str
+
+
+class ReviewCommentInput(BaseModel):
+    file_path: str
+    line_number: int | None = None
+    comment: str
+
+
+class ReviewSubmitRequest(BaseModel):
+    comments: list[ReviewCommentInput] = []
+    approve: bool = False
+
+
+@app.get("/api/health")
+async def health() -> dict[str, Any]:
+    return {"status": "ok", "llm_connected": await llm_health(), "model": settings.llm_model}
+
+
+@app.get("/api/projects")
+def list_projects() -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        sync_projects_from_disk(conn)
+        rows = conn.execute("SELECT * FROM projects ORDER BY id ASC").fetchall()
+        return [dict(r) for r in rows]
+
+
+@app.post("/api/projects")
+def create_project(body: ProjectCreate) -> dict[str, Any]:
+    proj_dir = settings.projects_dir / body.name
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    now = utc_now()
+    with get_conn() as conn:
+        cur = conn.execute(
+            "INSERT INTO projects (name, path, description, created_at) VALUES (?, ?, ?, ?)",
+            (body.name, str(proj_dir), body.description, now),
+        )
+        row = conn.execute("SELECT * FROM projects WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return dict(row)
+
+
+@app.get("/api/projects/{project_id}/cards")
+def list_cards(project_id: int) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM cards WHERE project_id = ? ORDER BY priority DESC, id ASC",
+            (project_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+@app.post("/api/projects/{project_id}/cards")
+async def create_card(project_id: int, body: CardCreate) -> dict[str, Any]:
+    if body.status not in VALID_CARD_STATUSES:
+        raise HTTPException(status_code=400, detail=f"Invalid status: {body.status}")
+    now = utc_now()
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (project_id, body.title, body.description, body.status, body.priority, now, now),
+        )
+        card = dict(conn.execute("SELECT * FROM cards WHERE id = ?", (cur.lastrowid,)).fetchone())
+    await emit({"type": "card_updated", "data": card})
+    return card
+
+
+@app.patch("/api/cards/{card_id}")
+async def update_card(card_id: int, body: CardUpdate) -> dict[str, Any]:
+    if body.status is not None and body.status not in VALID_CARD_STATUSES:
+        raise HTTPException(status_code=400, detail=f"Invalid status: {body.status}")
+    now = utc_now()
+    with get_conn() as conn:
+        existing = conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Card not found")
+        title = body.title if body.title is not None else existing["title"]
+        desc = body.description if body.description is not None else existing["description"]
+        status = body.status if body.status is not None else existing["status"]
+        priority = body.priority if body.priority is not None else existing["priority"]
+        conn.execute(
+            "UPDATE cards SET title = ?, description = ?, status = ?, priority = ?, updated_at = ? WHERE id = ?",
+            (title, desc, status, priority, now, card_id),
+        )
+        parent_id = existing["parent_card_id"]
+        if parent_id is not None and status in ("reviewing", "done"):
+            siblings = conn.execute("SELECT status FROM cards WHERE parent_card_id = ?", (parent_id,)).fetchall()
+            if siblings and all(s["status"] in ("reviewing", "done") for s in siblings):
+                conn.execute(
+                    "UPDATE cards SET status = 'reviewing', updated_at = ? WHERE id = ? AND status = 'on_deck'",
+                    (now, parent_id),
+                )
+        card = dict(conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone())
+    await emit({"type": "card_updated", "data": card})
+    return card
+
+
+@app.post("/api/cards/{card_id}/promote-subtasks")
+async def promote_subtasks(card_id: int) -> dict[str, Any]:
+    now = utc_now()
+    with get_conn() as conn:
+        parent = conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()
+        if not parent:
+            raise HTTPException(status_code=404, detail="Card not found")
+        cur = conn.execute(
+            "UPDATE cards SET status = 'ready', updated_at = ? WHERE parent_card_id = ? AND status = 'on_deck'",
+            (now, card_id),
+        )
+        promoted = cur.rowcount
+    await emit({"type": "card_updated", "data": {"id": card_id, "promoted": promoted}})
+    return {"ok": True, "promoted": promoted}
+
+
+@app.delete("/api/cards/{card_id}")
+def delete_card(card_id: int) -> dict[str, bool]:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM cards WHERE id = ?", (card_id,))
+    return {"ok": True}
+
+
+@app.post("/api/projects/{project_id}/plan")
+async def plan_and_decompose(project_id: int, body: CardCreate) -> dict[str, Any]:
+    """Place a ticket into 'triage' so the background worker decomposes it into 'on_deck'."""
+    now = utc_now()
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at)
+            VALUES (?, ?, ?, 'triage', ?, ?, ?)
+            """,
+            (project_id, body.title, body.description, body.priority, now, now),
+        )
+        parent = dict(conn.execute("SELECT * FROM cards WHERE id = ?", (cur.lastrowid,)).fetchone())
+    await emit({"type": "card_updated", "data": parent})
+    return parent
+
+
+@app.get("/api/projects/{project_id}/messages")
+def list_messages(project_id: int, card_id: int | None = None) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        if card_id is None:
+            rows = conn.execute(
+                "SELECT * FROM messages WHERE project_id = ? AND card_id IS NULL ORDER BY id ASC",
+                (project_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM messages WHERE project_id = ? AND card_id = ? ORDER BY id ASC",
+                (project_id, card_id),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+
+@app.post("/api/projects/{project_id}/chat")
+async def chat(project_id: int, body: ChatRequest) -> dict[str, str]:
+    asyncio.create_task(run_agent_turn(project_id, body.card_id, body.message))
+    return {"status": "started"}
+
+
+@app.get("/api/projects/{project_id}/memories")
+def list_memories(project_id: int) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM memories WHERE project_id = ? OR project_id IS NULL ORDER BY id DESC LIMIT 100",
+            (project_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+@app.delete("/api/memories/{memory_id}")
+def delete_memory(memory_id: int) -> dict[str, bool]:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
+    return {"ok": True}
+
+
+@app.get("/api/skills")
+def list_skills() -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM skills ORDER BY use_count DESC, id DESC").fetchall()
+        return [dict(r) for r in rows]
+
+
+@app.patch("/api/skills/{skill_id}")
+def update_skill(skill_id: int, body: SkillUpdate) -> dict[str, Any]:
+    with get_conn() as conn:
+        existing = conn.execute("SELECT * FROM skills WHERE id = ?", (skill_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Skill not found")
+        enabled = int(body.enabled) if body.enabled is not None else existing["enabled"]
+        instr = body.instructions if body.instructions is not None else existing["instructions"]
+        conn.execute(
+            "UPDATE skills SET enabled = ?, instructions = ?, updated_at = ? WHERE id = ?",
+            (enabled, instr, utc_now(), skill_id),
+        )
+        return dict(conn.execute("SELECT * FROM skills WHERE id = ?", (skill_id,)).fetchone())
+
+
+@app.delete("/api/skills/{skill_id}")
+def delete_skill(skill_id: int) -> dict[str, bool]:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM skills WHERE id = ?", (skill_id,))
+    return {"ok": True}
+
+
+@app.get("/api/cards/{card_id}/diff")
+def get_card_diff(card_id: int) -> dict[str, Any]:
+    with get_conn() as conn:
+        card = conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()
+        if not card:
+            raise HTTPException(status_code=404, detail="Card not found")
+        proj = conn.execute("SELECT * FROM projects WHERE id = ?", (card["project_id"],)).fetchone()
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+
+    root = Path(proj["path"]).resolve()
+    is_git = subprocess.run(
+        ["git", "rev-parse", "--is-inside-work-tree"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+    ).returncode == 0
+
+    files: list[dict[str, Any]] = []
+    if is_git:
+        status_proc = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+        )
+        seen: set[str] = set()
+        for line in status_proc.stdout.splitlines():
+            if len(line) < 4:
+                continue
+            rel = line[3:].strip().strip('"')
+            if " -> " in rel:
+                rel = rel.split(" -> ", 1)[1]
+            if rel in seen:
+                continue
+            seen.add(rel)
+            diff_proc = subprocess.run(
+                ["git", "diff", "HEAD", "--", rel],
+                cwd=root,
+                capture_output=True,
+                text=True,
+            )
+            target = root / rel
+            content = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
+            files.append({
+                "path": rel,
+                "status": line[:2].strip() or "M",
+                "diff": diff_proc.stdout or "(untracked or new file)",
+                "content": content,
+            })
+    else:
+        candidates = [
+            p for p in root.rglob("*")
+            if p.is_file() and not any(part.startswith(".") for part in p.relative_to(root).parts)
+        ]
+        candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        for p in candidates[:15]:
+            rel = str(p.relative_to(root))
+            files.append({
+                "path": rel,
+                "status": "recent",
+                "diff": "(non-git project: showing current file)",
+                "content": p.read_text(encoding="utf-8", errors="replace"),
+            })
+
+    return {"is_git": is_git, "files": files}
+
+
+@app.put("/api/projects/{project_id}/file")
+def save_project_file(project_id: int, body: FileWriteRequest) -> dict[str, Any]:
+    with get_conn() as conn:
+        proj = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+    target = _resolve_safe(Path(proj["path"]), body.path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(body.content, encoding="utf-8")
+    return {"ok": True, "path": body.path}
+
+
+@app.post("/api/cards/{card_id}/review")
+async def submit_card_review(card_id: int, body: ReviewSubmitRequest) -> dict[str, Any]:
+    now = utc_now()
+    created_children: list[dict[str, Any]] = []
+    with get_conn() as conn:
+        parent = conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()
+        if not parent:
+            raise HTTPException(status_code=404, detail="Card not found")
+
+        for item in body.comments:
+            loc = f"{item.file_path}:{item.line_number}" if item.line_number else item.file_path
+            short = item.comment.strip().splitlines()[0][:50]
+            title = f"[Review] {loc} — {short}"
+            desc = (
+                f"Review comment on parent task #{card_id} ({parent['title']}):\n"
+                f"File: {loc}\n\n"
+                f"{item.comment.strip()}"
+            )
+            cur = conn.execute(
+                """
+                INSERT INTO cards (project_id, parent_card_id, title, description, status, priority, created_at, updated_at)
+                VALUES (?, ?, ?, ?, 'on_deck', ?, ?, ?)
+                """,
+                (parent["project_id"], card_id, title, desc, parent["priority"] + 1, now, now),
+            )
+            child = dict(conn.execute("SELECT * FROM cards WHERE id = ?", (cur.lastrowid,)).fetchone())
+            created_children.append(child)
+
+        if body.approve and not body.comments:
+            conn.execute("UPDATE cards SET status = 'done', updated_at = ? WHERE id = ?", (now, card_id))
+            parent_id = parent["parent_card_id"]
+            if parent_id is not None:
+                siblings = conn.execute("SELECT status FROM cards WHERE parent_card_id = ?", (parent_id,)).fetchall()
+                if siblings and all(s["status"] in ("reviewing", "done") for s in siblings):
+                    conn.execute(
+                        "UPDATE cards SET status = 'reviewing', updated_at = ? WHERE id = ? AND status = 'on_deck'",
+                        (now, parent_id),
+                    )
+
+    await emit({"type": "card_updated", "data": {"id": card_id}})
+    return {"ok": True, "created_children": created_children}
+
+
+class MindMapAnnotateRequest(BaseModel):
+    path: str
+    symbols: list[str] = []
+
+
+@app.get("/api/projects/{project_id}/mindmap")
+def get_project_mindmap(project_id: int) -> dict[str, Any]:
+    with get_conn() as conn:
+        proj = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+
+    root = Path(proj["path"]).resolve()
+    ignore_dirs = {".git", "node_modules", "__pycache__", "dist", ".venv", "venv", ".next"}
+    sym_re = re.compile(r"^(?:export\s+)?(?:async\s+)?(?:def|class|function|interface|type)\s+([A-Za-z_][A-Za-z0-9_]*)", re.MULTILINE)
+
+    def scan(p: Path, depth: int = 0) -> dict[str, Any]:
+        rel = "." if p == root else str(p.relative_to(root))
+        if p.is_dir():
+            children = []
+            if depth < 4:
+                for child in sorted(p.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower())):
+                    if child.name.startswith(".") or child.name in ignore_dirs:
+                        continue
+                    children.append(scan(child, depth + 1))
+            return {"id": rel, "name": p.name, "kind": "dir", "children": children, "symbols": []}
+
+        symbols: list[str] = []
+        if p.suffix in {".py", ".ts", ".tsx", ".js", ".jsx"}:
+            try:
+                text = p.read_text(encoding="utf-8", errors="replace")[:20000]
+                symbols = sym_re.findall(text)[:12]
+            except Exception:
+                pass
+        return {"id": rel, "name": p.name, "kind": "file", "children": [], "symbols": symbols}
+
+    return {"root": scan(root)}
+
+
+@app.post("/api/projects/{project_id}/mindmap/annotate")
+async def annotate_mindmap_node(project_id: int, body: MindMapAnnotateRequest) -> dict[str, str]:
+    with get_conn() as conn:
+        proj = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+
+    target = _resolve_safe(Path(proj["path"]), body.path)
+    snippet = ""
+    if target.is_file():
+        snippet = target.read_text(encoding="utf-8", errors="replace")[:2000]
+
+    prompt = (
+        f"Summarize the architectural role of '{body.path}' in 2 concise sentences.\n"
+        f"Symbols: {', '.join(body.symbols) or 'none'}\n"
+        f"Snippet:\n{snippet}"
+    )
+    resp = await chat_completion([{"role": "user", "content": prompt}], temperature=0.2, max_tokens=180)
+    summary = resp["choices"][0]["message"]["content"] or "No summary generated."
+    return {"summary": summary.strip()}
+
+
+class InboxCreateRequest(BaseModel):
+    project_id: int
+    card_id: int | None = None
+    category: str = "report"
+    title: str
+    body: str
+
+
+class InboxUpdateRequest(BaseModel):
+    is_read: bool | None = None
+    archived: bool | None = None
+
+
+@app.get("/api/inbox")
+def get_inbox(project_id: int | None = None, include_archived: bool = False) -> list[dict[str, Any]]:
+    return list_inbox_items(project_id=project_id, include_archived=include_archived)
+
+
+@app.post("/api/inbox")
+async def post_inbox_item(body: InboxCreateRequest) -> dict[str, Any]:
+    item = create_inbox_item(body.project_id, body.card_id, body.category, body.title, body.body)
+    await emit({"type": "inbox_updated", "data": item})
+    return item
+
+
+@app.patch("/api/inbox/{item_id}")
+async def update_inbox_item(item_id: int, body: InboxUpdateRequest) -> dict[str, Any]:
+    with get_conn() as conn:
+        existing = conn.execute("SELECT * FROM inbox_items WHERE id = ?", (item_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Inbox item not found")
+        is_read = int(body.is_read) if body.is_read is not None else existing["is_read"]
+        archived = int(body.archived) if body.archived is not None else existing["archived"]
+        conn.execute(
+            "UPDATE inbox_items SET is_read = ?, archived = ? WHERE id = ?",
+            (is_read, archived, item_id),
+        )
+    updated = get_inbox_item(item_id)
+    assert updated is not None
+    await emit({"type": "inbox_updated", "data": updated})
+    return updated
+
+
+@app.post("/api/inbox/mark-all-read")
+async def mark_all_inbox_read(project_id: int | None = None) -> dict[str, Any]:
+    with get_conn() as conn:
+        if project_id is None:
+            cur = conn.execute("UPDATE inbox_items SET is_read = 1 WHERE is_read = 0 AND archived = 0")
+        else:
+            cur = conn.execute(
+                "UPDATE inbox_items SET is_read = 1 WHERE project_id = ? AND is_read = 0 AND archived = 0",
+                (project_id,),
+            )
+        updated_count = cur.rowcount
+    await emit({"type": "inbox_updated", "data": {"marked_read": updated_count}})
+    return {"ok": True, "marked_read": updated_count}
+
+
+@app.delete("/api/inbox/{item_id}")
+async def delete_inbox_item(item_id: int) -> dict[str, bool]:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM inbox_items WHERE id = ?", (item_id,))
+    await emit({"type": "inbox_updated", "data": {"deleted": item_id}})
+    return {"ok": True}
+
+
+@app.websocket("/ws")
+async def websocket_endpoint(ws: WebSocket) -> None:
+    await ws.accept()
+
+    async def send_event(event: dict[str, Any]) -> None:
+        await ws.send_json(event)
+
+    register_listener(send_event)
+    try:
+        while True:
+            await ws.receive_text()
+    except WebSocketDisconnect:
+        unregister_listener(send_event)

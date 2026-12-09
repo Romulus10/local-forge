@@ -1,0 +1,62 @@
+services:
+  llama-cpp:
+    image: ghcr.io/ggerganov/llama.cpp:server
+    container_name: local-forge-llm
+    restart: unless-stopped
+    volumes:
+      - ./models:/models:ro,Z
+    ports:
+      - "8080:8080"
+    command:
+      - "-m"
+      - "/models/${LLAMA_MODEL_FILE:-qwen3.5-9b-q3_k_m.gguf}"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8080"
+      - "--ctx-size"
+      - "${LLAMA_CTX_SIZE:-8192}"
+      - "--cache-type-k"
+      - "${LLAMA_CACHE_TYPE:-q8_0}"
+      - "--cache-type-v"
+      - "${LLAMA_CACHE_TYPE:-q8_0}"
+      - "--threads"
+      - "${LLAMA_THREADS:-8}"
+      - "--parallel"
+      - "1"
+      - "--cont-batching"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: local-forge-backend
+    restart: unless-stopped
+    depends_on:
+      - llama-cpp
+    environment:
+      - LLM_BASE_URL=http://llama-cpp:8080/v1
+      - LLM_MODEL=${LLAMA_MODEL_NAME:-qwen3.5-9b-q3_k_m}
+      - DATA_DIR=/app/data
+      - PROJECTS_DIR=/app/projects
+    volumes:
+      - ./data:/app/data:Z
+      - ./projects:/app/projects:Z
+    ports:
+      - "8000:8000"
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: local-forge-frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "3000:80"
