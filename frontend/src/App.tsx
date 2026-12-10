@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import CommsPanel from "./components/CommsPanel";
-import KanbanBoard from "./components/KanbanBoard";
+import KanbanBoard, { IN_FLIGHT_STATUSES } from "./components/KanbanBoard";
 import LearningTab from "./components/LearningTab";
 import QueueBar from "./components/QueueBar";
 import { Bot, Brain, ChevronLeft, ChevronRight, Eye, FolderGit2, GitBranch, Inbox, Kanban, MessageSquare, Network, Plus, Send, Sparkles, Trash2 } from "lucide-react";
@@ -18,15 +18,26 @@ export default function App() {
   const toggleChat = () => setChatCollapsed((c) => { localStorage.setItem("chatCollapsed", c ? "0" : "1"); return !c; });
   const [queueKey, setQueueKey] = useState(0);
   const [cards, setCards] = useState<Card[]>([]);
+  const [allCards, setAllCards] = useState<Card[]>([]);
   const [selectedCardId, setSelectedCardId] = useState<number | null>(null);
+  const [globalSelectedCardId, setGlobalSelectedCardId] = useState<number | null>(null);
+  const [globalProjectFilter, setGlobalProjectFilter] = useState<number | null>(null);
+  const [globalCreateProjectId, setGlobalCreateProjectId] = useState<number | null>(null);
+  const [globalInFlightOnly, setGlobalInFlightOnly] = useState<boolean>(() => localStorage.getItem("globalKanbanInFlightOnly") === "1");
+  const toggleGlobalInFlightOnly = () =>
+    setGlobalInFlightOnly((prev) => {
+      const next = !prev;
+      localStorage.setItem("globalKanbanInFlightOnly", next ? "1" : "0");
+      return next;
+    });
   const [messages, setMessages] = useState<Message[]>([]);
   const [streamingContent, setStreamingContent] = useState<string>("");
   const [memories, setMemories] = useState<Memory[]>([]);
   const [skills, setSkills] = useState<Skill[]>([]);
   const [inboxItems, setInboxItems] = useState<InboxItem[]>([]);
-  const [tab, setTab] = useState<"mindmap" | "workspace" | "inbox" | "learning">("mindmap");
+  const [tab, setTab] = useState<"mindmap" | "workspace" | "inbox" | "global_kanban" | "learning">("mindmap");
   const [lastProjectTab, setLastProjectTab] = useState<"mindmap" | "workspace" | "learning">("mindmap");
-  const [mobileTab, setMobileTab] = useState<"projects" | "mindmap" | "kanban" | "chat" | "inbox" | "learning">("mindmap");
+  const [mobileTab, setMobileTab] = useState<"projects" | "mindmap" | "kanban" | "chat" | "inbox" | "global_kanban" | "learning">("mindmap");
   const [llmStatus, setLlmStatus] = useState<{ connected: boolean; model: string }>({
     connected: false,
     model: "qwen3.5-9b-q3_k_m",
@@ -35,6 +46,7 @@ export default function App() {
   const [chatInput, setChatInput] = useState("");
   const [newCardTitle, setNewCardTitle] = useState("");
   const [newCardDesc, setNewCardDesc] = useState("");
+  const [globalNewCardTitle, setGlobalNewCardTitle] = useState("");
   const [newProjName, setNewProjName] = useState("");
   const [reviewCard, setReviewCard] = useState<Card | null>(null);
   const [showGitSettings, setShowGitSettings] = useState(false);
@@ -44,14 +56,22 @@ export default function App() {
     api.listInbox().then(setInboxItems).catch(() => {});
   };
 
+  const refreshAllCards = () => {
+    api.listAllCards().then(setAllCards).catch(() => {});
+  };
+
   useEffect(() => {
     api.health().then((h) => setLlmStatus({ connected: h.llm_connected, model: h.model })).catch(() => {});
     api.listProjects().then((list) => {
       setProjects(list);
-      if (list.length > 0) setActiveProject(list[0]);
+      if (list.length > 0) {
+        setActiveProject(list[0]);
+        setGlobalCreateProjectId((prev) => prev ?? list[0].id);
+      }
     });
     api.listSkills().then(setSkills).catch(() => {});
     refreshInbox();
+    refreshAllCards();
   }, []);
 
   useEffect(() => {
@@ -88,6 +108,7 @@ export default function App() {
         }
       } else if (event.type === "card_updated") {
         if (activeProject) api.listCards(activeProject.id).then(setCards);
+        refreshAllCards();
         refreshInbox();
       } else if (event.type === "inbox_updated") {
         refreshInbox();
@@ -106,6 +127,8 @@ export default function App() {
   }, [activeProject, selectedCardId]);
 
   const unreadInboxCount = inboxItems.filter((i) => !i.is_read).length;
+  const inFlightCount = allCards.filter((c) => IN_FLIGHT_STATUSES.includes(c.status)).length;
+  const isGlobalTab = tab === "inbox" || tab === "global_kanban";
 
   const selectProjectTab = (nextTab: "mindmap" | "workspace" | "learning", nextMobile?: "mindmap" | "kanban" | "chat" | "learning") => {
     setLastProjectTab(nextTab);
@@ -118,8 +141,9 @@ export default function App() {
     const p = await api.createProject(newProjName.trim());
     setProjects((prev) => [...prev, p]);
     setActiveProject(p);
+    setGlobalCreateProjectId((prev) => prev ?? p.id);
     setSelectedCardId(null);
-    if (tab === "inbox") {
+    if (isGlobalTab) {
       selectProjectTab(lastProjectTab);
     }
     setNewProjName("");
@@ -131,6 +155,7 @@ export default function App() {
     setNewCardTitle("");
     setNewCardDesc("");
     api.listCards(activeProject.id).then(setCards);
+    refreshAllCards();
   };
 
   const handlePlanTask = async () => {
@@ -139,6 +164,55 @@ export default function App() {
     setNewCardTitle("");
     setNewCardDesc("");
     api.listCards(activeProject.id).then(setCards);
+    refreshAllCards();
+  };
+
+  const handleCreateGlobalCard = async () => {
+    if (!globalCreateProjectId || !globalNewCardTitle.trim()) return;
+    await api.createCard(globalCreateProjectId, globalNewCardTitle.trim(), "", "backlog");
+    setGlobalNewCardTitle("");
+    refreshAllCards();
+    if (activeProject && activeProject.id === globalCreateProjectId) {
+      api.listCards(activeProject.id).then(setCards);
+    }
+  };
+
+  const handlePlanGlobalTask = async () => {
+    if (!globalCreateProjectId || !globalNewCardTitle.trim()) return;
+    await api.planTask(globalCreateProjectId, globalNewCardTitle.trim(), "");
+    setGlobalNewCardTitle("");
+    refreshAllCards();
+    if (activeProject && activeProject.id === globalCreateProjectId) {
+      api.listCards(activeProject.id).then(setCards);
+    }
+  };
+
+  const handleGlobalProjectFilterChange = (projectId: number | null) => {
+    setGlobalProjectFilter(projectId);
+    if (projectId !== null) {
+      setGlobalCreateProjectId(projectId);
+    }
+  };
+
+  const handleCardStatusUpdated = (cardId: number, status: CardStatus) => {
+    setCards((prev) => prev.map((x) => (x.id === cardId ? { ...x, status } : x)));
+    setAllCards((prev) => prev.map((x) => (x.id === cardId ? { ...x, status } : x)));
+  };
+
+  const handleDeleteCard = (cid: number) => {
+    api.deleteCard(cid).then(() => {
+      setCards((prev) => prev.filter((x) => x.id !== cid));
+      setAllCards((prev) => prev.filter((x) => x.id !== cid));
+      if (selectedCardId === cid) setSelectedCardId(null);
+      if (globalSelectedCardId === cid) setGlobalSelectedCardId(null);
+    });
+  };
+
+  const handlePromoteSubtasks = (cid: number) => {
+    api.promoteSubtasks(cid).then(() => {
+      if (activeProject) api.listCards(activeProject.id).then(setCards);
+      refreshAllCards();
+    });
   };
 
   const handleSendChat = async () => {
@@ -198,19 +272,65 @@ export default function App() {
           </span>
         )}
       </button>
+      <button
+        onClick={() => {
+          setTab("global_kanban");
+          setMobileTab("global_kanban");
+          refreshAllCards();
+        }}
+        aria-current={tab === "global_kanban" ? "page" : undefined}
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          textAlign: "left",
+          borderColor: tab === "global_kanban" ? "var(--amber)" : inFlightCount > 0 ? "var(--cyan)" : "var(--border)",
+          background:
+            tab === "global_kanban"
+              ? "rgba(255,159,67,0.14)"
+              : inFlightCount > 0
+                ? "rgba(84,160,255,0.12)"
+                : "transparent",
+          color: tab === "global_kanban" ? "var(--amber)" : "var(--text)",
+        }}
+      >
+        <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <Kanban size={14} color={tab === "global_kanban" ? "var(--amber)" : inFlightCount > 0 ? "var(--cyan)" : "var(--muted)"} />
+          Global Kanban
+        </span>
+        {inFlightCount > 0 && (
+          <span
+            style={{
+              fontSize: 10,
+              fontWeight: 700,
+              padding: "1px 7px",
+              borderRadius: 999,
+              background: tab === "global_kanban" ? "var(--amber)" : "var(--cyan)",
+              color: "#0b0d13",
+            }}
+          >
+            {inFlightCount}
+          </span>
+        )}
+      </button>
       <div style={{ fontSize: 11, color: "var(--muted)", textTransform: "uppercase", letterSpacing: "0.08em", marginTop: 6 }}>
         Projects
       </div>
       <div style={{ flex: 1, overflowY: "auto", display: "flex", flexDirection: "column", gap: 4 }}>
         {projects.map((p) => {
-          const isProjectActive = tab !== "inbox" && activeProject?.id === p.id;
+          const isProjectActive = !isGlobalTab && activeProject?.id === p.id;
           return (
             <button
               key={p.id}
               onClick={() => {
-                setActiveProject(p);
+                if (activeProject?.id === p.id) {
+                  api.listCards(p.id).then(setCards);
+                } else {
+                  setActiveProject(p);
+                }
                 setSelectedCardId(null);
-                const targetTab = tab === "inbox" ? lastProjectTab : tab;
+                const targetTab = isGlobalTab ? lastProjectTab : tab;
                 selectProjectTab(targetTab);
               }}
               style={{
@@ -243,9 +363,9 @@ export default function App() {
     const targetProj = projects.find((p) => p.id === projectId);
     if (targetProj && targetProj.id !== activeProject?.id) {
       setActiveProject(targetProj);
-      const projCards = await api.listCards(projectId);
-      setCards(projCards);
     }
+    const projCards = await api.listCards(projectId);
+    setCards(projCards);
     setSelectedCardId(cardId);
     selectProjectTab("workspace", "kanban");
   };
@@ -273,6 +393,13 @@ export default function App() {
               <>
                 <span style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 13, color: "var(--amber)", letterSpacing: "0.06em" }}>
                   <Inbox size={14} /> INBOX
+                </span>
+                <span style={{ fontSize: 11, color: "var(--muted)" }}>All Projects</span>
+              </>
+            ) : tab === "global_kanban" ? (
+              <>
+                <span style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 13, color: "var(--amber)", letterSpacing: "0.06em" }}>
+                  <Kanban size={14} /> GLOBAL KANBAN
                 </span>
                 <span style={{ fontSize: 11, color: "var(--muted)" }}>All Projects</span>
               </>
@@ -326,11 +453,42 @@ export default function App() {
             items={inboxItems}
             onRefresh={() => {
               refreshInbox();
+              refreshAllCards();
               if (activeProject) api.listCards(activeProject.id).then(setCards);
             }}
             onJumpToCard={handleJumpToCard}
             onOpenReview={handleOpenReviewFromInbox}
           />
+        )}
+
+        {/* Global Kanban (All Projects) */}
+        {tab === "global_kanban" && mobileTab !== "projects" && (
+          <div className="workspace-split">
+            <KanbanBoard
+              globalMode
+              cards={allCards}
+              setCards={setAllCards}
+              selectedCardId={globalSelectedCardId}
+              onSelectCard={setGlobalSelectedCardId}
+              newCardTitle={globalNewCardTitle}
+              onNewCardTitleChange={setGlobalNewCardTitle}
+              onCreateCard={handleCreateGlobalCard}
+              onPlanTask={handlePlanGlobalTask}
+              onOpenReview={(c) => setReviewCard(c)}
+              onPromoteSubtasks={handlePromoteSubtasks}
+              onDeleteCard={handleDeleteCard}
+              mobileHidden={false}
+              projects={projects}
+              projectFilterId={globalProjectFilter}
+              onProjectFilterChange={handleGlobalProjectFilterChange}
+              createProjectId={globalCreateProjectId}
+              onCreateProjectChange={setGlobalCreateProjectId}
+              inFlightOnly={globalInFlightOnly}
+              onToggleInFlightOnly={toggleGlobalInFlightOnly}
+              onJumpToCard={handleJumpToCard}
+              onCardStatusUpdated={handleCardStatusUpdated}
+            />
+          </div>
         )}
 
         {/* Mind Map */}
@@ -339,6 +497,7 @@ export default function App() {
             projectId={activeProject.id}
             onCardCreated={() => {
               api.listCards(activeProject.id).then(setCards);
+              refreshAllCards();
             }}
           />
         )}
@@ -356,8 +515,9 @@ export default function App() {
               onCreateCard={handleCreateCard}
               onPlanTask={handlePlanTask}
               onOpenReview={(c) => setReviewCard(c)}
-              onPromoteSubtasks={(cid) => api.promoteSubtasks(cid).then(() => activeProject && api.listCards(activeProject.id).then(setCards))}
-              onDeleteCard={(cid) => api.deleteCard(cid).then(() => setCards((prev) => prev.filter((x) => x.id !== cid)))}
+              onPromoteSubtasks={handlePromoteSubtasks}
+              onDeleteCard={handleDeleteCard}
+              onCardStatusUpdated={handleCardStatusUpdated}
               mobileHidden={mobileTab === "chat"}
             />
             <CommsPanel
@@ -417,6 +577,7 @@ export default function App() {
           onClose={() => setReviewCard(null)}
           onSubmitted={() => {
             if (activeProject) api.listCards(activeProject.id).then(setCards);
+            refreshAllCards();
             refreshInbox();
           }}
         />

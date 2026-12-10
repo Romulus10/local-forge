@@ -235,3 +235,26 @@ async def test_triage_stops_immediately_on_finish_task(tmp_path, monkeypatch):
     assert res is not None
     assert res["status"] == "breakdown"
     assert "1. Do the thing" in res["description"]
+
+
+def test_list_all_cards_across_projects(tmp_path: Path) -> None:
+    client = TestClient(app)
+    p2 = client.post("/api/projects", json={"name": "beta-service"}).json()
+
+    c1 = client.post("/api/projects/1/cards", json={"title": "Demo task", "status": "in_progress", "priority": 2}).json()
+    c2 = client.post(f"/api/projects/{p2['id']}/cards", json={"title": "Beta task", "status": "reviewing", "priority": 5}).json()
+
+    resp = client.get("/api/cards")
+    assert resp.status_code == 200
+    all_cards = resp.json()
+    by_id = {c["id"]: c for c in all_cards}
+    assert c1["id"] in by_id and c2["id"] in by_id
+    assert by_id[c1["id"]]["project_name"] == "demo"
+    assert by_id[c2["id"]]["project_name"] == "beta-service"
+    # Higher priority card appears first
+    ids = [c["id"] for c in all_cards]
+    assert ids.index(c2["id"]) < ids.index(c1["id"])
+
+    filtered = client.get(f"/api/cards?project_id={p2['id']}").json()
+    assert [c["id"] for c in filtered] == [c2["id"]]
+    assert filtered[0]["project_name"] == "beta-service"

@@ -141,6 +141,32 @@ def create_project(body: ProjectCreate) -> dict[str, Any]:
         return dict(row)
 
 
+@app.get("/api/cards")
+def list_all_cards(project_id: int | None = None) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        if project_id is not None:
+            rows = conn.execute(
+                """
+                SELECT c.*, p.name AS project_name
+                FROM cards c
+                JOIN projects p ON p.id = c.project_id
+                WHERE c.project_id = ?
+                ORDER BY c.priority DESC, c.id ASC
+                """,
+                (project_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT c.*, p.name AS project_name
+                FROM cards c
+                JOIN projects p ON p.id = c.project_id
+                ORDER BY c.priority DESC, c.id ASC
+                """
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+
 @app.get("/api/projects/{project_id}/cards")
 def list_cards(project_id: int) -> list[dict[str, Any]]:
     with get_conn() as conn:

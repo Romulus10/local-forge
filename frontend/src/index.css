@@ -98,6 +98,11 @@ input:focus, textarea:focus, select:focus {
   overflow: hidden;
 }
 
+.kanban-pane.global-kanban-pane {
+  flex: 1;
+  border-right: none;
+}
+
 .kanban-columns {
   flex: 1;
   display: grid;

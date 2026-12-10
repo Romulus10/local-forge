@@ -1,7 +1,7 @@
 import { useState } from "react";
-import { Eye, GitBranch, Trash2 } from "lucide-react";
+import { ArrowUpRight, Eye, FolderGit2, GitBranch, Trash2 } from "lucide-react";
 import { api } from "../api";
-import { Card, CardStatus } from "../types";
+import { Card, CardStatus, Project } from "../types";
 
 export const COLUMNS: { key: CardStatus; label: string; accent: string; badge: string }[] = [
   { key: "backlog", label: "Backlog", accent: "var(--muted)", badge: "HUMAN" },
@@ -13,6 +13,31 @@ export const COLUMNS: { key: CardStatus; label: string; accent: string; badge: s
   { key: "reviewing", label: "Reviewing", accent: "var(--lavender)", badge: "HUMAN" },
   { key: "done", label: "Done", accent: "var(--cyan)", badge: "DONE" },
 ];
+
+export const IN_FLIGHT_STATUSES: CardStatus[] = [
+  "triage",
+  "breakdown",
+  "on_deck",
+  "ready",
+  "in_progress",
+  "reviewing",
+];
+
+const PROJECT_TAG_COLORS = [
+  "var(--cyan)",
+  "var(--amber)",
+  "var(--lavender)",
+  "var(--green)",
+  "#f368e0",
+  "#48dbfb",
+  "#feca57",
+  "var(--red)",
+];
+
+export function projectTagColor(projectId: number): string {
+  const idx = Math.abs(projectId - 1) % PROJECT_TAG_COLORS.length;
+  return PROJECT_TAG_COLORS[idx];
+}
 
 interface Props {
   cards: Card[];
@@ -27,6 +52,16 @@ interface Props {
   onPromoteSubtasks: (cardId: number) => void;
   onDeleteCard: (cardId: number) => void;
   mobileHidden: boolean;
+  globalMode?: boolean;
+  projects?: Project[];
+  projectFilterId?: number | null;
+  onProjectFilterChange?: (projectId: number | null) => void;
+  createProjectId?: number | null;
+  onCreateProjectChange?: (projectId: number) => void;
+  inFlightOnly?: boolean;
+  onToggleInFlightOnly?: () => void;
+  onJumpToCard?: (projectId: number, cardId: number) => void;
+  onCardStatusUpdated?: (cardId: number, status: CardStatus) => void;
 }
 
 export default function KanbanBoard({
@@ -42,25 +77,110 @@ export default function KanbanBoard({
   onPromoteSubtasks,
   onDeleteCard,
   mobileHidden,
+  globalMode = false,
+  projects = [],
+  projectFilterId = null,
+  onProjectFilterChange,
+  createProjectId = null,
+  onCreateProjectChange,
+  inFlightOnly = false,
+  onToggleInFlightOnly,
+  onJumpToCard,
+  onCardStatusUpdated,
 }: Props) {
   const [draggingCardId, setDraggingCardId] = useState<number | null>(null);
   const [dragOverCol, setDragOverCol] = useState<CardStatus | null>(null);
 
+  const projectNamesById = new Map(projects.map((p) => [p.id, p.name]));
+  const visibleColumns =
+    globalMode && inFlightOnly
+      ? COLUMNS.filter((col) => IN_FLIGHT_STATUSES.includes(col.key))
+      : COLUMNS;
+  const filteredCards =
+    globalMode && projectFilterId !== null
+      ? cards.filter((c) => c.project_id === projectFilterId)
+      : cards;
+  const inFlightCount = filteredCards.filter((c) => IN_FLIGHT_STATUSES.includes(c.status)).length;
+
   return (
-    <section className="kanban-pane" style={{ display: mobileHidden ? "none" : undefined }}>
-      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+    <section
+      className={`kanban-pane${globalMode ? " global-kanban-pane" : ""}`}
+      style={{ display: mobileHidden ? "none" : undefined }}
+    >
+      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+        {globalMode && (
+          <select
+            aria-label="Target project"
+            value={createProjectId ?? ""}
+            onChange={(e) => {
+              const val = Number(e.target.value);
+              if (!Number.isNaN(val) && val > 0) onCreateProjectChange?.(val);
+            }}
+            style={{ fontSize: 12, padding: "6px 8px" }}
+          >
+            {projects.length === 0 && <option value="">No projects</option>}
+            {projects.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+        )}
         <input
           value={newCardTitle}
           onChange={(e) => onNewCardTitleChange(e.target.value)}
           placeholder="New task title..."
           style={{ flex: 1, minWidth: 160 }}
         />
-        <button onClick={onCreateCard}>Add to Backlog</button>
-        <button className="primary" onClick={onPlanTask}>Add to Triage</button>
+        <button onClick={onCreateCard} disabled={globalMode && !createProjectId}>
+          Add to Backlog
+        </button>
+        <button className="primary" onClick={onPlanTask} disabled={globalMode && !createProjectId}>
+          Add to Triage
+        </button>
+        {globalMode && (
+          <div style={{ display: "flex", gap: 6, alignItems: "center", marginLeft: "auto", flexWrap: "wrap" }}>
+            <select
+              aria-label="Filter by project"
+              value={projectFilterId ?? ""}
+              onChange={(e) => {
+                const raw = e.target.value;
+                onProjectFilterChange?.(raw ? Number(raw) : null);
+              }}
+              style={{ fontSize: 12, padding: "6px 8px" }}
+            >
+              <option value="">All Projects ({cards.length})</option>
+              {projects.map((p) => {
+                const count = cards.filter((c) => c.project_id === p.id).length;
+                return (
+                  <option key={p.id} value={p.id}>
+                    {p.name} ({count})
+                  </option>
+                );
+              })}
+            </select>
+            <button
+              type="button"
+              className={inFlightOnly ? "accent-cyan" : ""}
+              aria-pressed={inFlightOnly}
+              onClick={onToggleInFlightOnly}
+              title="Hide Backlog and Done columns"
+            >
+              In-flight only ({inFlightCount})
+            </button>
+          </div>
+        )}
       </div>
 
-      <div className="kanban-columns">
-        {COLUMNS.map((col) => (
+      <div
+        className="kanban-columns"
+        style={
+          visibleColumns.length !== COLUMNS.length
+            ? { gridTemplateColumns: `repeat(${visibleColumns.length}, minmax(175px, 1fr))` }
+            : undefined
+        }
+      >
+        {visibleColumns.map((col) => (
           <div
             key={col.key}
             onDragOver={(e) => {
@@ -83,6 +203,7 @@ export default function KanbanBoard({
               setCards((prev) => prev.map((x) => (x.id === cid ? { ...x, status: col.key } : x)));
               try {
                 await api.updateCard(cid, { status: col.key });
+                onCardStatusUpdated?.(cid, col.key);
               } catch {
                 setCards((prev) => prev.map((x) => (x.id === cid ? { ...x, status: prevStatus } : x)));
               }
@@ -103,12 +224,14 @@ export default function KanbanBoard({
               <span style={{ fontSize: 11, fontWeight: 700, color: col.accent, textTransform: "uppercase", letterSpacing: "0.06em" }}>{col.label}</span>
               <span style={{ fontSize: 9, color: "var(--muted)", letterSpacing: "0.05em" }}>{col.badge}</span>
             </div>
-            {cards
+            {filteredCards
               .filter((c) => c.status === col.key)
               .map((c) => {
                 const children = cards.filter((ch) => ch.parent_card_id === c.id);
                 const doneChildren = children.filter((ch) => ch.status === "done" || ch.status === "reviewing").length;
                 const onDeckChildren = children.filter((ch) => ch.status === "on_deck");
+                const projectName = c.project_name || projectNamesById.get(c.project_id) || `Project #${c.project_id}`;
+                const tagColor = projectTagColor(c.project_id);
                 return (
                   <div
                     key={c.id}
@@ -122,7 +245,7 @@ export default function KanbanBoard({
                       setDraggingCardId(null);
                       setDragOverCol(null);
                     }}
-                    onClick={() => onSelectCard(c.id)}
+                    onClick={() => onSelectCard(globalMode && selectedCardId === c.id ? null : c.id)}
                     style={{
                       padding: 9,
                       borderRadius: 8,
@@ -133,6 +256,38 @@ export default function KanbanBoard({
                       fontSize: 12,
                     }}
                   >
+                    {globalMode && (
+                      <div style={{ marginBottom: 5 }}>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onJumpToCard?.(c.project_id, c.id);
+                          }}
+                          title={`Open in ${projectName} workspace`}
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 4,
+                            fontSize: 10,
+                            fontWeight: 600,
+                            color: tagColor,
+                            background: "var(--panel)",
+                            border: `1px solid ${tagColor}`,
+                            borderRadius: 999,
+                            padding: "1px 7px",
+                            maxWidth: "100%",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          <FolderGit2 size={10} />
+                          <span>{projectName}</span>
+                          <ArrowUpRight size={10} />
+                        </button>
+                      </div>
+                    )}
                     {c.parent_card_id && (
                       <div style={{ fontSize: 10, color: "var(--cyan)", marginBottom: 2, display: "flex", justifyContent: "space-between" }}>
                         <span>↳ Subtask of #{c.parent_card_id}</span>
@@ -159,10 +314,16 @@ export default function KanbanBoard({
                       <select
                         value={c.status}
                         onClick={(e) => e.stopPropagation()}
-                        onChange={(e) => {
+                        onChange={async (e) => {
                           const next = e.target.value as CardStatus;
+                          const prevStatus = c.status;
                           setCards((prev) => prev.map((x) => (x.id === c.id ? { ...x, status: next } : x)));
-                          api.updateCard(c.id, { status: next });
+                          try {
+                            await api.updateCard(c.id, { status: next });
+                            onCardStatusUpdated?.(c.id, next);
+                          } catch {
+                            setCards((prev) => prev.map((x) => (x.id === c.id ? { ...x, status: prevStatus } : x)));
+                          }
                         }}
                         style={{ fontSize: 11, padding: "2px 6px", borderRadius: 999 }}
                       >

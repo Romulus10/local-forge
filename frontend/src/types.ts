@@ -19,6 +19,7 @@ export type CardStatus =
 export interface Card {
   id: number;
   project_id: number;
+  project_name?: string;
   parent_card_id: number | null;
   title: string;
   description: string;

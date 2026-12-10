@@ -9,6 +9,7 @@ vi.mock("./api", () => ({
     health: vi.fn(),
     listProjects: vi.fn(),
     createProject: vi.fn(),
+    listAllCards: vi.fn(),
     listCards: vi.fn(),
     createCard: vi.fn(),
     planTask: vi.fn(),
@@ -45,6 +46,7 @@ describe("Local Forge UI", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    localStorage.clear();
     Element.prototype.scrollIntoView = vi.fn();
     (globalThis as unknown as { WebSocket: unknown }).WebSocket = vi.fn(() => ({
       close: vi.fn(),
@@ -76,6 +78,56 @@ describe("Local Forge UI", () => {
         description: "",
         status: "on_deck",
         priority: 101,
+        created_at: "2026-01-01",
+        updated_at: "2026-01-01",
+      },
+    ]);
+    vi.mocked(api.listAllCards).mockResolvedValue([
+      {
+        id: 100,
+        project_id: 1,
+        project_name: "demo",
+        parent_card_id: null,
+        title: "Decomposed Epic",
+        description: "",
+        status: "on_deck",
+        priority: 0,
+        created_at: "2026-01-01",
+        updated_at: "2026-01-01",
+      },
+      {
+        id: 101,
+        project_id: 1,
+        project_name: "demo",
+        parent_card_id: 100,
+        title: "Atomic Step 1",
+        description: "",
+        status: "on_deck",
+        priority: 101,
+        created_at: "2026-01-01",
+        updated_at: "2026-01-01",
+      },
+      {
+        id: 205,
+        project_id: 2,
+        project_name: "beta-service",
+        parent_card_id: null,
+        title: "Deploy pipeline",
+        description: "Ship pipeline updates",
+        status: "reviewing",
+        priority: 5,
+        created_at: "2026-01-02",
+        updated_at: "2026-01-02",
+      },
+      {
+        id: 206,
+        project_id: 2,
+        project_name: "beta-service",
+        parent_card_id: null,
+        title: "Old finished job",
+        description: "",
+        status: "done",
+        priority: 1,
         created_at: "2026-01-01",
         updated_at: "2026-01-01",
       },
@@ -218,6 +270,106 @@ describe("Local Forge UI", () => {
     fireEvent.click(betaProjBtn);
     await waitFor(() => expect(header.textContent).toContain("BETA-SERVICE"));
     expect(screen.getByText("Kanban & Comms")).toBeTruthy();
+  });
+
+  it("places Global Kanban between Inbox and Projects with project tags, filtering, in-flight toggle, and jump-to-card", async () => {
+    vi.mocked(api.planTask).mockResolvedValue({
+      id: 300,
+      project_id: 2,
+      parent_card_id: null,
+      title: "New beta task",
+      description: "",
+      status: "triage",
+      priority: 0,
+      created_at: "2026-01-03",
+      updated_at: "2026-01-03",
+    });
+
+    const { container, unmount } = render(<App />);
+    const sidebar = container.querySelector("aside.sidebar") as HTMLElement;
+    const header = container.querySelector("header") as HTMLElement;
+
+    await waitFor(() => expect(sidebar.textContent).toContain("Global Kanban"));
+
+    const sidebarInboxBtn = Array.from(sidebar.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Inbox")
+    ) as HTMLButtonElement;
+    const sidebarGlobalKanbanBtn = Array.from(sidebar.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Global Kanban")
+    ) as HTMLButtonElement;
+    const projectsHeading = Array.from(sidebar.querySelectorAll("div")).find(
+      (d) => d.textContent?.trim() === "Projects"
+    ) as HTMLElement;
+
+    // Sidebar ordering: Inbox -> Global Kanban -> Projects
+    expect(
+      Boolean(sidebarInboxBtn.compareDocumentPosition(sidebarGlobalKanbanBtn) & Node.DOCUMENT_POSITION_FOLLOWING)
+    ).toBe(true);
+    expect(
+      Boolean(sidebarGlobalKanbanBtn.compareDocumentPosition(projectsHeading) & Node.DOCUMENT_POSITION_FOLLOWING)
+    ).toBe(true);
+    // In-flight badge counts 3 (2 on_deck + 1 reviewing; excludes 1 done card)
+    expect(sidebarGlobalKanbanBtn.textContent).toContain("3");
+
+    // Per-project Kanban remains unchanged (no project tags)
+    fireEvent.click(screen.getByText("Kanban & Comms"));
+    await waitFor(() => expect(screen.getByText("Decomposed Epic")).toBeTruthy());
+    expect(screen.queryByTitle(/Open in .* workspace/)).toBeNull();
+
+    // Open Global Kanban
+    fireEvent.click(sidebarGlobalKanbanBtn);
+    await waitFor(() => expect(header.textContent).toContain("GLOBAL KANBAN"));
+    expect(header.textContent).toContain("All Projects");
+    expect(container.querySelector(".chat-pane")).toBeNull();
+
+    // All 8 columns + cards from both projects appear
+    expect(screen.getByText("Decomposed Epic")).toBeTruthy();
+    expect(screen.getByText("Deploy pipeline")).toBeTruthy();
+    expect(screen.getByText("Old finished job")).toBeTruthy();
+
+    // Project tags with deterministic per-project colors are rendered on tickets
+    const demoTags = screen.getAllByTitle("Open in demo workspace");
+    const betaTags = screen.getAllByTitle("Open in beta-service workspace");
+    expect(demoTags.length).toBe(2);
+    expect(betaTags.length).toBe(2);
+    expect(demoTags[0].style.color).not.toEqual(betaTags[0].style.color);
+
+    // Filter by project updates visible cards and syncs creation target project
+    const filterSelect = screen.getByLabelText("Filter by project") as HTMLSelectElement;
+    fireEvent.change(filterSelect, { target: { value: "2" } });
+    expect(screen.queryByText("Decomposed Epic")).toBeNull();
+    expect(screen.getByText("Deploy pipeline")).toBeTruthy();
+    expect((screen.getByLabelText("Target project") as HTMLSelectElement).value).toBe("2");
+
+    // Create a task in Triage for the selected target project
+    fireEvent.change(screen.getByPlaceholderText("New task title..."), { target: { value: "New beta task" } });
+    fireEvent.click(screen.getByText("Add to Triage"));
+    await waitFor(() => expect(api.planTask).toHaveBeenCalledWith(2, "New beta task", ""));
+
+    // Reset filter to All Projects and toggle In-flight only (hides Backlog & Done, persists in localStorage)
+    fireEvent.change(filterSelect, { target: { value: "" } });
+    const inFlightBtn = screen.getByText("In-flight only (3)");
+    fireEvent.click(inFlightBtn);
+    expect(localStorage.getItem("globalKanbanInFlightOnly")).toBe("1");
+    expect(screen.queryByText("Old finished job")).toBeNull();
+    expect(screen.getByText("Deploy pipeline")).toBeTruthy();
+
+    // Clicking a card's project tag jumps directly to that card in its project Kanban & Comms workspace
+    fireEvent.click(screen.getByTitle("Open in beta-service workspace"));
+    await waitFor(() => expect(screen.getByText("TASK #205 COMMS")).toBeTruthy());
+    expect(header.textContent).toContain("BETA-SERVICE");
+
+    // Remounting preserves persisted In-flight only preference from localStorage
+    unmount();
+    const remount = render(<App />);
+    const remountSidebar = remount.container.querySelector("aside.sidebar") as HTMLElement;
+    await waitFor(() => expect(remountSidebar.textContent).toContain("Global Kanban"));
+    const remountGlobalBtn = Array.from(remountSidebar.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Global Kanban")
+    ) as HTMLButtonElement;
+    fireEvent.click(remountGlobalBtn);
+    await waitFor(() => expect(screen.getByText("Deploy pipeline")).toBeTruthy());
+    expect(screen.queryByText("Old finished job")).toBeNull();
   });
 
   it("submits review comments as child tasks in ReviewModal", async () => {

@@ -28,6 +28,10 @@ export const api = {
   createProject: (name: string, description = "") =>
     req<Project>("/api/projects", { method: "POST", body: JSON.stringify({ name, description }) }),
 
+  listAllCards: (projectId?: number | null) => {
+    const q = projectId ? `?project_id=${projectId}` : "";
+    return req<Card[]>(`/api/cards${q}`);
+  },
   listCards: (projectId: number) => req<Card[]>(`/api/projects/${projectId}/cards`),
   createCard: (projectId: number, title: string, description: string, status: CardStatus = "backlog") =>
     req<Card>(`/api/projects/${projectId}/cards`, {
