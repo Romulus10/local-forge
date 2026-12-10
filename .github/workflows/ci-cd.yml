@@ -143,6 +143,9 @@ jobs:
             npm --version
             tsc --version
             dotnet --version
+            dotnet --list-sdks
+            dotnet --list-sdks | grep -q "^8\.0\."
+            dotnet --list-sdks | grep -q "^10\.0\."
             git --version
             rg --version
             python3 -c "import app.main; print(\"backend app import ok\")"
