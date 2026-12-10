@@ -1,4 +1,7 @@
 import { useEffect, useRef, useState } from "react";
+import CommsPanel from "./components/CommsPanel";
+import KanbanBoard from "./components/KanbanBoard";
+import LearningTab from "./components/LearningTab";
 import QueueBar from "./components/QueueBar";
 import { Bot, Brain, ChevronLeft, ChevronRight, Eye, FolderGit2, GitBranch, Inbox, Kanban, MessageSquare, Network, Plus, Send, Sparkles, Trash2 } from "lucide-react";
 import { api } from "./api";
@@ -7,17 +10,6 @@ import { InboxTab } from "./components/InboxTab";
 import { MindMapTab } from "./components/MindMapTab";
 import { ReviewModal } from "./components/ReviewModal";
 import { Card, CardStatus, InboxItem, Memory, Message, Project, Skill } from "./types";
-
-const COLUMNS: { key: CardStatus; label: string; accent: string; badge: string }[] = [
-  { key: "backlog", label: "Backlog", accent: "var(--muted)", badge: "HUMAN" },
-  { key: "triage", label: "Triage", accent: "var(--amber)", badge: "AUTO PLAN" },
-  { key: "breakdown", label: "Breakdown", accent: "var(--cyan)", badge: "AUTO SPLIT" },
-  { key: "on_deck", label: "On Deck", accent: "var(--lavender)", badge: "HUMAN" },
-  { key: "ready", label: "Ready", accent: "var(--cyan)", badge: "AUTO RUN" },
-  { key: "in_progress", label: "In Progress", accent: "var(--amber)", badge: "AGENT" },
-  { key: "reviewing", label: "Reviewing", accent: "var(--lavender)", badge: "HUMAN" },
-  { key: "done", label: "Done", accent: "var(--green)", badge: "DONE" },
-];
 
 export default function App() {
   const [projects, setProjects] = useState<Project[]>([]);
@@ -29,8 +21,6 @@ export default function App() {
   const [selectedCardId, setSelectedCardId] = useState<number | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [streamingContent, setStreamingContent] = useState<string>("");
-  const [draggingCardId, setDraggingCardId] = useState<number | null>(null);
-  const [dragOverCol, setDragOverCol] = useState<CardStatus | null>(null);
   const [memories, setMemories] = useState<Memory[]>([]);
   const [skills, setSkills] = useState<Skill[]>([]);
   const [inboxItems, setInboxItems] = useState<InboxItem[]>([]);
@@ -301,305 +291,46 @@ export default function App() {
         {/* Workspace (Desktop or Mobile Kanban/Chat) */}
         {(tab === "workspace" && mobileTab !== "projects" && mobileTab !== "learning" && mobileTab !== "mindmap" && mobileTab !== "inbox") && (
           <div className="workspace-split">
-            {/* Kanban */}
-            <section className="kanban-pane" style={{ display: mobileTab === "chat" ? "none" : undefined }}>
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                <input
-                  placeholder="New task title..."
-                  value={newCardTitle}
-                  onChange={(e) => setNewCardTitle(e.target.value)}
-                  style={{ flex: 1, minWidth: 140 }}
-                />
-                <input
-                  placeholder="Details (optional)"
-                  value={newCardDesc}
-                  onChange={(e) => setNewCardDesc(e.target.value)}
-                  style={{ flex: 1, minWidth: 140 }}
-                />
-                <button onClick={handleCreateCard}>Add to Backlog</button>
-                <button className="primary" onClick={handlePlanTask}>Add to Triage</button>
-              </div>
-
-              <div className="kanban-columns">
-                {COLUMNS.map((col) => (
-                  <div
-                    key={col.key}
-                    onDragOver={(e) => {
-                      e.preventDefault();
-                      if (dragOverCol !== col.key) setDragOverCol(col.key);
-                    }}
-                    onDragLeave={() => {
-                      if (dragOverCol === col.key) setDragOverCol(null);
-                    }}
-                    onDrop={async (e) => {
-                      e.preventDefault();
-                      setDragOverCol(null);
-                      const raw = e.dataTransfer.getData("text/plain");
-                      const cid = draggingCardId ?? (raw ? Number(raw) : null);
-                      setDraggingCardId(null);
-                      if (!cid) return;
-                      const card = cards.find((x) => x.id === cid);
-                      if (!card || card.status === col.key) return;
-                      const prevStatus = card.status;
-                      setCards((prev) => prev.map((x) => (x.id === cid ? { ...x, status: col.key } : x)));
-                      try {
-                        await api.updateCard(cid, { status: col.key });
-                      } catch {
-                        setCards((prev) => prev.map((x) => (x.id === cid ? { ...x, status: prevStatus } : x)));
-                      }
-                    }}
-                    style={{
-                      background: dragOverCol === col.key ? "rgba(80, 200, 220, 0.08)" : "var(--panel)",
-                      border: `1px solid ${dragOverCol === col.key ? col.accent : "var(--border)"}`,
-                      borderTop: `3px solid ${col.accent}`,
-                      borderRadius: 10,
-                      padding: 8,
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 8,
-                      overflowY: "auto",
-                    }}
-                  >
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                      <span style={{ fontSize: 11, fontWeight: 700, color: col.accent, textTransform: "uppercase", letterSpacing: "0.06em" }}>{col.label}</span>
-                      <span style={{ fontSize: 9, color: "var(--muted)", letterSpacing: "0.05em" }}>{col.badge}</span>
-                    </div>
-                    {cards
-                      .filter((c) => c.status === col.key)
-                      .map((c) => {
-                        const children = cards.filter((ch) => ch.parent_card_id === c.id);
-                        const doneChildren = children.filter((ch) => ch.status === "done" || ch.status === "reviewing").length;
-                        const onDeckChildren = children.filter((ch) => ch.status === "on_deck");
-                        return (
-                          <div
-                            key={c.id}
-                            draggable
-                            onDragStart={(e) => {
-                              setDraggingCardId(c.id);
-                              e.dataTransfer.setData("text/plain", String(c.id));
-                              e.dataTransfer.effectAllowed = "move";
-                            }}
-                            onDragEnd={() => {
-                              setDraggingCardId(null);
-                              setDragOverCol(null);
-                            }}
-                            onClick={() => setSelectedCardId(c.id)}
-                            style={{
-                              padding: 9,
-                              borderRadius: 8,
-                              background: "var(--bg)",
-                              border: `1px solid ${selectedCardId === c.id ? "var(--cyan)" : "var(--border)"}`,
-                              opacity: draggingCardId === c.id ? 0.5 : 1,
-                              cursor: "grab",
-                              fontSize: 12,
-                            }}
-                          >
-                            {c.parent_card_id && (
-                              <div style={{ fontSize: 10, color: "var(--cyan)", marginBottom: 2, display: "flex", justifyContent: "space-between" }}>
-                                <span>↳ Subtask of #{c.parent_card_id}</span>
-                                {c.commit_sha && <span style={{ color: "var(--amber)", fontFamily: "monospace" }}>{c.commit_sha}</span>}
-                              </div>
-                            )}
-                            {c.branch_name && (
-                              <div style={{ fontSize: 10, color: "var(--cyan)", marginBottom: 3, display: "flex", alignItems: "center", gap: 4 }}>
-                                <GitBranch size={10} /> {c.branch_name}
-                              </div>
-                            )}
-                            <div style={{ fontWeight: 600, marginBottom: 4 }}>{c.title}</div>
-                            {c.description && (
-                              <div
-                                style={{
-                                  color: "var(--muted)",
-                                  fontSize: 11,
-                                  marginBottom: 6,
-                                  whiteSpace: "pre-wrap",
-                                  maxHeight: selectedCardId === c.id ? 260 : 72,
-                                  overflowY: selectedCardId === c.id ? "auto" : "hidden",
-                                }}
-                              >
-                                {c.description}
-                              </div>
-                            )}
-                            {children.length > 0 && (
-                              <div style={{ fontSize: 10, color: "var(--amber)", marginBottom: 6 }}>
-                                Subtasks: {doneChildren}/{children.length} ready for review/done
-                              </div>
-                            )}
-                            {c.status === "on_deck" && onDeckChildren.length > 0 && (
-                              <button
-                                className="primary"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  api.promoteSubtasks(c.id).then(() => activeProject && api.listCards(activeProject.id).then(setCards));
-                                }}
-                                style={{ width: "100%", marginBottom: 6, padding: "4px 8px", fontSize: 11 }}
-                              >
-                                Promote {onDeckChildren.length} Subtasks to Ready
-                              </button>
-                            )}
-                            <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
-                              <select
-                                value={c.status}
-                                onClick={(e) => e.stopPropagation()}
-                                onChange={(e) => api.updateCard(c.id, { status: e.target.value as CardStatus })}
-                                style={{ fontSize: 11, padding: "2px 6px", borderRadius: 999 }}
-                              >
-                                {COLUMNS.map((opt) => (
-                                  <option key={opt.key} value={opt.key}>{opt.label}</option>
-                                ))}
-                              </select>
-                              <button
-                                className="accent-cyan"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setReviewCard(c);
-                                }}
-                                style={{ padding: "2px 8px", display: "flex", alignItems: "center", gap: 3, fontSize: 11 }}
-                              >
-                                <Eye size={11} /> Review
-                              </button>
-                              <button
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  api.deleteCard(c.id).then(() => activeProject && api.listCards(activeProject.id).then(setCards));
-                                }}
-                                style={{ padding: "2px 6px" }}
-                              >
-                                <Trash2 size={11} />
-                              </button>
-                            </div>
-                          </div>
-                        );
-                      })}
-                  </div>
-                ))}
-              </div>
-            </section>
-
-            {/* Chat */}
-            <section className={`chat-pane${chatCollapsed ? " collapsed" : ""}`}>
-              <div className="chat-head" style={{ padding: "8px 12px", borderBottom: "1px solid var(--border)", fontSize: 12, display: "flex", justifyContent: "space-between", alignItems: "center", background: "var(--panel)" }}>
-                <button className="chat-toggle" onClick={toggleChat} title={chatCollapsed ? "Expand comms" : "Collapse comms"} style={{ padding: "2px 6px" }}>
-                  {chatCollapsed ? <ChevronLeft size={14} /> : <ChevronRight size={14} />}
-                </button>
-                <span className="chat-title" style={{ color: "var(--cyan)", fontWeight: 600, flex: 1, marginLeft: 8 }}>
-                  {selectedCardId ? `TASK #${selectedCardId} COMMS` : `PROJECT COMMS (${activeProject?.name ?? ""})`}
-                </span>
-                {selectedCardId && !chatCollapsed && (
-                  <button onClick={() => setSelectedCardId(null)} style={{ fontSize: 11, padding: "2px 8px" }}>
-                    Project Chat
-                  </button>
-                )}
-              </div>
-
-              <div style={{ flex: 1, overflowY: "auto", padding: 12, display: "flex", flexDirection: "column", gap: 8 }}>
-                {messages.map((m) => (
-                  <div
-                    key={m.id}
-                    style={{
-                      alignSelf: m.role === "user" ? "flex-end" : "flex-start",
-                      maxWidth: "88%",
-                      padding: "8px 12px",
-                      borderRadius: 10,
-                      background: m.role === "user" ? "rgba(84,160,255,0.16)" : m.role === "tool" ? "var(--panel)" : "var(--elevated)",
-                      border: `1px solid ${m.role === "user" ? "var(--cyan)" : "var(--border)"}`,
-                      fontSize: 13,
-                      whiteSpace: "pre-wrap",
-                      fontFamily: m.role === "tool" ? "monospace" : "inherit",
-                    }}
-                  >
-                    <div style={{ fontSize: 10, color: m.role === "user" ? "var(--cyan)" : "var(--amber)", marginBottom: 4, fontWeight: 700 }}>
-                      {m.role.toUpperCase()}
-                    </div>
-                    {m.content}
-                  </div>
-                ))}
-                {streamingContent && (
-                  <div
-                    style={{
-                      alignSelf: "flex-start",
-                      maxWidth: "88%",
-                      padding: "8px 10px",
-                      borderRadius: 4,
-                      fontSize: 12,
-                      whiteSpace: "pre-wrap",
-                      background: "#131720",
-                      border: "1px solid var(--cyan)",
-                    }}
-                  >
-                    <div style={{ fontSize: 10, color: "var(--cyan)", marginBottom: 3 }}>assistant · streaming</div>
-                    {streamingContent}
-                  </div>
-                )}
-                <div ref={chatEndRef} />
-              </div>
-
-              <div style={{ padding: 10, borderTop: "1px solid var(--border)", display: "flex", gap: 8, background: "var(--panel)" }}>
-                <input
-                  placeholder="Transmit instructions..."
-                  value={chatInput}
-                  onChange={(e) => setChatInput(e.target.value)}
-                  onKeyDown={(e) => e.key === "Enter" && handleSendChat()}
-                  style={{ flex: 1 }}
-                />
-                <button className="primary" onClick={handleSendChat}><Send size={14} /></button>
-              </div>
-            </section>
+            <KanbanBoard
+              cards={cards}
+              setCards={setCards}
+              selectedCardId={selectedCardId}
+              onSelectCard={setSelectedCardId}
+              newCardTitle={newCardTitle}
+              onNewCardTitleChange={setNewCardTitle}
+              onCreateCard={handleCreateCard}
+              onPlanTask={handlePlanTask}
+              onOpenReview={(c) => setReviewCard(c)}
+              onPromoteSubtasks={(cid) => api.promoteSubtasks(cid).then(() => activeProject && api.listCards(activeProject.id).then(setCards))}
+              onDeleteCard={(cid) => api.deleteCard(cid).then(() => setCards((prev) => prev.filter((x) => x.id !== cid)))}
+              mobileHidden={mobileTab === "chat"}
+            />
+            <CommsPanel
+              activeProject={activeProject}
+              selectedCardId={selectedCardId}
+              onSelectCard={setSelectedCardId}
+              messages={messages}
+              streamingContent={streamingContent}
+              chatInput={chatInput}
+              onChatInputChange={setChatInput}
+              onSendChat={handleSendChat}
+              busy={busy}
+              chatCollapsed={chatCollapsed}
+              onToggleCollapse={toggleChat}
+              chatEndRef={chatEndRef}
+            />
           </div>
         )}
 
         {/* Memories & Skills */}
         {(tab === "learning" || mobileTab === "learning") && (
-          <div style={{ flex: 1, display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: 16, padding: 16, overflowY: "auto" }}>
-            <div>
-              <h3 style={{ marginTop: 0, display: "flex", alignItems: "center", gap: 8, color: "var(--cyan)" }}>
-                <Brain size={16} /> Episodic Memories
-              </h3>
-              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                {memories.map((m) => (
-                  <div key={m.id} style={{ background: "var(--panel)", border: "1px solid var(--border)", borderRadius: 10, padding: 10, fontSize: 13 }}>
-                    <div>{m.content}</div>
-                    <div style={{ display: "flex", justifyContent: "space-between", marginTop: 6, fontSize: 11, color: "var(--muted)" }}>
-                      <span>{m.tags}</span>
-                      <button onClick={() => api.deleteMemory(m.id).then(() => activeProject && api.listMemories(activeProject.id).then(setMemories))}>
-                        Delete
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            <div>
-              <h3 style={{ marginTop: 0, display: "flex", alignItems: "center", gap: 8, color: "var(--amber)" }}>
-                <Sparkles size={16} /> Learned Skills
-              </h3>
-              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                {skills.map((s) => (
-                  <div key={s.id} style={{ background: "var(--panel)", border: "1px solid var(--border)", borderRadius: 10, padding: 10, fontSize: 13 }}>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                        <strong>{s.name}</strong>
-                        <span style={{ fontSize: 11, color: "var(--muted)" }}>
-                          uses: {s.use_count} · fails: {s.fail_count ?? 0}
-                        </span>
-                      </div>
-                      <div style={{ display: "flex", gap: 6 }}>
-                        <button className={s.enabled ? "accent-cyan" : ""} onClick={() => api.toggleSkill(s.id, !s.enabled).then(() => api.listSkills().then(setSkills))}>
-                          {s.enabled ? "Enabled" : "Disabled"}
-                        </button>
-                        <button onClick={() => api.deleteSkill(s.id).then(() => api.listSkills().then(setSkills))}>
-                          Delete
-                        </button>
-                      </div>
-                    </div>
-                    <div style={{ color: "var(--muted)", fontSize: 12, margin: "4px 0" }}>{s.description}</div>
-                    <pre style={{ margin: 0, whiteSpace: "pre-wrap", fontSize: 12, background: "var(--bg)", padding: 8, borderRadius: 8 }}>{s.instructions}</pre>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
+          <LearningTab
+            activeProject={activeProject}
+            memories={memories}
+            skills={skills}
+            onMemoryDeleted={(id) => setMemories((prev) => prev.filter((x) => x.id !== id))}
+            onSkillUpdated={(updated) => setSkills((prev) => prev.map((x) => (x.id === updated.id ? updated : x)))}
+          />
         )}
 
         {/* Mobile Bottom Pill Bar */}
