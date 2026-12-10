@@ -29,6 +29,8 @@ export default function App() {
   const [selectedCardId, setSelectedCardId] = useState<number | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [streamingContent, setStreamingContent] = useState<string>("");
+  const [draggingCardId, setDraggingCardId] = useState<number | null>(null);
+  const [dragOverCol, setDragOverCol] = useState<CardStatus | null>(null);
   const [memories, setMemories] = useState<Memory[]>([]);
   const [skills, setSkills] = useState<Skill[]>([]);
   const [inboxItems, setInboxItems] = useState<InboxItem[]>([]);
@@ -320,7 +322,44 @@ export default function App() {
 
               <div className="kanban-columns">
                 {COLUMNS.map((col) => (
-                  <div key={col.key} style={{ background: "var(--panel)", border: "1px solid var(--border)", borderTop: `3px solid ${col.accent}`, borderRadius: 10, padding: 8, display: "flex", flexDirection: "column", gap: 8, overflowY: "auto" }}>
+                  <div
+                    key={col.key}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      if (dragOverCol !== col.key) setDragOverCol(col.key);
+                    }}
+                    onDragLeave={() => {
+                      if (dragOverCol === col.key) setDragOverCol(null);
+                    }}
+                    onDrop={async (e) => {
+                      e.preventDefault();
+                      setDragOverCol(null);
+                      const raw = e.dataTransfer.getData("text/plain");
+                      const cid = draggingCardId ?? (raw ? Number(raw) : null);
+                      setDraggingCardId(null);
+                      if (!cid) return;
+                      const card = cards.find((x) => x.id === cid);
+                      if (!card || card.status === col.key) return;
+                      const prevStatus = card.status;
+                      setCards((prev) => prev.map((x) => (x.id === cid ? { ...x, status: col.key } : x)));
+                      try {
+                        await api.updateCard(cid, { status: col.key });
+                      } catch {
+                        setCards((prev) => prev.map((x) => (x.id === cid ? { ...x, status: prevStatus } : x)));
+                      }
+                    }}
+                    style={{
+                      background: dragOverCol === col.key ? "rgba(80, 200, 220, 0.08)" : "var(--panel)",
+                      border: `1px solid ${dragOverCol === col.key ? col.accent : "var(--border)"}`,
+                      borderTop: `3px solid ${col.accent}`,
+                      borderRadius: 10,
+                      padding: 8,
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                      overflowY: "auto",
+                    }}
+                  >
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                       <span style={{ fontSize: 11, fontWeight: 700, color: col.accent, textTransform: "uppercase", letterSpacing: "0.06em" }}>{col.label}</span>
                       <span style={{ fontSize: 9, color: "var(--muted)", letterSpacing: "0.05em" }}>{col.badge}</span>
@@ -334,13 +373,24 @@ export default function App() {
                         return (
                           <div
                             key={c.id}
+                            draggable
+                            onDragStart={(e) => {
+                              setDraggingCardId(c.id);
+                              e.dataTransfer.setData("text/plain", String(c.id));
+                              e.dataTransfer.effectAllowed = "move";
+                            }}
+                            onDragEnd={() => {
+                              setDraggingCardId(null);
+                              setDragOverCol(null);
+                            }}
                             onClick={() => setSelectedCardId(c.id)}
                             style={{
                               padding: 9,
                               borderRadius: 8,
                               background: "var(--bg)",
                               border: `1px solid ${selectedCardId === c.id ? "var(--cyan)" : "var(--border)"}`,
-                              cursor: "pointer",
+                              opacity: draggingCardId === c.id ? 0.5 : 1,
+                              cursor: "grab",
                               fontSize: 12,
                             }}
                           >
