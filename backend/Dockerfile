@@ -8,9 +8,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ripgrep \
     build-essential \
     ca-certificates \
-    nodejs \
-    npm \
-    && npm install -g typescript \
     && rm -rf /var/lib/apt/lists/* \
     && curl -fsSL https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh \
     && bash /tmp/dotnet-install.sh --channel 8.0 --install-dir /usr/share/dotnet \
