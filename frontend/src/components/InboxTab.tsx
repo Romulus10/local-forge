@@ -1,11 +1,10 @@
 import { useEffect, useState } from "react";
 import { Archive, ArrowUpRight, CheckCheck, Eye, Inbox, Mail, Play, Trash2 } from "lucide-react";
 import { api } from "../api";
-import { InboxItem, Project } from "../types";
+import { InboxItem } from "../types";
 
 interface Props {
   items: InboxItem[];
-  activeProject: Project | null;
   onRefresh: () => void;
   onJumpToCard: (projectId: number, cardId: number) => void;
   onOpenReview: (projectId: number, cardId: number) => void;
@@ -29,16 +28,12 @@ function categoryAccent(category: string): string {
   }
 }
 
-export function InboxTab({ items, activeProject, onRefresh, onJumpToCard, onOpenReview }: Props) {
-  const [scopeProjectOnly, setScopeProjectOnly] = useState(false);
+export function InboxTab({ items, onRefresh, onJumpToCard, onOpenReview }: Props) {
   const [unreadOnly, setUnreadOnly] = useState(false);
   const [selectedId, setSelectedId] = useState<number | null>(null);
 
-  const visible = items.filter((it) => {
-    if (scopeProjectOnly && activeProject && it.project_id !== activeProject.id) return false;
-    if (unreadOnly && it.is_read) return false;
-    return true;
-  });
+  const unreadCount = items.filter((it) => !it.is_read).length;
+  const visible = unreadOnly ? items.filter((it) => !it.is_read) : items;
 
   useEffect(() => {
     if (visible.length > 0 && !visible.some((v) => v.id === selectedId)) {
@@ -59,7 +54,7 @@ export function InboxTab({ items, activeProject, onRefresh, onJumpToCard, onOpen
   };
 
   const handleMarkAllRead = async () => {
-    await api.markAllInboxRead(scopeProjectOnly && activeProject ? activeProject.id : null);
+    await api.markAllInboxRead();
     onRefresh();
   };
 
@@ -100,27 +95,18 @@ export function InboxTab({ items, activeProject, onRefresh, onJumpToCard, onOpen
 
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
             <button
-              className={!scopeProjectOnly ? "accent-cyan" : ""}
-              onClick={() => setScopeProjectOnly(false)}
+              className={!unreadOnly ? "accent-cyan" : ""}
+              onClick={() => setUnreadOnly(false)}
               style={{ padding: "3px 10px", fontSize: 11 }}
             >
-              All Projects
+              All ({items.length})
             </button>
-            {activeProject && (
-              <button
-                className={scopeProjectOnly ? "accent-cyan" : ""}
-                onClick={() => setScopeProjectOnly(true)}
-                style={{ padding: "3px 10px", fontSize: 11 }}
-              >
-                {activeProject.name}
-              </button>
-            )}
             <button
               className={unreadOnly ? "primary" : ""}
-              onClick={() => setUnreadOnly((u) => !u)}
+              onClick={() => setUnreadOnly(true)}
               style={{ padding: "3px 10px", fontSize: 11 }}
             >
-              Unread Only
+              Unread Only ({unreadCount})
             </button>
           </div>
         </div>

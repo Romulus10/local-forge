@@ -1,5 +1,5 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 import { ReviewModal } from "./components/ReviewModal";
 import { api } from "./api";
@@ -39,6 +39,10 @@ vi.mock("./api", () => ({
 }));
 
 describe("Local Forge UI", () => {
+  afterEach(() => {
+    cleanup();
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     Element.prototype.scrollIntoView = vi.fn();
@@ -50,6 +54,7 @@ describe("Local Forge UI", () => {
     vi.mocked(api.health).mockResolvedValue({ status: "ok", llm_connected: true, model: "qwen3.5-9b-q3_k_m" });
     vi.mocked(api.listProjects).mockResolvedValue([
       { id: 1, name: "demo", path: "/projects/demo", description: "", created_at: "2026-01-01" },
+      { id: 2, name: "beta-service", path: "/projects/beta-service", description: "", created_at: "2026-01-01" },
     ]);
     vi.mocked(api.listCards).mockResolvedValue([
       {
@@ -96,6 +101,20 @@ describe("Local Forge UI", () => {
         archived: 0,
         created_at: "2026-01-01",
       },
+      {
+        id: 8,
+        project_id: 2,
+        project_name: "beta-service",
+        card_id: 205,
+        card_title: "Deploy pipeline",
+        card_status: "reviewing",
+        category: "review",
+        title: "Ready for Review: Deploy pipeline",
+        body: "Completed pipeline updates for beta-service.",
+        is_read: 0,
+        archived: 0,
+        created_at: "2026-01-02",
+      },
     ]);
     vi.mocked(api.updateInboxItem).mockResolvedValue({
       id: 7,
@@ -111,6 +130,7 @@ describe("Local Forge UI", () => {
       archived: 0,
       created_at: "2026-01-01",
     });
+    vi.mocked(api.markAllInboxRead).mockResolvedValue({ ok: true, marked_read: 2 });
   });
 
   it("renders 8-column Kanban workflow (including Triage & Breakdown) and Promote Subtasks to Ready", async () => {
@@ -145,21 +165,59 @@ describe("Local Forge UI", () => {
     await waitFor(() => expect(api.promoteSubtasks).toHaveBeenCalledWith(100));
   });
 
-  it("displays unread Inbox count and allows inline Promote Subtasks and Jump to Card from Inbox", async () => {
+  it("places unified all-projects Inbox above Projects in sidebar and supports inline actions", async () => {
     vi.mocked(api.promoteSubtasks).mockResolvedValue({ ok: true, promoted: 1 });
 
-    render(<App />);
-    await waitFor(() => expect(screen.getAllByText("Inbox (1)").length).toBeGreaterThan(0));
+    const { container } = render(<App />);
+    const sidebar = container.querySelector("aside.sidebar") as HTMLElement;
+    const header = container.querySelector("header") as HTMLElement;
 
-    fireEvent.click(screen.getAllByText("Inbox (1)")[0]);
-    await waitFor(() => expect(screen.getByText("AGENT DISPATCHES (1)")).toBeTruthy());
+    await waitFor(() => expect(sidebar.textContent).toContain("Inbox"));
+    expect(sidebar.textContent).toContain("2");
+    expect(header.textContent).not.toContain("Inbox");
+
+    const sidebarInboxBtn = Array.from(sidebar.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Inbox")
+    ) as HTMLButtonElement;
+    const projectsHeading = Array.from(sidebar.querySelectorAll("div")).find(
+      (d) => d.textContent?.trim() === "Projects"
+    ) as HTMLElement;
+
+    expect(sidebarInboxBtn).toBeTruthy();
+    expect(projectsHeading).toBeTruthy();
+    expect(
+      Boolean(sidebarInboxBtn.compareDocumentPosition(projectsHeading) & Node.DOCUMENT_POSITION_FOLLOWING)
+    ).toBe(true);
+
+    fireEvent.click(sidebarInboxBtn);
+    await waitFor(() => expect(screen.getByText("AGENT DISPATCHES (2)")).toBeTruthy());
+    expect(header.textContent).toContain("INBOX");
+    expect(header.textContent).toContain("All Projects");
+    expect(screen.queryByText("Kanban & Comms")).toBeNull();
+
+    // Shows dispatches from all projects together without per-project split scope buttons
+    expect(screen.getAllByText("Triage Split: Decomposed Epic (1 subtasks)").length).toBeGreaterThan(0);
+    expect(screen.getByText("Ready for Review: Deploy pipeline")).toBeTruthy();
     expect(screen.getByText(/Decomposed ticket #100/)).toBeTruthy();
+
+    fireEvent.click(screen.getByText("Mark All Read"));
+    await waitFor(() => expect(api.markAllInboxRead).toHaveBeenCalledWith());
 
     fireEvent.click(screen.getByText("Promote Subtasks to Ready"));
     await waitFor(() => expect(api.promoteSubtasks).toHaveBeenCalledWith(100));
 
     fireEvent.click(screen.getByText("Jump to Card"));
     await waitFor(() => expect(screen.getByText("TASK #100 COMMS")).toBeTruthy());
+
+    // Clicking a project from global Inbox returns to the project workspace
+    fireEvent.click(sidebarInboxBtn);
+    await waitFor(() => expect(screen.getByText("AGENT DISPATCHES (2)")).toBeTruthy());
+    const betaProjBtn = Array.from(sidebar.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("beta-service")
+    ) as HTMLButtonElement;
+    fireEvent.click(betaProjBtn);
+    await waitFor(() => expect(header.textContent).toContain("BETA-SERVICE"));
+    expect(screen.getByText("Kanban & Comms")).toBeTruthy();
   });
 
   it("submits review comments as child tasks in ReviewModal", async () => {

@@ -25,6 +25,7 @@ export default function App() {
   const [skills, setSkills] = useState<Skill[]>([]);
   const [inboxItems, setInboxItems] = useState<InboxItem[]>([]);
   const [tab, setTab] = useState<"mindmap" | "workspace" | "inbox" | "learning">("mindmap");
+  const [lastProjectTab, setLastProjectTab] = useState<"mindmap" | "workspace" | "learning">("mindmap");
   const [mobileTab, setMobileTab] = useState<"projects" | "mindmap" | "kanban" | "chat" | "inbox" | "learning">("mindmap");
   const [llmStatus, setLlmStatus] = useState<{ connected: boolean; model: string }>({
     connected: false,
@@ -104,11 +105,23 @@ export default function App() {
     return () => ws.close();
   }, [activeProject, selectedCardId]);
 
+  const unreadInboxCount = inboxItems.filter((i) => !i.is_read).length;
+
+  const selectProjectTab = (nextTab: "mindmap" | "workspace" | "learning", nextMobile?: "mindmap" | "kanban" | "chat" | "learning") => {
+    setLastProjectTab(nextTab);
+    setTab(nextTab);
+    setMobileTab(nextMobile ?? (nextTab === "workspace" ? "kanban" : nextTab));
+  };
+
   const handleCreateProject = async () => {
     if (!newProjName.trim()) return;
     const p = await api.createProject(newProjName.trim());
     setProjects((prev) => [...prev, p]);
     setActiveProject(p);
+    setSelectedCardId(null);
+    if (tab === "inbox") {
+      selectProjectTab(lastProjectTab);
+    }
     setNewProjName("");
   };
 
@@ -143,30 +156,76 @@ export default function App() {
       <div style={{ fontSize: 11, color: llmStatus.connected ? "var(--green)" : "var(--amber)" }}>
         ● {llmStatus.connected ? `ONLINE: ${llmStatus.model}` : `STANDBY: ${llmStatus.model}`}
       </div>
+      <button
+        onClick={() => {
+          setTab("inbox");
+          setMobileTab("inbox");
+        }}
+        aria-current={tab === "inbox" ? "page" : undefined}
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          textAlign: "left",
+          marginTop: 4,
+          borderColor: tab === "inbox" ? "var(--amber)" : unreadInboxCount > 0 ? "var(--cyan)" : "var(--border)",
+          background:
+            tab === "inbox"
+              ? "rgba(255,159,67,0.14)"
+              : unreadInboxCount > 0
+                ? "rgba(84,160,255,0.12)"
+                : "transparent",
+          color: tab === "inbox" ? "var(--amber)" : "var(--text)",
+        }}
+      >
+        <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <Inbox size={14} color={tab === "inbox" ? "var(--amber)" : unreadInboxCount > 0 ? "var(--cyan)" : "var(--muted)"} />
+          Inbox
+        </span>
+        {unreadInboxCount > 0 && (
+          <span
+            style={{
+              fontSize: 10,
+              fontWeight: 700,
+              padding: "1px 7px",
+              borderRadius: 999,
+              background: tab === "inbox" ? "var(--amber)" : "var(--cyan)",
+              color: "#0b0d13",
+            }}
+          >
+            {unreadInboxCount}
+          </span>
+        )}
+      </button>
       <div style={{ fontSize: 11, color: "var(--muted)", textTransform: "uppercase", letterSpacing: "0.08em", marginTop: 6 }}>
         Projects
       </div>
       <div style={{ flex: 1, overflowY: "auto", display: "flex", flexDirection: "column", gap: 4 }}>
-        {projects.map((p) => (
-          <button
-            key={p.id}
-            onClick={() => {
-              setActiveProject(p);
-              setSelectedCardId(null);
-              setMobileTab("kanban");
-            }}
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 8,
-              textAlign: "left",
-              borderColor: activeProject?.id === p.id ? "var(--cyan)" : "transparent",
-              background: activeProject?.id === p.id ? "rgba(84,160,255,0.12)" : "transparent",
-            }}
-          >
-            <FolderGit2 size={14} color={activeProject?.id === p.id ? "var(--cyan)" : "var(--muted)"} /> {p.name}
-          </button>
-        ))}
+        {projects.map((p) => {
+          const isProjectActive = tab !== "inbox" && activeProject?.id === p.id;
+          return (
+            <button
+              key={p.id}
+              onClick={() => {
+                setActiveProject(p);
+                setSelectedCardId(null);
+                const targetTab = tab === "inbox" ? lastProjectTab : tab;
+                selectProjectTab(targetTab);
+              }}
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 8,
+                textAlign: "left",
+                borderColor: isProjectActive ? "var(--cyan)" : "transparent",
+                background: isProjectActive ? "rgba(84,160,255,0.12)" : "transparent",
+              }}
+            >
+              <FolderGit2 size={14} color={isProjectActive ? "var(--cyan)" : "var(--muted)"} /> {p.name}
+            </button>
+          );
+        })}
       </div>
       <div style={{ display: "flex", gap: 6 }}>
         <input
@@ -180,8 +239,6 @@ export default function App() {
     </>
   );
 
-  const unreadInboxCount = inboxItems.filter((i) => !i.is_read).length;
-
   const handleJumpToCard = async (projectId: number, cardId: number) => {
     const targetProj = projects.find((p) => p.id === projectId);
     if (targetProj && targetProj.id !== activeProject?.id) {
@@ -190,21 +247,16 @@ export default function App() {
       setCards(projCards);
     }
     setSelectedCardId(cardId);
-    setTab("workspace");
-    setMobileTab("kanban");
+    selectProjectTab("workspace", "kanban");
   };
 
   const handleOpenReviewFromInbox = async (projectId: number, cardId: number) => {
     const targetProj = projects.find((p) => p.id === projectId);
-    let projCards = cards;
     if (targetProj && targetProj.id !== activeProject?.id) {
       setActiveProject(targetProj);
-      projCards = await api.listCards(projectId);
-      setCards(projCards);
-    } else if (activeProject) {
-      projCards = await api.listCards(activeProject.id);
-      setCards(projCards);
     }
+    const projCards = await api.listCards(projectId);
+    setCards(projCards);
     const found = projCards.find((c) => c.id === cardId);
     if (found) setReviewCard(found);
   };
@@ -217,30 +269,34 @@ export default function App() {
         <div className="lcars-bar" />
         <header style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "10px 16px", borderBottom: "1px solid var(--border)", background: "var(--panel)" }}>
           <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-            <span style={{ fontWeight: 700, fontSize: 13, color: "var(--amber)", letterSpacing: "0.06em" }}>
-              {activeProject?.name?.toUpperCase() || "SECTOR"}
-            </span>
-            <div className="desktop-only" style={{ display: "flex", gap: 8 }}>
-              <button className={tab === "mindmap" ? "primary" : ""} onClick={() => { setTab("mindmap"); setMobileTab("mindmap"); }}>
-                <Network size={13} style={{ verticalAlign: "middle", marginRight: 5 }} />
-                Mind Map
-              </button>
-              <button className={tab === "workspace" ? "primary" : ""} onClick={() => { setTab("workspace"); setMobileTab("kanban"); }}>
-                <Kanban size={13} style={{ verticalAlign: "middle", marginRight: 5 }} />
-                Kanban & Comms
-              </button>
-              <button
-                className={tab === "inbox" ? "primary" : unreadInboxCount > 0 ? "accent-cyan" : ""}
-                onClick={() => { setTab("inbox"); setMobileTab("inbox"); }}
-              >
-                <Inbox size={13} style={{ verticalAlign: "middle", marginRight: 5 }} />
-                Inbox{unreadInboxCount > 0 ? ` (${unreadInboxCount})` : ""}
-              </button>
-              <button className={tab === "learning" ? "primary" : ""} onClick={() => { setTab("learning"); setMobileTab("learning"); }}>
-                <Brain size={13} style={{ verticalAlign: "middle", marginRight: 5 }} />
-                Memories ({memories.length}) & Skills ({skills.length})
-              </button>
-            </div>
+            {tab === "inbox" ? (
+              <>
+                <span style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 13, color: "var(--amber)", letterSpacing: "0.06em" }}>
+                  <Inbox size={14} /> INBOX
+                </span>
+                <span style={{ fontSize: 11, color: "var(--muted)" }}>All Projects</span>
+              </>
+            ) : (
+              <>
+                <span style={{ fontWeight: 700, fontSize: 13, color: "var(--amber)", letterSpacing: "0.06em" }}>
+                  {activeProject?.name?.toUpperCase() || "SECTOR"}
+                </span>
+                <div className="desktop-only" style={{ display: "flex", gap: 8 }}>
+                  <button className={tab === "mindmap" ? "primary" : ""} onClick={() => selectProjectTab("mindmap", "mindmap")}>
+                    <Network size={13} style={{ verticalAlign: "middle", marginRight: 5 }} />
+                    Mind Map
+                  </button>
+                  <button className={tab === "workspace" ? "primary" : ""} onClick={() => selectProjectTab("workspace", "kanban")}>
+                    <Kanban size={13} style={{ verticalAlign: "middle", marginRight: 5 }} />
+                    Kanban & Comms
+                  </button>
+                  <button className={tab === "learning" ? "primary" : ""} onClick={() => selectProjectTab("learning", "learning")}>
+                    <Brain size={13} style={{ verticalAlign: "middle", marginRight: 5 }} />
+                    Memories ({memories.length}) & Skills ({skills.length})
+                  </button>
+                </div>
+              </>
+            )}
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             {busy && (
@@ -255,7 +311,7 @@ export default function App() {
           </div>
         </header>
 
-        <QueueBar refreshKey={queueKey} onJumpToCard={(pid, cid) => { const pr = projects.find((x) => x.id === pid); if (pr) setActiveProject(pr); setSelectedCardId(cid); setTab("workspace"); setMobileTab("kanban"); }} />
+        <QueueBar refreshKey={queueKey} onJumpToCard={(pid, cid) => { const pr = projects.find((x) => x.id === pid); if (pr) setActiveProject(pr); setSelectedCardId(cid); selectProjectTab("workspace", "kanban"); }} />
 
         {/* Mobile Projects View */}
         {mobileTab === "projects" && (
@@ -264,11 +320,10 @@ export default function App() {
           </div>
         )}
 
-        {/* Inbox */}
-        {(tab === "inbox" || mobileTab === "inbox") && mobileTab !== "projects" && (
+        {/* Global Inbox (All Projects) */}
+        {tab === "inbox" && mobileTab !== "projects" && (
           <InboxTab
             items={inboxItems}
-            activeProject={activeProject}
             onRefresh={() => {
               refreshInbox();
               if (activeProject) api.listCards(activeProject.id).then(setCards);
@@ -279,7 +334,7 @@ export default function App() {
         )}
 
         {/* Mind Map */}
-        {(tab === "mindmap" || mobileTab === "mindmap") && mobileTab !== "projects" && mobileTab !== "learning" && mobileTab !== "inbox" && activeProject && (
+        {tab === "mindmap" && mobileTab !== "projects" && activeProject && (
           <MindMapTab
             projectId={activeProject.id}
             onCardCreated={() => {
@@ -289,7 +344,7 @@ export default function App() {
         )}
 
         {/* Workspace (Desktop or Mobile Kanban/Chat) */}
-        {(tab === "workspace" && mobileTab !== "projects" && mobileTab !== "learning" && mobileTab !== "mindmap" && mobileTab !== "inbox") && (
+        {tab === "workspace" && mobileTab !== "projects" && (
           <div className="workspace-split">
             <KanbanBoard
               cards={cards}
@@ -323,7 +378,7 @@ export default function App() {
         )}
 
         {/* Memories & Skills */}
-        {(tab === "learning" || mobileTab === "learning") && (
+        {tab === "learning" && mobileTab !== "projects" && (
           <LearningTab
             activeProject={activeProject}
             memories={memories}
@@ -335,10 +390,10 @@ export default function App() {
 
         {/* Mobile Bottom Pill Bar */}
         <nav className="mobile-nav">
-          <button className={mobileTab === "mindmap" ? "primary" : ""} onClick={() => { setTab("mindmap"); setMobileTab("mindmap"); }}>
+          <button className={mobileTab === "mindmap" ? "primary" : ""} onClick={() => selectProjectTab("mindmap", "mindmap")}>
             <Network size={13} /> Map
           </button>
-          <button className={mobileTab === "kanban" ? "primary" : ""} onClick={() => { setTab("workspace"); setMobileTab("kanban"); }}>
+          <button className={mobileTab === "kanban" ? "primary" : ""} onClick={() => selectProjectTab("workspace", "kanban")}>
             <Kanban size={13} /> Kanban
           </button>
           <button
@@ -347,7 +402,7 @@ export default function App() {
           >
             <Inbox size={13} /> Inbox{unreadInboxCount > 0 ? ` (${unreadInboxCount})` : ""}
           </button>
-          <button className={mobileTab === "chat" ? "primary" : ""} onClick={() => { setTab("workspace"); setMobileTab("chat"); }}>
+          <button className={mobileTab === "chat" ? "primary" : ""} onClick={() => selectProjectTab("workspace", "chat")}>
             <MessageSquare size={13} /> Comms
           </button>
           <button className={mobileTab === "projects" ? "primary" : ""} onClick={() => setMobileTab("projects")}>
