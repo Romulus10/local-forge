@@ -16,11 +16,15 @@ services:
       - "--port"
       - "8080"
       - "--ctx-size"
-      - "${LLAMA_CTX_SIZE:-8192}"
+      - "${LLAMA_CTX_SIZE:-16384}"
       - "--cache-type-k"
       - "${LLAMA_CACHE_TYPE:-q8_0}"
       - "--cache-type-v"
       - "${LLAMA_CACHE_TYPE:-q8_0}"
+      - "--reasoning-budget"
+      - "${LLAMA_REASONING_BUDGET:-1024}"
+      - "--reasoning-budget-message"
+      - "... thinking budget reached, let's write the response now."
       - "--threads"
       - "${LLAMA_THREADS:-8}"
       - "--parallel"
@@ -43,6 +47,7 @@ services:
     environment:
       - LLM_BASE_URL=http://llama-cpp:8080/v1
       - LLM_MODEL=${LLAMA_MODEL_NAME:-qwen3.5-9b-q3_k_m}
+      - LLM_CTX_SIZE=${LLAMA_CTX_SIZE:-16384}
       - DATA_DIR=/app/data
       - PROJECTS_DIR=/app/projects
       - GIT_AUTHOR_NAME=${GIT_AUTHOR_NAME:-Local Forge}

@@ -99,11 +99,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "finish_task",
-            "description": "Call this as soon as you have finished the job (in Triage, pass the full Discovery & Implementation Plan; in Execution, pass a concise summary of changes and verification).",
+            "description": "Call this as soon as you have finished the current phase (in Triage discovery/review, pass your findings or critique notes; in Execution, pass a concise summary of changes and verification).",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "summary": {"type": "string", "description": "Final plan/report (for Triage) or completion summary (for Execution)."},
+                    "summary": {"type": "string", "description": "Findings/notes (for Triage) or completion summary (for Execution)."},
                 },
                 "required": ["summary"],
             },

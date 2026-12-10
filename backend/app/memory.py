@@ -8,7 +8,7 @@ from .config import settings
 from .db import get_conn, utc_now
 from .llm import Priority, chat_completion
 
-MAX_CONTEXT_CHARS = 2200
+MAX_CONTEXT_CHARS = 3200
 
 
 def _fts_query(text: str) -> str:
@@ -208,10 +208,11 @@ async def reflect_and_learn(project_id: int, card_id: int | None, task_title: st
         resp = await chat_completion(
             messages=[{"role": "user", "content": prompt}],
             temperature=0.1,
-            max_tokens=700,
+            max_tokens=1024,
             priority=Priority.LOW,
         )
         raw = resp["choices"][0]["message"]["content"] or ""
+        raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.S)
         match = re.search(r"\{.*\}", raw, re.DOTALL)
         if not match:
             return None

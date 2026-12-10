@@ -46,3 +46,34 @@ async def test_priority_queue_orders_high_before_low(monkeypatch: pytest.MonkeyP
     await asyncio.gather(t_low, t_norm, t_high)
     # First item may start immediately; remaining queued items must respect HIGH > NORMAL > LOW
     assert order.index("high") < order.index("low") or order[0] == "high"
+
+
+def test_compact_messages_for_16k_ctx() -> None:
+    # Under budget: returned untouched (preserves KV cache)
+    small = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "hello"},
+        {"role": "tool", "content": "x" * 1000},
+    ]
+    assert llm.compact_messages_for_ctx(small, max_tokens=2560, has_tools=True) is small
+
+    # Over 16K char budget (~35.6K chars): compacts oldest tool outputs just enough to fit,
+    # keeping system prompt and the 2 most recent tool outputs intact
+    big_tool = "line\n" * 4000  # 20,000 chars each
+    large = [
+        {"role": "system", "content": "keep-system"},
+        {"role": "user", "content": "do task"},
+        {"role": "tool", "tool_call_id": "t1", "content": "FIRST-" + big_tool},
+        {"role": "tool", "tool_call_id": "t2", "content": "SECOND-" + big_tool},
+        {"role": "tool", "tool_call_id": "t3", "content": "THIRD-" + big_tool},
+        {"role": "tool", "tool_call_id": "t4", "content": "FOURTH-recent"},
+    ]
+    compacted = llm.compact_messages_for_ctx(large, max_tokens=2560, has_tools=True)
+    assert compacted[0]["content"] == "keep-system"
+    assert "earlier tool output compacted" in compacted[2]["content"]
+    assert "earlier tool output compacted" in compacted[3]["content"]
+    assert compacted[4]["content"].startswith("THIRD-")
+    assert len(compacted[4]["content"]) > 20000
+    assert compacted[5]["content"] == "FOURTH-recent"
+    # Originals not mutated
+    assert len(large[2]["content"]) > 20000

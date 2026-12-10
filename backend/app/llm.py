@@ -121,19 +121,73 @@ def get_queue_stats() -> dict[str, Any]:
     }
 
 
+def _msg_char_len(msg: dict[str, Any]) -> int:
+    total = len(str(msg.get("content") or ""))
+    if msg.get("tool_calls"):
+        total += len(json.dumps(msg["tool_calls"]))
+    return total
+
+
+def compact_messages_for_ctx(
+    messages: list[dict[str, Any]],
+    max_tokens: int,
+    has_tools: bool = False,
+) -> list[dict[str, Any]]:
+    """
+    Keep input messages safely within settings.llm_ctx_size (default 16384).
+    Returns messages untouched when already under budget so llama.cpp KV cache stays intact.
+    """
+    tool_overhead = 1100 if has_tools else 256
+    input_token_budget = max(1024, settings.llm_ctx_size - max_tokens - tool_overhead)
+    # Code tokenizes densely (~2.8 chars/token); stay conservatively below the hard ctx limit.
+    char_budget = int(input_token_budget * 2.8)
+
+    total_chars = sum(_msg_char_len(m) for m in messages)
+    if total_chars <= char_budget:
+        return messages
+
+    compacted = [dict(m) for m in messages]
+
+    # Step 1: Compact oldest tool outputs first while keeping the 2 most recent tool results full
+    tool_indices = [i for i, m in enumerate(compacted) if m.get("role") == "tool"]
+    for idx in tool_indices[:-2]:
+        if total_chars <= char_budget:
+            break
+        old = str(compacted[idx].get("content") or "")
+        if len(old) > 280:
+            short = old[:240].rstrip() + "\n...(earlier tool output compacted to fit context)"
+            total_chars -= len(old) - len(short)
+            compacted[idx]["content"] = short
+
+    # Step 2: If still over budget, compact older mid-conversation turns (preserve system & last 2)
+    if total_chars > char_budget and len(compacted) > 3:
+        start_idx = 1 if compacted[0].get("role") == "system" else 0
+        for idx in range(start_idx, len(compacted) - 2):
+            if total_chars <= char_budget:
+                break
+            old = str(compacted[idx].get("content") or "")
+            if len(old) > 400:
+                short = old[:320].rstrip() + "\n...(compacted to fit context)"
+                total_chars -= len(old) - len(short)
+                compacted[idx]["content"] = short
+
+    return compacted
+
+
 async def chat_completion(
     messages: list[dict[str, Any]],
     temperature: float = 0.2,
-    max_tokens: int = 2048,
+    max_tokens: int = 2560,
     tools: list[dict[str, Any]] | None = None,
     priority: Priority = Priority.NORMAL,
     on_token: Callable[[str], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:
     global _seq_counter
     q = _ensure_worker()
+    safe_messages = compact_messages_for_ctx(messages, max_tokens=max_tokens, has_tools=bool(tools))
     payload: dict[str, Any] = {
         "model": settings.llm_model,
-        "messages": messages,
+        "messages": safe_messages,
         "temperature": temperature,
         "max_tokens": max_tokens,
     }

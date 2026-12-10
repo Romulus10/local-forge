@@ -9,15 +9,39 @@ from app.planner import decompose_breakdown_card, run_triage_discovery
 
 @pytest.mark.asyncio
 async def test_triage_discovery_to_breakdown_to_on_deck_and_promote(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    (tmp_path / "projects" / "demo" / "app.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+    proj = tmp_path / "projects" / "demo"
+    (proj / "app.py").write_text("def greet():\n    return 'hi'\n", encoding="utf-8")
+    (proj / "test_app.py").write_text("from app import greet\n\ndef test_greet():\n    assert greet() == 'hi'\n", encoding="utf-8")
 
-    step = 0
+    observed_passes: list[str] = []
 
     async def fake_chat(messages, tools=None, **kwargs):
-        nonlocal step
-        step += 1
-        # Step 1: Triage read-only discovery uses read_file
-        if tools and step == 1:
+        sys_prompt = messages[0]["content"] if messages and messages[0]["role"] == "system" else ""
+        user_prompt = messages[-1]["content"] if messages else ""
+
+        # Pass 1: Codebase Discovery (read-only tools)
+        if "Triage Pass 1 of 4" in sys_prompt:
+            if not any(m.get("role") == "tool" for m in messages):
+                observed_passes.append("pass1_read")
+                return {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "disc_1",
+                                        "function": {
+                                            "name": "read_file",
+                                            "arguments": json.dumps({"path": "app.py", "start_line": 1, "end_line": 20}),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                }
+            observed_passes.append("pass1_finish")
             return {
                 "choices": [
                     {
@@ -25,10 +49,12 @@ async def test_triage_discovery_to_breakdown_to_on_deck_and_promote(monkeypatch:
                             "content": "",
                             "tool_calls": [
                                 {
-                                    "id": "disc_1",
+                                    "id": "disc_done",
                                     "function": {
-                                        "name": "read_file",
-                                        "arguments": json.dumps({"path": "app.py", "start_line": 1, "end_line": 10}),
+                                        "name": "finish_task",
+                                        "arguments": json.dumps({
+                                            "summary": "app.py defines greet() returning 'hi' with no parameters."
+                                        }),
                                     },
                                 }
                             ],
@@ -36,28 +62,113 @@ async def test_triage_discovery_to_breakdown_to_on_deck_and_promote(monkeypatch:
                     }
                 ]
             }
-        # Step 2: Triage outputs fleshed-out plan
-        if tools is not None and step == 2:
+
+        # Pass 2: Draft Implementation Plan (tool-free, fresh context)
+        if "Triage Pass 2 of 4" in sys_prompt:
+            assert tools is None
+            assert "def greet():" in user_prompt
+            observed_passes.append("pass2_draft")
             return {
                 "choices": [
                     {
                         "message": {
-                            "content": "1) app.py currently returns 'hi'.\n2) Update greet(name) in app.py.\n3) Verify with python3 -m py_compile app.py."
+                            "content": (
+                                "### Overview & Goals\nAdd name parameter to greet() while keeping backward compatibility.\n\n"
+                                "### Relevant Files & Current Behavior\n- `app.py`: `greet()` takes no arguments and returns `'hi'`.\n\n"
+                                "### Architecture & Implementation Approach\nDefault `name: str | None = None` so existing callers still work.\n\n"
+                                "### Step-by-Step Implementation Plan\n1. Update `greet(name: str | None = None)` in `app.py`.\n\n"
+                                "### Edge Cases & Risks\n- Empty or whitespace-only name strings.\n\n"
+                                "### Verification & Test Plan\n- Run `pytest`."
+                            )
                         }
                     }
                 ]
             }
-        # Step 3: Breakdown splits plan into atomic subtasks
+
+        # Pass 3: Gap Review & Follow-up Inspection (read-only tools)
+        if "Triage Pass 3 of 4" in sys_prompt:
+            if not any(m.get("role") == "tool" for m in messages):
+                observed_passes.append("pass3_followup_read")
+                return {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "rev_1",
+                                        "function": {
+                                            "name": "read_file",
+                                            "arguments": json.dumps({"path": "test_app.py", "start_line": 1, "end_line": 20}),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                }
+            observed_passes.append("pass3_finish")
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "rev_done",
+                                    "function": {
+                                        "name": "finish_task",
+                                        "arguments": json.dumps({
+                                            "summary": "- Update test_app.py to add test_greet_with_name() covering explicit name and blank string."
+                                        }),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+
+        # Pass 4: Final Refined Plan (tool-free, fresh context)
+        if "Triage Pass 4 of 4" in sys_prompt:
+            assert tools is None
+            assert "test_app.py" in user_prompt
+            assert "test_greet_with_name" in user_prompt
+            observed_passes.append("pass4_final")
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": (
+                                "### Overview & Goals\nExtend `greet` in `app.py` to accept an optional `name` parameter while preserving existing no-arg behavior.\n\n"
+                                "### Relevant Files & Current Behavior\n"
+                                "- `app.py`: `greet()` takes no arguments and returns `'hi'`.\n"
+                                "- `test_app.py`: `test_greet()` asserts `greet() == 'hi'`.\n\n"
+                                "### Architecture & Implementation Approach\n"
+                                "Change signature to `def greet(name: str | None = None) -> str:` and strip whitespace before formatting `f'hi, {clean}'`.\n\n"
+                                "### Step-by-Step Implementation Plan\n"
+                                "1. In `app.py`, update `greet(name: str | None = None) -> str` to return `'hi'` when `name` is None/blank and `f'hi, {name.strip()}'` otherwise.\n"
+                                "2. In `test_app.py`, keep `test_greet()` passing and add `test_greet_with_name()` for named and whitespace inputs.\n\n"
+                                "### Edge Cases & Risks\n- Whitespace-only strings should fall back to `'hi'`.\n\n"
+                                "### Verification & Test Plan\n- Run `pytest test_app.py` and `python3 -m py_compile app.py`."
+                            )
+                        }
+                    }
+                ]
+            }
+
+        # Breakdown: splits plan into atomic subtasks (with <think> block to test stripping)
+        observed_passes.append("breakdown")
         return {
             "choices": [
                 {
                     "message": {
-                        "content": json.dumps(
+                        "content": "<think>Split into [2] atomic steps.</think>\n" + json.dumps(
                             [
                                 {
                                     "title": "Update greet signature in app.py",
                                     "target_files": ["app.py"],
-                                    "instructions": "Add name parameter to greet()",
+                                    "instructions": "Add optional name parameter to greet()",
                                     "verify_cmd": "python3 -m py_compile app.py",
                                 }
                             ]
@@ -76,7 +187,7 @@ async def test_triage_discovery_to_breakdown_to_on_deck_and_promote(monkeypatch:
     assert await run_triage_discovery(backlog_card["id"]) is None
     assert await decompose_breakdown_card(backlog_card["id"]) == []
 
-    # Add to Triage -> run_triage_discovery enriches description with plan and moves card to 'breakdown'
+    # Add to Triage -> run_triage_discovery runs all 4 passes, enriches description, and moves card to 'breakdown'
     triage_card = client.post("/api/projects/1/plan", json={"title": "Big feature", "description": "Initial note"}).json()
     assert triage_card["status"] == "triage"
 
@@ -88,6 +199,16 @@ async def test_triage_discovery_to_breakdown_to_on_deck_and_promote(monkeypatch:
     assert enriched["status"] == "breakdown"
     assert "## Discovery & Implementation Plan" in enriched["description"]
     assert "Initial note" in enriched["description"]
+    assert "test_greet_with_name" in enriched["description"]
+    assert "### Architecture & Implementation Approach" in enriched["description"]
+    assert observed_passes == [
+        "pass1_read",
+        "pass1_finish",
+        "pass2_draft",
+        "pass3_followup_read",
+        "pass3_finish",
+        "pass4_final",
+    ]
 
     # Breakdown splits the fleshed-out plan into atomic subtasks and moves parent + subtasks to 'on_deck'
     children = await decompose_breakdown_card(triage_card["id"])
@@ -200,41 +321,238 @@ async def test_next_job_picks_up_triage_card(tmp_path):
 
 @pytest.mark.asyncio
 async def test_triage_stops_immediately_on_finish_task(tmp_path, monkeypatch):
+    """finish_task exits Pass 1 and Pass 3 immediately without burning extra discovery/review steps."""
     from app import planner
     from app.db import get_conn, utc_now, init_db
     init_db()
+    empty_proj = tmp_path / "empty_proj"
+    empty_proj.mkdir()
     now = utc_now()
     with get_conn() as conn:
-        pid = conn.execute("INSERT INTO projects (name, path, created_at) VALUES ('ft', ?, ?)", (str(tmp_path), now)).lastrowid
+        pid = conn.execute("INSERT INTO projects (name, path, created_at) VALUES ('ft', ?, ?)", (str(empty_proj), now)).lastrowid
         cid = conn.execute("INSERT INTO cards (project_id, title, description, status, created_at, updated_at) VALUES (?,?,?,?,?,?)",
                            (pid, "Finish early", "", "triage", now, now)).lastrowid
 
     calls = 0
 
-    async def fake_chat(*args, **kwargs):
+    async def fake_chat(messages, tools=None, **kwargs):
         nonlocal calls
         calls += 1
+        if tools is not None:
+            return {
+                "choices": [{
+                    "message": {
+                        "content": "",
+                        "tool_calls": [{
+                            "id": f"tc{calls}",
+                            "function": {
+                                "name": "finish_task",
+                                "arguments": '{"summary": "Discovery/review complete with concise findings."}',
+                            },
+                        }],
+                    }
+                }]
+            }
         return {
             "choices": [{
                 "message": {
-                    "content": "",
-                    "tool_calls": [{
-                        "id": "tc1",
-                        "function": {
-                            "name": "finish_task",
-                            "arguments": '{"summary": "## Plan\\n1. Do the thing\\n2. Verify"}',
-                        },
-                    }],
+                    "content": (
+                        "### Overview & Goals\nImplement Finish early feature cleanly.\n\n"
+                        "### Relevant Files & Current Behavior\n- Workspace is currently empty.\n\n"
+                        "### Step-by-Step Implementation Plan\n1. Do the thing\n2. Verify the output."
+                    )
                 }
             }]
         }
 
     monkeypatch.setattr(planner, "chat_completion", fake_chat)
     res = await planner.run_triage_discovery(cid)
-    assert calls == 1
+    # Exactly 1 call per pass (Pass 1, Pass 2, Pass 3, Pass 4) — no wasted extra tool iterations
+    assert calls == 4
     assert res is not None
     assert res["status"] == "breakdown"
     assert "1. Do the thing" in res["description"]
+
+
+@pytest.mark.asyncio
+async def test_triage_nudges_inspection_and_dedupes_repeated_reads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app import planner
+    from app.db import get_conn, utc_now
+
+    proj = tmp_path / "projects" / "demo"
+    (proj / "service.py").write_text("def compute(x):\n    return x + 1\n", encoding="utf-8")
+    now = utc_now()
+    with get_conn() as conn:
+        cid = conn.execute(
+            "INSERT INTO cards (project_id, title, description, status, created_at, updated_at) VALUES (1, 'Multiply in compute', '', 'triage', ?, ?)",
+            (now, now),
+        ).lastrowid
+
+    pass1_step = 0
+    saw_nudge = False
+    saw_dedupe_hint = False
+
+    async def fake_chat(messages, tools=None, **kwargs):
+        nonlocal pass1_step, saw_nudge, saw_dedupe_hint
+        sys_prompt = messages[0]["content"] if messages else ""
+        if "Triage Pass 1 of 4" in sys_prompt:
+            pass1_step += 1
+            if pass1_step == 1:
+                # Model tries to finish immediately without reading any file
+                return {
+                    "choices": [{
+                        "message": {
+                            "content": "",
+                            "tool_calls": [{
+                                "id": "premature_finish",
+                                "function": {"name": "finish_task", "arguments": '{"summary": "Just update service.py"}'},
+                            }],
+                        }
+                    }]
+                }
+            if pass1_step == 2:
+                # Should receive inspection-required nudge as tool response
+                saw_nudge = any("Inspection required before finishing" in (m.get("content") or "") for m in messages if m.get("role") == "tool")
+                return {
+                    "choices": [{
+                        "message": {
+                            "content": "",
+                            "tool_calls": [{
+                                "id": "read_1",
+                                "function": {"name": "read_file", "arguments": json.dumps({"path": "service.py"})},
+                            }],
+                        }
+                    }]
+                }
+            if pass1_step == 3:
+                # Repeat exact same read_file call to verify deduplication
+                return {
+                    "choices": [{
+                        "message": {
+                            "content": "",
+                            "tool_calls": [{
+                                "id": "read_dup",
+                                "function": {"name": "read_file", "arguments": json.dumps({"path": "service.py"})},
+                            }],
+                        }
+                    }]
+                }
+            saw_dedupe_hint = any("Already inspected this exact file/query earlier" in (m.get("content") or "") for m in messages if m.get("role") == "tool")
+            return {
+                "choices": [{
+                    "message": {
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "done_1",
+                            "function": {"name": "finish_task", "arguments": '{"summary": "Read service.py: compute(x) returns x + 1."}'},
+                        }],
+                    }
+                }]
+            }
+
+        if "Triage Pass 3 of 4" in sys_prompt:
+            return {
+                "choices": [{
+                    "message": {
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "done_3",
+                            "function": {"name": "finish_task", "arguments": '{"summary": "- Add unit test for negative inputs."}'},
+                        }],
+                    }
+                }]
+            }
+
+        return {
+            "choices": [{
+                "message": {
+                    "content": (
+                        "### Overview & Goals\nUpdate `compute(x)` in `service.py` to support multiplication.\n\n"
+                        "### Relevant Files & Current Behavior\n- `service.py`: `compute(x)` currently returns `x + 1`.\n\n"
+                        "### Step-by-Step Implementation Plan\n1. Update `compute(x, factor=1)` in `service.py` to multiply before adding.\n2. Verify negative inputs.\n\n"
+                        "### Verification & Test Plan\n- Run `pytest`."
+                    )
+                }
+            }]
+        }
+
+    monkeypatch.setattr(planner, "chat_completion", fake_chat)
+    res = await planner.run_triage_discovery(cid)
+    assert res is not None
+    assert saw_nudge is True
+    assert saw_dedupe_hint is True
+    assert "service.py" in res["description"]
+
+
+@pytest.mark.asyncio
+async def test_triage_preserves_substantive_draft_when_refinement_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from app import planner
+    from app.db import get_conn, utc_now
+
+    proj = tmp_path / "projects" / "demo"
+    (proj / "core.py").write_text("VALUE = 1\n", encoding="utf-8")
+    now = utc_now()
+    with get_conn() as conn:
+        cid = conn.execute(
+            "INSERT INTO cards (project_id, title, description, status, created_at, updated_at) VALUES (1, 'Expose config value', '', 'triage', ?, ?)",
+            (now, now),
+        ).lastrowid
+
+    draft_body = (
+        "### Overview & Goals\nExpose `VALUE` through an accessor function so callers can override it in tests.\n\n"
+        "### Relevant Files & Current Behavior\n- `core.py`: defines module constant `VALUE = 1`.\n\n"
+        "### Architecture & Implementation Approach\nAdd `get_value()` reading env override with fallback to `VALUE`.\n\n"
+        "### Step-by-Step Implementation Plan\n1. Add `get_value() -> int` in `core.py`.\n\n"
+        "### Verification & Test Plan\n- Run `python3 -c 'import core; assert core.get_value() == 1'`."
+    )
+
+    async def fake_chat(messages, tools=None, **kwargs):
+        sys_prompt = messages[0]["content"] if messages else ""
+        if "Triage Pass 1 of 4" in sys_prompt:
+            if not any(m.get("role") == "tool" for m in messages):
+                return {
+                    "choices": [{"message": {"content": "", "tool_calls": [
+                        {"id": "r1", "function": {"name": "read_file", "arguments": '{"path": "core.py"}'}}
+                    ]}}]
+                }
+            return {
+                "choices": [{"message": {"content": "", "tool_calls": [
+                    {"id": "f1", "function": {"name": "finish_task", "arguments": '{"summary": "core.py sets VALUE = 1."}'}}
+                ]}}]
+            }
+        if "Triage Pass 2 of 4" in sys_prompt:
+            return {"choices": [{"message": {"content": f"<think>Drafting carefully...</think>\n{draft_body}"}}]}
+        if "Triage Pass 3 of 4" in sys_prompt:
+            return {
+                "choices": [{"message": {"content": "", "tool_calls": [
+                    {"id": "f3", "function": {"name": "finish_task", "arguments": '{"summary": "- Validate non-integer env var raises ValueError with clear message."}'}}
+                ]}}]
+            }
+        # Pass 4 produces only unclosed thinking (simulating max_tokens exhaustion)
+        return {"choices": [{"message": {"content": "<think>I am still thinking and ran out of tokens..."}}]}
+
+    monkeypatch.setattr(planner, "chat_completion", fake_chat)
+    res = await planner.run_triage_discovery(cid)
+    assert res is not None
+    assert res["status"] == "breakdown"
+    # Preserved Pass 2's rich draft + Pass 3 critique rather than bare title + file list!
+    assert "Expose `VALUE` through an accessor function" in res["description"]
+    assert "Validate non-integer env var" in res["description"]
+    assert "<think>" not in res["description"]
+
+
+def test_clean_plan_text_strips_think_and_rescues_finish_task() -> None:
+    from app.planner import _clean_plan_text
+
+    # Strips closed <think> blocks
+    assert _clean_plan_text("<think>internal reasoning</think>\n### Overview\nReal plan") == "### Overview\nReal plan"
+    # Strips unclosed trailing <think>
+    assert _clean_plan_text("<think>cut off mid-thought") == ""
+    # Rescues finish_task summary emitted inside <tool_call>
+    wrapped = '<think>done</think><tool_call>{"name": "finish_task", "arguments": {"summary": "### Plan\\nDetailed steps"}}</tool_call>'
+    assert _clean_plan_text(wrapped) == "### Plan\nDetailed steps"
+    # Strips non-finish tool calls
+    assert _clean_plan_text('<tool_call>{"name": "read_file", "arguments": {"path": "a.py"}}</tool_call>') == ""
 
 
 def test_list_all_cards_across_projects(tmp_path: Path) -> None:

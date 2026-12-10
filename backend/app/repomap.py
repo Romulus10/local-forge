@@ -45,7 +45,7 @@ def _signature(root: Path, files: list[Path]) -> str:
     return h.hexdigest()
 
 
-def build_repo_map(root: Path, max_chars: int = 3500) -> str:
+def build_repo_map(root: Path, max_chars: int = 5500) -> str:
     files = _iter_files(root)
     lines: list[str] = []
     for p in files:
@@ -69,7 +69,7 @@ def build_repo_map(root: Path, max_chars: int = 3500) -> str:
     return text
 
 
-def get_repo_map(project_id: int, root: Path, max_chars: int = 3500) -> str:
+def get_repo_map(project_id: int, root: Path, max_chars: int = 5500) -> str:
     """Cached by a cheap file signature (size+mtime); rebuilds only when the repo changed."""
     if not root.exists():
         return ""

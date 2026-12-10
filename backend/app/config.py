@@ -5,10 +5,14 @@ from pydantic_settings import BaseSettings
 class Settings(BaseSettings):
     llm_base_url: str = "http://llama-cpp:8080/v1"
     llm_model: str = "qwen3.5-9b-q3_k_m"
-    llm_timeout: float = 300.0
+    llm_ctx_size: int = 16384
+    llm_timeout: float = 420.0
     data_dir: Path = Path("/app/data")
     projects_dir: Path = Path("/app/projects")
     max_agent_steps: int = 15
+    triage_discovery_steps: int = 6
+    triage_followup_steps: int = 3
+    triage_max_tokens: int = 3072
     git_author_name: str = "Local Forge"
     git_author_email: str = "local-forge@localhost"
     git_https_token: str = ""

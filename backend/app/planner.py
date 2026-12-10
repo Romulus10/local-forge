@@ -1,20 +1,33 @@
 import asyncio
+from dataclasses import dataclass, field
 import json
 import re
 from pathlib import Path
+from typing import Any, Awaitable, Callable
 
-from .repomap import get_repo_map
-from typing import Any
-
+from .config import settings
 from .db import get_conn, utc_now
 from .inbox import create_inbox_item
 from .llm import Priority, chat_completion
+from .repomap import get_repo_map
 from .tools import TOOL_DEFINITIONS, execute_tool
 
-# Strictly read-only tools (+ finish_task) for Triage discovery runs
+_READ_ONLY_TOOLS = {"list_files", "read_file", "search_code"}
+_TRIAGE_TOOLS = _READ_ONLY_TOOLS | {"finish_task"}
+
+# Strictly read-only tools (+ finish_task) for Triage discovery & review passes
 DISCOVERY_TOOLS: list[dict[str, Any]] = [
-    t for t in TOOL_DEFINITIONS if t["function"]["name"] in {"list_files", "read_file", "search_code", "finish_task"}
+    t for t in TOOL_DEFINITIONS if t["function"]["name"] in _TRIAGE_TOOLS
 ]
+
+_REQUIRED_PLAN_SECTIONS = (
+    "### Overview & Goals\n"
+    "### Relevant Files & Current Behavior\n"
+    "### Architecture & Implementation Approach\n"
+    "### Step-by-Step Implementation Plan\n"
+    "### Edge Cases & Risks\n"
+    "### Verification & Test Plan"
+)
 
 
 def _list_project_paths(root: Path, limit: int = 300) -> list[str]:
@@ -30,21 +43,156 @@ def _list_project_paths(root: Path, limit: int = 300) -> list[str]:
     return paths
 
 
+def _strip_thinking(text: str) -> str:
+    """Remove Qwen/reasoning <think>...</think> blocks (including unclosed trailing ones)."""
+    if not text:
+        return ""
+    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
+    if "<think>" in cleaned:
+        cleaned = cleaned.split("<think>", 1)[0]
+    cleaned = cleaned.replace("</think>", "")
+    return cleaned.strip()
+
+
+def _parse_fallback_tool_calls(text: str) -> list[tuple[str, dict[str, Any]]]:
+    calls: list[tuple[str, dict[str, Any]]] = []
+    for match in re.finditer(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", text or "", re.DOTALL):
+        try:
+            data = json.loads(match.group(1))
+            name = data.get("name")
+            args = data.get("arguments", {})
+            if isinstance(args, str):
+                args = json.loads(args)
+            if name in _TRIAGE_TOOLS and isinstance(args, dict):
+                calls.append((name, args))
+        except Exception:
+            continue
+    return calls
+
+
 def _parse_fallback_tool_call(text: str) -> tuple[str, dict[str, Any]] | None:
-    match = re.search(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", text, re.DOTALL)
-    if not match:
-        return None
-    try:
-        data = json.loads(match.group(1))
-        name = data.get("name")
-        args = data.get("arguments", {})
-        if isinstance(args, str):
-            args = json.loads(args)
-        if name in {"list_files", "read_file", "search_code", "finish_task"}:
-            return name, args
-    except Exception:
-        return None
-    return None
+    calls = _parse_fallback_tool_calls(text)
+    return calls[0] if calls else None
+
+
+def _clean_plan_text(text: str) -> str:
+    """Strip reasoning & tool-call markup, rescuing finish_task summaries if wrapped as a tool call."""
+    raw = text or ""
+    for fn_name, args in _parse_fallback_tool_calls(raw):
+        if fn_name == "finish_task":
+            rescued = str(args.get("summary") or "").strip()
+            if rescued:
+                return _strip_thinking(rescued)
+
+    t = _strip_thinking(raw)
+    t = re.sub(r"<tool_call>.*?(</tool_call>|$)", "", t, flags=re.S)
+    t = re.sub(r"</?tool_call>", "", t).strip()
+
+    if t.startswith("{") and '"name"' in t and '"arguments"' in t:
+        try:
+            data = json.loads(t)
+            if data.get("name") == "finish_task":
+                args = data.get("arguments", {})
+                if isinstance(args, str):
+                    args = json.loads(args)
+                if isinstance(args, dict):
+                    rescued = str(args.get("summary") or "").strip()
+                    if rescued:
+                        return _strip_thinking(rescued)
+        except Exception:
+            pass
+        return ""
+    return t
+
+
+def _is_substantive_plan(text: str, title: str) -> bool:
+    """Check whether a generated plan has real detail rather than a stub or bare title."""
+    cleaned = (text or "").strip()
+    if len(cleaned) < 160:
+        return False
+    non_empty_lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    if len(non_empty_lines) < 3:
+        return False
+    norm_title = re.sub(r"\W+", "", title.lower())
+    norm_body = re.sub(r"\W+", "", cleaned.lower())
+    if norm_title and norm_body == norm_title:
+        return False
+    return True
+
+
+@dataclass
+class _EvidenceLedger:
+    """Tracks read-only codebase inspection outputs across triage passes without duplication."""
+
+    entries: list[dict[str, str]] = field(default_factory=list)
+    files_read: list[str] = field(default_factory=list)
+    searches: list[str] = field(default_factory=list)
+    seen_calls: set[str] = field(default_factory=set)
+
+    @staticmethod
+    def canonical_key(fn_name: str, args: dict[str, Any]) -> str:
+        return f"{fn_name}:{json.dumps(args, sort_keys=True, default=str)}"
+
+    def has_seen(self, fn_name: str, args: dict[str, Any]) -> bool:
+        return self.canonical_key(fn_name, args) in self.seen_calls
+
+    def record(self, pass_tag: str, fn_name: str, args: dict[str, Any], output: str) -> None:
+        self.seen_calls.add(self.canonical_key(fn_name, args))
+        if fn_name == "read_file":
+            path = str(args.get("path") or "").strip()
+            start = args.get("start_line", 1)
+            end = args.get("end_line", 200)
+            target = f"{path} (L{start}-L{end})"
+            if path and not output.startswith("Error:") and path not in self.files_read:
+                self.files_read.append(path)
+        elif fn_name == "search_code":
+            pattern = str(args.get("pattern") or "")
+            scope = str(args.get("path") or ".")
+            target = f"pattern={pattern!r} path={scope}"
+            if pattern and pattern not in self.searches:
+                self.searches.append(pattern)
+        else:
+            target = str(args.get("path") or ".")
+
+        self.entries.append(
+            {
+                "pass": pass_tag,
+                "tool": fn_name,
+                "target": target,
+                "output": (output or "").strip()[:3200],
+            }
+        )
+
+    def format_inventory(self) -> str:
+        lines: list[str] = []
+        if self.files_read:
+            lines.append("Files already read: " + ", ".join(self.files_read))
+        else:
+            lines.append("Files already read: (none)")
+        if self.searches:
+            lines.append("Search patterns run: " + ", ".join(repr(s) for s in self.searches))
+        return "\n".join(lines)
+
+    def format_for_prompt(self, max_chars: int = 12000, pass_filter: str | None = None) -> str:
+        selected = [e for e in self.entries if pass_filter is None or e["pass"] == pass_filter]
+        if not selected:
+            return "(No files or searches inspected yet.)"
+        # Prioritize read_file and search_code over directory listings
+        order = {"read_file": 0, "search_code": 1, "list_files": 2}
+        ranked = sorted(selected, key=lambda e: order.get(e["tool"], 3))
+        per_entry = max(900, min(3000, max_chars // max(1, len(ranked))))
+        chunks: list[str] = []
+        total = 0
+        for e in ranked:
+            body = e["output"]
+            if len(body) > per_entry:
+                body = body[:per_entry].rstrip() + "\n...(truncated)"
+            chunk = f"#### [{e['tool']}] {e['target']}\n{body}"
+            if total + len(chunk) > max_chars and chunks:
+                break
+            chunks.append(chunk)
+            total += len(chunk) + 2
+        return "\n\n".join(chunks)
 
 
 def _log_card_message(project_id: int, card_id: int, role: str, content: str) -> dict[str, Any]:
@@ -66,30 +214,239 @@ async def _emit_card_message(project_id: int, card_id: int, role: str, content: 
     await emit({"type": "message", "data": msg})
 
 
+async def _update_triage_stage(card_id: int, label: str) -> None:
+    from .worker import update_current_job_label
+    await update_current_job_label(card_id, label)
+
+
 def _memory_block(project_id: int, query: str) -> str:
     """Relevant project memories (incl. past review feedback) for planning."""
     from .memory import retrieve_context
-    ctx = retrieve_context(project_id, query, limit_memories=5, limit_skills=0, max_chars=1200)
+    ctx = retrieve_context(project_id, query, limit_memories=6, limit_skills=0, max_chars=1600)
     mems = ctx["memories"]
     if not mems:
         return ""
     return "Known project knowledge:\n" + "\n".join(f"- {m['content']}" for m in mems) + "\n\n"
 
 
-def _clean_plan_text(text: str) -> str:
-    """Strip tool-call markup so it never leaks into a saved plan."""
-    import re
-    t = re.sub(r"<tool_call>.*?(</tool_call>|$)", "", text or "", flags=re.S)
-    t = re.sub(r"</?tool_call>|</?think>", "", t).strip()
-    if t.startswith("{") and '"name"' in t and '"arguments"' in t:
-        return ""
-    return t
+async def _run_readonly_pass(
+    *,
+    project_id: int,
+    card_id: int,
+    project_path: Path,
+    pass_tag: str,
+    system_msg: str,
+    user_msg: str,
+    max_tool_steps: int,
+    ledger: _EvidenceLedger,
+    on_token: Callable[[str], Awaitable[None]],
+    require_inspection: bool = False,
+    finalize_prompt: str | None = None,
+) -> str:
+    """Run a bounded read-only tool loop (Pass 1 Discovery or Pass 3 Gap Review)."""
+    llm_messages: list[dict[str, Any]] = [
+        {"role": "system", "content": system_msg},
+        {"role": "user", "content": user_msg},
+    ]
+    notes_text = ""
+    nudged = False
+
+    for step in range(max_tool_steps):
+        resp = await chat_completion(
+            llm_messages,
+            temperature=0.15,
+            max_tokens=1600,
+            tools=DISCOVERY_TOOLS,
+            priority=Priority.NORMAL,
+            on_token=on_token,
+        )
+        choice = resp["choices"][0]["message"]
+        content = choice.get("content") or ""
+        tool_calls = list(choice.get("tool_calls") or [])
+
+        if not tool_calls and content:
+            fb_calls = _parse_fallback_tool_calls(content)
+            if fb_calls:
+                tool_calls = [
+                    {"id": f"{pass_tag}_{step}_{idx}", "function": {"name": name, "arguments": json.dumps(args)}}
+                    for idx, (name, args) in enumerate(fb_calls)
+                ]
+
+        if not tool_calls:
+            if require_inspection and not ledger.entries and not nudged and step + 1 < max_tool_steps:
+                nudged = True
+                llm_messages.append({"role": "assistant", "content": content})
+                llm_messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "You have not inspected any files yet. Use search_code or read_file to inspect "
+                            "at least 1-2 relevant files before finishing discovery."
+                        ),
+                    }
+                )
+                continue
+            notes_text = _clean_plan_text(content)
+            break
+
+        finish_tc = next((tc for tc in tool_calls if tc["function"]["name"] == "finish_task"), None)
+        if finish_tc is not None:
+            if require_inspection and not ledger.entries and not nudged and step + 1 < max_tool_steps:
+                nudged = True
+                llm_messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
+                for tc in tool_calls:
+                    llm_messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.get("id", f"{pass_tag}_{step}"),
+                            "content": (
+                                "Inspection required before finishing: use search_code or read_file to read "
+                                "at least 1-2 relevant files first, then call finish_task."
+                            ),
+                        }
+                    )
+                continue
+
+            raw_args = finish_tc["function"].get("arguments", "{}")
+            try:
+                f_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+            except Exception:
+                f_args = {}
+            summary = _clean_plan_text(str((f_args or {}).get("summary") or ""))
+            cleaned_content = _clean_plan_text(content)
+            notes_text = summary if len(summary) >= len(cleaned_content) else cleaned_content
+            break
+
+        cleaned_thought = _clean_plan_text(content)
+        if cleaned_thought:
+            await _emit_card_message(project_id, card_id, "assistant", cleaned_thought[:1500])
+
+        llm_messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
+        for idx, tc in enumerate(tool_calls):
+            fn_name = tc["function"]["name"]
+            if fn_name not in _READ_ONLY_TOOLS:
+                result = f"Error: tool '{fn_name}' is not allowed during read-only Triage."
+            else:
+                raw_args = tc["function"].get("arguments", "{}")
+                try:
+                    args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                    if not isinstance(args, dict):
+                        args = {}
+                except Exception:
+                    args = {}
+
+                if ledger.has_seen(fn_name, args):
+                    result = (
+                        "Already inspected this exact file/query earlier. Inspect a different file/line range "
+                        "or call finish_task with your findings."
+                    )
+                else:
+                    result = await asyncio.to_thread(execute_tool, project_path, fn_name, args)
+                    ledger.record(pass_tag, fn_name, args, result)
+                    await _emit_card_message(
+                        project_id,
+                        card_id,
+                        "tool",
+                        f"[triage:{pass_tag}:{fn_name}] {result[:1200]}",
+                    )
+
+            llm_messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tc.get("id", f"{pass_tag}_{step}_{idx}"),
+                    "content": result[:3200],
+                }
+            )
+
+    if not notes_text and finalize_prompt:
+        llm_messages.append({"role": "user", "content": finalize_prompt})
+        resp = await chat_completion(
+            llm_messages,
+            temperature=0.15,
+            max_tokens=1400,
+            tools=None,
+            priority=Priority.NORMAL,
+            on_token=on_token,
+        )
+        notes_text = _extract_synthesis_text(resp["choices"][0]["message"])
+
+    return notes_text
+
+
+def _extract_synthesis_text(msg: dict[str, Any]) -> str:
+    content = _clean_plan_text(msg.get("content") or "")
+    if content:
+        return content
+    for tc in msg.get("tool_calls") or []:
+        if (tc.get("function") or {}).get("name") == "finish_task":
+            raw_args = tc["function"].get("arguments", "{}")
+            try:
+                args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+            except Exception:
+                args = {}
+            if isinstance(args, dict):
+                rescued = _clean_plan_text(str(args.get("summary") or ""))
+                if rescued:
+                    return rescued
+    return ""
+
+
+async def _run_synthesis_pass(
+    *,
+    system_msg: str,
+    user_msg: str,
+    on_token: Callable[[str], Awaitable[None]],
+    max_tokens: int | None = None,
+) -> str:
+    """Run a clean, tool-free Markdown synthesis or refinement pass."""
+    resp = await chat_completion(
+        [
+            {"role": "system", "content": system_msg},
+            {"role": "user", "content": user_msg},
+        ],
+        temperature=0.15,
+        max_tokens=max_tokens or settings.triage_max_tokens,
+        tools=None,
+        priority=Priority.NORMAL,
+        on_token=on_token,
+    )
+    return _extract_synthesis_text(resp["choices"][0]["message"])
+
+
+def _build_evidence_fallback(
+    title: str,
+    original_desc: str,
+    files: list[str],
+    ledger: _EvidenceLedger,
+    discovery_notes: str,
+    critique_notes: str,
+) -> str:
+    """Last-resort structured plan grounded in whatever evidence/notes were gathered."""
+    inspected = ledger.files_read or files[:12]
+    file_bullets = "\n".join(f"- `{f}`" for f in inspected) if inspected else "- (empty workspace)"
+    parts = [
+        f"### Overview & Goals\n{title}" + (f"\n\n{original_desc}" if original_desc else ""),
+        f"### Relevant Files & Current Behavior\n{file_bullets}",
+    ]
+    if discovery_notes:
+        parts.append(f"### Discovery Findings\n{discovery_notes}")
+    if critique_notes:
+        parts.append(f"### Review Notes & Gaps\n{critique_notes}")
+    parts.append(
+        "### Step-by-Step Implementation Plan\n"
+        f"1. Inspect the relevant files listed above and implement: {title}\n"
+        "2. Add or update tests covering the new behavior and edge cases.\n"
+        "3. Run the project test suite and build/lint checks to verify."
+    )
+    if ledger.entries:
+        parts.append(f"### Inspected Code Excerpts\n{ledger.format_for_prompt(max_chars=2400)}")
+    return "\n\n".join(parts)
 
 
 async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
     """
-    Run a read-only discovery & planning pass on a 'triage' ticket, enrich its description
-    with codebase findings and a fleshed-out plan, and advance it to 'breakdown'.
+    Run a 4-pass read-only discovery, drafting, gap-review, and refinement pipeline on a 'triage'
+    ticket, enrich its description with thorough implementation notes, and advance it to 'breakdown'.
     """
     with get_conn() as conn:
         card = conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()
@@ -104,113 +461,248 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
 
     project_path = Path(proj["path"])
     files = _list_project_paths(project_path)
-
-    system_msg = (
-        f"You are Local Forge's Discovery & Planning Architect for project '{proj['name']}'.\n"
-        "You have READ-ONLY tools (search_code, list_files, read_file) and finish_task(summary) to complete Triage.\n"
-        "Prefer search_code to find where symbols, routes, or features live across the repo. "
-        "list_files only shows one directory at a time—pass a subdirectory path (e.g. 'src/components') to drill down when needed. "
-        "Never guess from top-level names alone; read the relevant files.\n"
-        "As soon as you have enough context, call finish_task(summary) with a concise, concrete implementation plan "
-        "covering: 1) Relevant Files & Current Behavior, 2) Step-by-Step Implementation Plan, and 3) Verification Commands."
-    )
-    user_msg = (
-        f"Ticket: {title}\n"
-        f"Initial Details: {original_desc or '(none provided)'}\n\n"
-        f"Repo map (files and key symbols, auto-maintained):\n{get_repo_map(project_id, project_path) or chr(10).join(files) or '(empty workspace)'}\n\n"
-        f"{_memory_block(project_id, title + ' ' + original_desc)}"
-        "Explore any relevant files if needed, then call finish_task with the Discovery & Implementation Plan."
-    )
-
-    llm_messages: list[dict[str, Any]] = [
-        {"role": "system", "content": system_msg},
-        {"role": "user", "content": user_msg},
-    ]
-    await _emit_card_message(project_id, card_id, "user", f"[Triage Prompt]\n{user_msg[:1500]}")
+    repo_map = get_repo_map(project_id, project_path) or "\n".join(files) or "(empty workspace)"
+    compact_repo_map = repo_map[:3000]
+    memory_block = _memory_block(project_id, f"{title} {original_desc}")
+    ledger = _EvidenceLedger()
 
     async def _on_token(delta: str) -> None:
         from .agent import emit
         await emit({"type": "token", "data": {"project_id": project_id, "card_id": card_id, "delta": delta}})
 
-    plan_text = ""
-    # Bounded 4-step discovery loop so CPU stays snappy
-    for step in range(4):
-        use_tools = DISCOVERY_TOOLS if step < 3 else None
-        resp = await chat_completion(
-            llm_messages,
-            temperature=0.15,
-            max_tokens=1100,
-            tools=use_tools,
-            priority=Priority.NORMAL,
+    # ------------------------------------------------------------------
+    # Pass 1/4: Codebase Discovery (read-only exploration)
+    # ------------------------------------------------------------------
+    await _update_triage_stage(card_id, "Triage 1/4: Discovery")
+    pass1_system = (
+        f"You are Local Forge's Discovery Architect for project '{proj['name']}' (Triage Pass 1 of 4).\n"
+        "Your ONLY job in this pass is to investigate the codebase thoroughly using READ-ONLY tools "
+        "(search_code, list_files, read_file) and gather real code context for the ticket.\n"
+        "Rules:\n"
+        "- Prefer search_code to locate symbols, routes, components, and usages across the repo.\n"
+        "- Use read_file to inspect the actual implementations, data models/types, and existing tests or build configs.\n"
+        "- Never guess behavior from filenames alone. Do not re-read the exact same line range twice.\n"
+        "- Once you have inspected the relevant files, call finish_task(summary) with factual discovery notes "
+        "(exact files read, key symbols/functions, how the code currently works, and constraints found)."
+    )
+    pass1_user = (
+        f"Ticket: {title}\n"
+        f"Initial Details: {original_desc or '(none provided)'}\n\n"
+        f"Repo map (files and key symbols):\n{repo_map}\n\n"
+        f"{memory_block}"
+        "Inspect the relevant source files, callers, and test/config files, then call finish_task with your discovery notes."
+    )
+    await _emit_card_message(
+        project_id,
+        card_id,
+        "user",
+        f"[Triage Pass 1/4 · Discovery]\nTicket: {title}\n{original_desc or '(no initial details)'}",
+    )
+    discovery_notes = await _run_readonly_pass(
+        project_id=project_id,
+        card_id=card_id,
+        project_path=project_path,
+        pass_tag="pass1",
+        system_msg=pass1_system,
+        user_msg=pass1_user,
+        max_tool_steps=max(1, settings.triage_discovery_steps),
+        ledger=ledger,
+        on_token=_on_token,
+        require_inspection=bool(files),
+    )
+    if discovery_notes:
+        await _emit_card_message(
+            project_id,
+            card_id,
+            "assistant",
+            f"[Triage Pass 1/4 Findings]\n{discovery_notes[:1800]}",
+        )
+
+    # ------------------------------------------------------------------
+    # Pass 2/4: Technical Analysis & Draft Implementation Plan (tool-free)
+    # ------------------------------------------------------------------
+    await _update_triage_stage(card_id, "Triage 2/4: Drafting Plan")
+    await _emit_card_message(
+        project_id,
+        card_id,
+        "user",
+        f"[Triage Pass 2/4 · Drafting Implementation Plan]\nSynthesizing plan from {len(ledger.entries)} inspection result(s).",
+    )
+    pass2_system = (
+        f"You are a Senior Staff Software Architect for project '{proj['name']}' (Triage Pass 2 of 4).\n"
+        "Write thorough, concrete, well-structured Implementation Notes in plain Markdown.\n"
+        "Strict rules:\n"
+        "- Respond ONLY in clean Markdown. Do NOT emit tool calls or JSON.\n"
+        "- Ground every statement in the actual files and code evidence provided—never invent filenames or symbols.\n"
+        "- Do NOT just repeat the ticket title or dump bare filenames. Explain what each relevant file currently does "
+        "and exactly what logic, signatures, data flow, API/UI behavior, or tests need to change.\n"
+        f"- Use these exact section headings:\n{_REQUIRED_PLAN_SECTIONS}"
+    )
+    pass2_user = (
+        f"Ticket: {title}\n"
+        f"Initial Details: {original_desc or '(none provided)'}\n\n"
+        f"{memory_block}"
+        f"Repo map (compact):\n{compact_repo_map}\n\n"
+        f"Discovery Notes (Pass 1):\n{discovery_notes or '(See inspected code evidence below.)'}\n\n"
+        f"Codebase Evidence Inspected:\n{ledger.format_for_prompt(max_chars=12000)}\n\n"
+        "Write a detailed, concrete draft Implementation Plan covering all 6 required sections:\n"
+        "1. Overview & Goals: problem statement, desired behavior, scope boundaries.\n"
+        "2. Relevant Files & Current Behavior: specific files, key symbols/functions, and how they currently work.\n"
+        "3. Architecture & Implementation Approach: design choices, data flow, interfaces/schemas/UI contracts.\n"
+        "4. Step-by-Step Implementation Plan: numbered steps with exact file paths, symbols to edit/add, and specific logic changes.\n"
+        "5. Edge Cases & Risks: error handling, backward compatibility, state/concurrency constraints, open questions.\n"
+        "6. Verification & Test Plan: exact commands to run (tests, typecheck, lint/build) and specific test cases to add or verify."
+    )
+    draft_plan = ""
+    try:
+        draft_plan = await _run_synthesis_pass(
+            system_msg=pass2_system,
+            user_msg=pass2_user,
             on_token=_on_token,
         )
-        choice = resp["choices"][0]["message"]
-        content = choice.get("content") or ""
-        tool_calls = (choice.get("tool_calls") or []) if use_tools else []
+    except Exception as exc:
+        await _emit_card_message(project_id, card_id, "assistant", f"[Triage Pass 2/4 warning] Draft pass failed: {exc}")
+        if not discovery_notes and not ledger.entries:
+            raise
 
-        if not tool_calls and content and use_tools:
-            fb = _parse_fallback_tool_call(content)
-            if fb:
-                tool_calls = [{"id": f"disc_{step}", "function": {"name": fb[0], "arguments": json.dumps(fb[1])}}]
+    if draft_plan:
+        await _emit_card_message(
+            project_id,
+            card_id,
+            "assistant",
+            f"[Triage Pass 2/4 Draft Plan]\n{draft_plan[:1800]}",
+        )
 
-        if not tool_calls:
-            plan_text = _clean_plan_text(content)
-            break
+    # ------------------------------------------------------------------
+    # Pass 3/4: Plan Critique & Targeted Gap-Check (read-only follow-up)
+    # ------------------------------------------------------------------
+    await _update_triage_stage(card_id, "Triage 3/4: Gap Review")
+    await _emit_card_message(
+        project_id,
+        card_id,
+        "user",
+        "[Triage Pass 3/4 · Gap Review & Verification]\nAuditing draft for missing callers, types, edge cases, vague steps, or test gaps.",
+    )
+    pass3_system = (
+        f"You are a Principal Engineer reviewing a draft implementation plan for project '{proj['name']}' (Triage Pass 3 of 4).\n"
+        "Inspect the draft for gaps before it goes to Breakdown:\n"
+        "1. Any uninspected callers, types, schemas, routes, UI components, or test files that the plan touches or depends on.\n"
+        "2. Any vague or shallow steps (e.g., 'update X' without specifying exact functions, parameters, or behavior).\n"
+        "3. Missing edge cases, error handling, or missing/inaccurate verification commands.\n"
+        "You have read-only tools (search_code, read_file, list_files) to check 1-3 missing files if needed. "
+        "As soon as you have checked any gaps (or immediately if no more reads are needed), call finish_task(summary) "
+        "with a concrete, bulleted critique of specific additions and corrections to fold into the final plan."
+    )
+    pass3_user = (
+        f"Ticket: {title}\n"
+        f"Initial Details: {original_desc or '(none provided)'}\n\n"
+        f"Inspection Inventory:\n{ledger.format_inventory()}\n\n"
+        f"Repo map (compact):\n{repo_map[:2800]}\n\n"
+        f"Draft Implementation Plan (Pass 2):\n{(draft_plan or discovery_notes or '(empty draft)')[:7500]}\n\n"
+        "Verify any missing files/callers/tests if needed, then call finish_task(summary) with specific critique & enrichment items."
+    )
+    critique_notes = ""
+    try:
+        critique_notes = await _run_readonly_pass(
+            project_id=project_id,
+            card_id=card_id,
+            project_path=project_path,
+            pass_tag="pass3",
+            system_msg=pass3_system,
+            user_msg=pass3_user,
+            max_tool_steps=max(1, settings.triage_followup_steps),
+            ledger=ledger,
+            on_token=_on_token,
+            require_inspection=False,
+            finalize_prompt=(
+                "Stop using tools. Write a concise bulleted critique listing specific missing details, "
+                "corrections, edge cases, and test commands to fold into the final implementation plan."
+            ),
+        )
+    except Exception as exc:
+        await _emit_card_message(project_id, card_id, "assistant", f"[Triage Pass 3/4 warning] Review pass skipped: {exc}")
 
-        finish_tc = next((tc for tc in tool_calls if tc["function"]["name"] == "finish_task"), None)
-        if finish_tc is not None:
-            raw_args = finish_tc["function"].get("arguments", "{}")
-            try:
-                f_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-            except Exception:
-                f_args = {}
-            summary = _clean_plan_text(str(f_args.get("summary") or ""))
-            cleaned_content = _clean_plan_text(content)
-            plan_text = summary if len(summary) >= len(cleaned_content) else cleaned_content
-            break
+    if critique_notes:
+        await _emit_card_message(
+            project_id,
+            card_id,
+            "assistant",
+            f"[Triage Pass 3/4 Critique]\n{critique_notes[:1800]}",
+        )
 
-        if content.strip():
-            await _emit_card_message(project_id, card_id, "assistant", content.strip()[:1500])
+    # ------------------------------------------------------------------
+    # Pass 4/4: Final Plan Refinement & Enrichment (tool-free)
+    # ------------------------------------------------------------------
+    await _update_triage_stage(card_id, "Triage 4/4: Refining Plan")
+    await _emit_card_message(
+        project_id,
+        card_id,
+        "user",
+        "[Triage Pass 4/4 · Finalizing Implementation Notes]\nMerging draft plan, review critique, and follow-up code findings.",
+    )
+    pass3_evidence = ledger.format_for_prompt(max_chars=6000, pass_filter="pass3")
+    has_pass3_reads = any(e["pass"] == "pass3" for e in ledger.entries)
+    extra_evidence_block = (
+        f"Newly Inspected Code Evidence (Pass 3):\n{pass3_evidence}\n\n"
+        if has_pass3_reads
+        else (
+            f"Key Inspected Code Evidence (Pass 1):\n{ledger.format_for_prompt(max_chars=6000)}\n\n"
+            if not _is_substantive_plan(draft_plan, title)
+            else ""
+        )
+    )
+    pass4_system = (
+        f"You are a Senior Staff Software Architect producing the FINAL authoritative Implementation Notes for project '{proj['name']}' (Triage Pass 4 of 4).\n"
+        "Merge the Draft Plan, the Principal Engineer's Review Critique, and any newly inspected code into a single cohesive, "
+        "deeply filled-out technical specification ready for Breakdown into atomic coding subtasks.\n"
+        "Strict rules:\n"
+        "- Respond ONLY in clean Markdown with no preamble ('Here is the updated plan...') and NO tool calls.\n"
+        "- Every section must be concrete and substantive: cite exact file paths, function/class/component names, "
+        "behavioral changes, data flow, edge cases, and runnable verification commands.\n"
+        "- Expand any terse or generic bullet points into explicit implementation guidance.\n"
+        f"- Use these exact section headings:\n{_REQUIRED_PLAN_SECTIONS}"
+    )
+    pass4_user = (
+        f"Ticket: {title}\n"
+        f"Initial Details: {original_desc or '(none provided)'}\n\n"
+        f"Draft Implementation Plan (Pass 2):\n{(draft_plan or discovery_notes or '(no draft produced)')[:8000]}\n\n"
+        f"Review Critique & Additions (Pass 3):\n{critique_notes or '(no additional critique notes)'}\n\n"
+        f"{extra_evidence_block}"
+        "Produce the final, complete, thoroughly filled-out Implementation Plan in clean Markdown."
+    )
+    final_plan = ""
+    try:
+        final_plan = await _run_synthesis_pass(
+            system_msg=pass4_system,
+            user_msg=pass4_user,
+            on_token=_on_token,
+        )
+    except Exception as exc:
+        await _emit_card_message(project_id, card_id, "assistant", f"[Triage Pass 4/4 warning] Refinement pass failed: {exc}")
 
-        llm_messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
-        for tc in tool_calls:
-            fn_name = tc["function"]["name"]
-            if fn_name not in {"list_files", "read_file", "search_code"}:
-                result = f"Error: tool '{fn_name}' is not allowed during read-only Triage discovery."
-            else:
-                raw_args = tc["function"].get("arguments", "{}")
-                try:
-                    args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-                except Exception:
-                    args = {}
-                result = await asyncio.to_thread(execute_tool, project_path, fn_name, args)
-                await _emit_card_message(project_id, card_id, "tool", f"[triage:{fn_name}] {result[:1200]}")
-
-            llm_messages.append({
-                "role": "tool",
-                "tool_call_id": tc.get("id", f"call_{step}"),
-                "content": result[:2500],
-            })
+    # ------------------------------------------------------------------
+    # Select the richest valid plan (never regress from a good draft!)
+    # ------------------------------------------------------------------
+    plan_text = ""
+    if _is_substantive_plan(final_plan, title):
+        plan_text = final_plan
+    elif _is_substantive_plan(draft_plan, title):
+        plan_text = draft_plan
+        if critique_notes and len(critique_notes) > 40:
+            plan_text = f"{draft_plan}\n\n### Review Notes & Follow-Up Considerations\n{critique_notes}"
+    else:
+        candidates = [c for c in (final_plan, draft_plan, discovery_notes) if c.strip()]
+        if candidates:
+            plan_text = max(candidates, key=len)
 
     if not plan_text:
-        # Loop ended on tool calls / junk: force a tool-free synthesis from gathered context
-        llm_messages.append({"role": "user", "content": (
-            "Stop using tools. Using what you've read, write the final report in plain markdown with sections: "
-            "Summary, Relevant Files & Current Behavior, Step-by-Step Implementation Plan, Verification Commands, "
-            "Risks / Open Questions. Do not emit tool calls.")})
-        try:
-            resp = await chat_completion(llm_messages, temperature=0.15, max_tokens=1100, tools=None, priority=Priority.NORMAL)
-            plan_text = _clean_plan_text(resp["choices"][0]["message"].get("content") or "")
-        except Exception:
-            plan_text = ""
-    if not plan_text:
-        read_files = [m["content"][:300] for m in llm_messages if m.get("role") == "tool"]
-        plan_text = (
-            f"### Summary\n{title}\n\n### Relevant Files\n"
-            + "\n".join(f"- {f}" for f in files[:10] or ["(empty workspace)"])
-            + "\n\n### Implementation Plan\n1. Implement: " + title
-            + "\n2. Verify the change runs and existing tests pass."
-            + ("\n\n### Notes from discovery\n" + "\n---\n".join(read_files[:3]) if read_files else "")
+        plan_text = _build_evidence_fallback(
+            title=title,
+            original_desc=original_desc,
+            files=files,
+            ledger=ledger,
+            discovery_notes=discovery_notes,
+            critique_notes=critique_notes,
         )
 
     enriched_desc = (
@@ -236,7 +728,7 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
         card_id=card_id,
         category="triage",
         title=f"Triage Plan Complete: {title}",
-        body=f"Discovery and planning finished for ticket #{card_id}. Advancing to Breakdown.\n\n{plan_text}",
+        body=f"Multi-pass discovery and planning finished for ticket #{card_id}. Advancing to Breakdown.\n\n{plan_text}",
     )
     return updated_card
 
@@ -274,10 +766,10 @@ async def decompose_breakdown_card(card_id: int) -> list[dict[str, Any]]:
     resp = await chat_completion(
         [{"role": "user", "content": prompt}],
         temperature=0.1,
-        max_tokens=1200,
+        max_tokens=2560,
         priority=Priority.NORMAL,
     )
-    raw = resp["choices"][0]["message"]["content"] or "[]"
+    raw = _strip_thinking(resp["choices"][0]["message"]["content"] or "[]")
     match = re.search(r"\[.*\]", raw, re.DOTALL)
     try:
         items = json.loads(match.group(0)) if match else []

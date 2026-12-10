@@ -214,7 +214,7 @@ async def run_agent_turn(
                 llm_messages.append({
                     "role": "tool",
                     "tool_call_id": tc.get("id", "call_1"),
-                    "content": result[:3000],
+                    "content": result[:3600],
                 })
         else:
             final_reply = "Reached maximum agent steps for this turn."
@@ -272,7 +272,7 @@ async def execute_kanban_card(card: Any) -> None:
         for rel in [x.strip() for x in m_files.group(1).split(",") if x.strip()][:3]:
             snippets.append(
                 f"--- {rel} ---\n"
-                f"{execute_tool(wt_path, 'read_file', {'path': rel, 'start_line': 1, 'end_line': 120})}"
+                f"{execute_tool(wt_path, 'read_file', {'path': rel, 'start_line': 1, 'end_line': 180})}"
             )
         if snippets:
             preflight_ctx = "\n\nPre-loaded target files:\n" + "\n".join(snippets)

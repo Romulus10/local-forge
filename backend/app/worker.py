@@ -11,6 +11,14 @@ _current_job: dict[str, Any] | None = None
 _failed_cards: set[tuple[int, str]] = set()  # skipped until restart so one bad ticket cannot block the queue
 
 
+async def update_current_job_label(card_id: int, stage_label: str) -> None:
+    """Update the active job's display label (e.g. current triage pass) and notify the UI."""
+    if _current_job and _current_job.get("card_id") == card_id:
+        _current_job["stage_label"] = stage_label
+        from .agent import emit
+        await emit({"type": "queue_updated", "data": {}})
+
+
 def get_work_queue() -> dict[str, Any]:
     """Single-file ticket queue: one active job, everything else waits in order."""
     from .llm import get_queue_stats
