@@ -56,3 +56,14 @@ def test_run_command(tmp_path: Path) -> None:
     res = execute_tool(proj, "run_command", {"command": "echo ok_test"})
     assert "exit=0" in res
     assert "ok_test" in res
+
+
+def test_run_command_uses_configured_timeout(tmp_path: Path, monkeypatch) -> None:
+    from app.config import settings
+
+    assert settings.run_command_timeout == 120
+    monkeypatch.setattr(settings, "run_command_timeout", 1)
+    proj = tmp_path / "projects" / "demo"
+    res = execute_tool(proj, "run_command", {"command": "sleep 3"})
+    assert "Tool error (run_command)" in res
+    assert "timed out" in res

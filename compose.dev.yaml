@@ -1,0 +1,12 @@
+# Optional override to build backend and frontend locally instead of pulling from GHCR:
+#   podman compose -f compose.yaml -f compose.dev.yaml up --build -d
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile

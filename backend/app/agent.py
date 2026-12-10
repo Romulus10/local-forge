@@ -67,6 +67,7 @@ def _build_static_system_prompt(project_name: str, project_path: str) -> str:
     return (
         f"You are Local Forge, a concise, self-improving local coding agent working on project '{project_name}' at {project_path}.\n"
         "Use the provided tools (search_code, list_files, read_file, replace_in_file, write_file, run_command, send_inbox_report, finish_task) to inspect and modify code.\n"
+        "Available container runtimes for building and testing projects: Python 3.12 (python3, pytest), Node.js 22 (node, npm, npx, tsc), and .NET 8.0 SDK (dotnet).\n"
         "Prefer search_code to locate symbols or text across the repo instead of listing everything. list_files only lists a single directory—pass a subdirectory path to drill down if needed.\n"
         "Prefer replace_in_file over write_file whenever editing existing files to save tokens and avoid dropping lines.\n"
         "Use send_inbox_report when you want to send a formal summary, blocker, or question to the user's Inbox.\n"

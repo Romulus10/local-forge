@@ -3,6 +3,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from .config import settings
 from .inbox import create_inbox_item
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
@@ -85,7 +86,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "run_command",
-            "description": "Run a shell command inside the project workspace (30s timeout).",
+            "description": "Run a shell command inside the project workspace (default 120s timeout).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -227,7 +228,7 @@ def execute_tool(
                 cwd=project_root,
                 capture_output=True,
                 text=True,
-                timeout=30,
+                timeout=settings.run_command_timeout,
             )
             combined = f"exit={proc.returncode}\n"
             if proc.stdout:

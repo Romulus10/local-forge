@@ -1,4 +1,7 @@
-FROM python:3.12-slim
+FROM node:22-bookworm-slim AS node_base
+FROM mcr.microsoft.com/dotnet/sdk:8.0-bookworm-slim AS dotnet_base
+
+FROM python:3.12-slim-bookworm
 
 WORKDIR /app
 
@@ -8,10 +11,31 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ripgrep \
     build-essential \
     ca-certificates \
+    libicu72 \
+    libssl3 \
+    zlib1g \
+    libkrb5-3 \
     && rm -rf /var/lib/apt/lists/*
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# Node.js 22 LTS, npm/npx, and global TypeScript compiler (tsc)
+COPY --from=node_base /usr/local/bin/node /usr/local/bin/node
+COPY --from=node_base /usr/local/lib/node_modules /usr/local/lib/node_modules
+RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+    && npm install -g typescript \
+    && npm cache clean --force
+
+# .NET 8.0 LTS SDK
+COPY --from=dotnet_base /usr/share/dotnet /usr/share/dotnet
+RUN ln -sf /usr/share/dotnet/dotnet /usr/local/bin/dotnet
+
+ENV DOTNET_ROOT=/usr/share/dotnet \
+    DOTNET_CLI_TELEMETRY_OPTOUT=1 \
+    DOTNET_NOLOGO=1 \
+    NUGET_XMLDOC_MODE=skip
+
+COPY requirements.txt requirements-dev.txt ./
+RUN pip install --no-cache-dir -r requirements.txt -r requirements-dev.txt
 
 COPY app ./app
 

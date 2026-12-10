@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     git_author_name: str = "Local Forge"
     git_author_email: str = "local-forge@localhost"
     git_https_token: str = ""
+    run_command_timeout: int = 120
 
     @property
     def db_path(self) -> Path:
