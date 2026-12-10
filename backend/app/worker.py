@@ -41,7 +41,7 @@ def get_work_queue() -> dict[str, Any]:
     return {"current": _current_job, "pending": pending, "llm": get_queue_stats()}
 
 
-async def _next_job() -> dict[str, Any] | None:
+def _next_job_sync() -> dict[str, Any] | None:
     with get_conn() as conn:
         for status, label in _STAGE_ORDER:
             rows = conn.execute(
@@ -52,6 +52,10 @@ async def _next_job() -> dict[str, Any] | None:
                     continue
                 return {"card": row, "stage": status, "stage_label": label}
     return None
+
+
+async def _next_job() -> dict[str, Any] | None:
+    return await asyncio.to_thread(_next_job_sync)
 
 
 async def _run_job(job: dict[str, Any]) -> None:
@@ -111,8 +115,10 @@ async def kanban_worker_loop() -> None:
     from .agent import emit
     global _current_job
     _kanban_running = True
+    # Yield so FastAPI/Uvicorn finishes lifespan startup and binds its HTTP socket immediately.
+    await asyncio.sleep(0.5)
     try:
-        recover_interrupted_work()
+        await asyncio.to_thread(recover_interrupted_work)
     except Exception as exc:
         await emit({"type": "error", "data": f"recovery failed: {exc}"})
     while _kanban_running:

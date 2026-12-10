@@ -1,12 +1,26 @@
 """Deterministic (zero-LLM) repo map: files + top-level symbols, cached per project and refreshed on change."""
 import hashlib
+import os
 import re
-import subprocess
 from pathlib import Path
 
 from .db import get_conn
 
-IGNORE_DIRS = {"node_modules", "__pycache__", "dist", "build", ".venv", "venv", "target", ".git"}
+IGNORE_DIRS = {
+    "node_modules",
+    "__pycache__",
+    "dist",
+    "build",
+    ".venv",
+    "venv",
+    "target",
+    ".git",
+    "bin",
+    "obj",
+    "coverage",
+    "vendor",
+    "TestResults",
+}
 SYMBOL_PATTERNS: dict[str, re.Pattern[str]] = {
     ".py": re.compile(r"^(?:async\s+)?(?:def|class)\s+([A-Za-z_]\w*)", re.M),
     ".ts": re.compile(r"^export\s+(?:default\s+)?(?:async\s+)?(?:function|class|const|interface|type|enum)\s+([A-Za-z_]\w*)", re.M),
@@ -21,16 +35,22 @@ DOC_NAMES = {"readme.md", "package.json", "pyproject.toml", "requirements.txt", 
 MAX_FILES = 400
 
 
-def _iter_files(root: Path) -> list[Path]:
+def _iter_files(root: Path, limit: int = MAX_FILES) -> list[Path]:
+    """Walk root while pruning ignored/hidden directories in-place so huge trees (node_modules, .git, obj/bin) are never traversed."""
     out: list[Path] = []
-    for p in sorted(root.rglob("*")):
-        rel = p.relative_to(root).parts
-        if any(part in IGNORE_DIRS or part.startswith(".") for part in rel):
-            continue
-        if p.is_file():
-            out.append(p)
-            if len(out) >= MAX_FILES:
-                break
+    if not root.exists():
+        return out
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(
+            d for d in dirnames if not d.startswith(".") and d not in IGNORE_DIRS
+        )
+        base = Path(dirpath)
+        for fname in sorted(filenames):
+            if fname.startswith("."):
+                continue
+            out.append(base / fname)
+            if len(out) >= limit:
+                return out
     return out
 
 
@@ -45,16 +65,17 @@ def _signature(root: Path, files: list[Path]) -> str:
     return h.hexdigest()
 
 
-def build_repo_map(root: Path, max_chars: int = 5500) -> str:
-    files = _iter_files(root)
+def build_repo_map(root: Path, max_chars: int = 5500, files: list[Path] | None = None) -> str:
+    target_files = _iter_files(root) if files is None else files
     lines: list[str] = []
-    for p in files:
+    for p in target_files:
         rel = str(p.relative_to(root))
         syms: list[str] = []
         pat = SYMBOL_PATTERNS.get(p.suffix.lower())
-        if pat and p.stat().st_size < 300_000:
+        if pat:
             try:
-                syms = list(dict.fromkeys(pat.findall(p.read_text(encoding="utf-8", errors="ignore"))))[:8]
+                if p.stat().st_size < 300_000:
+                    syms = list(dict.fromkeys(pat.findall(p.read_text(encoding="utf-8", errors="ignore"))))[:8]
             except OSError:
                 pass
         note = " — " + ", ".join(syms) if syms else ""
@@ -69,12 +90,12 @@ def build_repo_map(root: Path, max_chars: int = 5500) -> str:
     return text
 
 
-def get_repo_map(project_id: int, root: Path, max_chars: int = 5500) -> str:
+def get_repo_map(project_id: int, root: Path, max_chars: int = 5500, files: list[Path] | None = None) -> str:
     """Cached by a cheap file signature (size+mtime); rebuilds only when the repo changed."""
     if not root.exists():
         return ""
-    files = _iter_files(root)
-    sig = _signature(root, files)
+    target_files = _iter_files(root) if files is None else files
+    sig = _signature(root, target_files)
     key = f"repomap:{project_id}"
     with get_conn() as conn:
         row = conn.execute("SELECT value FROM settings_kv WHERE key = ?", (key,)).fetchone()
@@ -82,7 +103,7 @@ def get_repo_map(project_id: int, root: Path, max_chars: int = 5500) -> str:
             cached_sig, _, cached_text = row["value"].partition("\n")
             if cached_sig == sig:
                 return cached_text[:max_chars + 80]
-        text = build_repo_map(root, max_chars)
+        text = build_repo_map(root, max_chars, files=target_files)
         conn.execute(
             "INSERT INTO settings_kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             (key, f"{sig}\n{text}"),

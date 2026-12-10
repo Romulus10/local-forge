@@ -37,12 +37,16 @@ VALID_CARD_STATUSES = {
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    init_db()
+    await asyncio.to_thread(init_db)
     worker_task = asyncio.create_task(kanban_worker_loop())
     try:
         yield
     finally:
         worker_task.cancel()
+        try:
+            await worker_task
+        except asyncio.CancelledError:
+            pass
 
 
 app = FastAPI(title="Local Forge API", lifespan=lifespan)
@@ -469,8 +473,10 @@ def get_project_mindmap(project_id: int) -> dict[str, Any]:
         if not proj:
             raise HTTPException(status_code=404, detail="Project not found")
 
+    from .repomap import IGNORE_DIRS
+
     root = Path(proj["path"]).resolve()
-    ignore_dirs = {".git", "node_modules", "__pycache__", "dist", ".venv", "venv", ".next"}
+    ignore_dirs = IGNORE_DIRS | {".next"}
     sym_re = re.compile(r"^(?:export\s+)?(?:async\s+)?(?:def|class|function|interface|type)\s+([A-Za-z_][A-Za-z0-9_]*)", re.MULTILINE)
 
     def scan(p: Path, depth: int = 0) -> dict[str, Any]:

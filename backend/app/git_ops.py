@@ -300,10 +300,8 @@ def inspect_card_diff(card_id: int) -> dict[str, Any]:
                     "content": content,
                 })
     else:
-        candidates = [
-            p for p in active_dir.rglob("*")
-            if p.is_file() and not any(part.startswith(".") for part in p.relative_to(active_dir).parts)
-        ]
+        from .repomap import _iter_files
+        candidates = _iter_files(active_dir)
         candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
         for p in candidates[:15]:
             rel = str(p.relative_to(active_dir))

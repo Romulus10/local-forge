@@ -131,7 +131,7 @@ async def run_agent_turn(
     user_msg = _save_message(project_id, card_id, "user", user_text)
     await emit({"type": "message", "data": user_msg})
 
-    ctx = retrieve_context(project_id, user_text)
+    ctx = await asyncio.to_thread(retrieve_context, project_id, user_text)
     if used_skill_ids is not None:
         for s in ctx["skills"]:
             if s["id"] not in used_skill_ids:
@@ -271,10 +271,10 @@ async def execute_kanban_card(card: Any) -> None:
     if m_files and m_files.group(1).strip() != "auto":
         snippets = []
         for rel in [x.strip() for x in m_files.group(1).split(",") if x.strip()][:3]:
-            snippets.append(
-                f"--- {rel} ---\n"
-                f"{execute_tool(wt_path, 'read_file', {'path': rel, 'start_line': 1, 'end_line': 180})}"
+            file_content = await asyncio.to_thread(
+                execute_tool, wt_path, "read_file", {"path": rel, "start_line": 1, "end_line": 180}
             )
+            snippets.append(f"--- {rel} ---\n{file_content}")
         if snippets:
             preflight_ctx = "\n\nPre-loaded target files:\n" + "\n".join(snippets)
 

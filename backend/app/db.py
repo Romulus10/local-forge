@@ -167,7 +167,7 @@ def sync_projects_from_disk(conn: sqlite3.Connection) -> None:
 
 @contextmanager
 def get_conn() -> Iterator[sqlite3.Connection]:
-    conn = sqlite3.connect(settings.db_path, check_same_thread=False)
+    conn = sqlite3.connect(settings.db_path, timeout=15.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     try:
         yield conn

@@ -9,7 +9,7 @@ from .config import settings
 from .db import get_conn, utc_now
 from .inbox import create_inbox_item
 from .llm import Priority, chat_completion
-from .repomap import get_repo_map
+from .repomap import _iter_files, get_repo_map
 from .tools import TOOL_DEFINITIONS, execute_tool
 
 _READ_ONLY_TOOLS = {"list_files", "read_file", "search_code"}
@@ -31,16 +31,15 @@ _REQUIRED_PLAN_SECTIONS = (
 
 
 def _list_project_paths(root: Path, limit: int = 300) -> list[str]:
-    ignore = {".git", "node_modules", "__pycache__", "dist", ".venv", "venv"}
-    paths: list[str] = []
-    for p in sorted(root.rglob("*")):
-        if any(part.startswith(".") or part in ignore for part in p.relative_to(root).parts):
-            continue
-        if p.is_file():
-            paths.append(str(p.relative_to(root)))
-            if len(paths) >= limit:
-                break
-    return paths
+    return [str(p.relative_to(root)) for p in _iter_files(root, limit=limit)]
+
+
+def _load_project_files_and_map(project_id: int, root: Path, limit: int = 300) -> tuple[list[str], str]:
+    """Enumerate project files once (pruning ignored dirs) and build/fetch the cached repo map."""
+    raw_files = _iter_files(root)
+    files = [str(p.relative_to(root)) for p in raw_files[:limit]]
+    repo_map = get_repo_map(project_id, root, files=raw_files)
+    return files, repo_map
 
 
 def _strip_thinking(text: str) -> str:
@@ -460,10 +459,10 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
             return None
 
     project_path = Path(proj["path"])
-    files = _list_project_paths(project_path)
-    repo_map = get_repo_map(project_id, project_path) or "\n".join(files) or "(empty workspace)"
+    files, raw_repo_map = await asyncio.to_thread(_load_project_files_and_map, project_id, project_path)
+    repo_map = raw_repo_map or "\n".join(files) or "(empty workspace)"
     compact_repo_map = repo_map[:3000]
-    memory_block = _memory_block(project_id, f"{title} {original_desc}")
+    memory_block = await asyncio.to_thread(_memory_block, project_id, f"{title} {original_desc}")
     ledger = _EvidenceLedger()
 
     async def _on_token(delta: str) -> None:
@@ -746,7 +745,10 @@ async def decompose_breakdown_card(card_id: int) -> list[dict[str, Any]]:
         if not proj:
             return []
 
-    files = _list_project_paths(Path(proj["path"]))
+    project_path = Path(proj["path"])
+    files, raw_repo_map = await asyncio.to_thread(_load_project_files_and_map, project_id, project_path)
+    repo_map = raw_repo_map or "\n".join(files) or "(empty)"
+    memory_block = await asyncio.to_thread(_memory_block, project_id, title + " " + description[:300])
 
     prompt = (
         "You are an Aider-style task decomposer for a low-RAM, CPU-bound 9B coding agent.\n"
@@ -755,8 +757,8 @@ async def decompose_breakdown_card(card_id: int) -> list[dict[str, Any]]:
         "- Each subtask must touch at most 1-2 files and have 1 clear, single-responsibility goal.\n"
         "- Order subtasks sequentially (dependencies first).\n"
         "- Include exact target file paths and a deterministic shell verify_cmd whenever possible.\n\n"
-        f"Repo map (files and key symbols):\n{get_repo_map(project_id, Path(proj['path'])) or chr(10).join(files) or '(empty)'}\n\n"
-        f"{_memory_block(project_id, title + ' ' + description[:300])}"
+        f"Repo map (files and key symbols):\n{repo_map}\n\n"
+        f"{memory_block}"
         f"Parent Ticket: {title}\n"
         f"Fleshed-Out Plan:\n{description}\n\n"
         "Respond ONLY with a JSON array:\n"

@@ -52,11 +52,14 @@ services:
       - GIT_AUTHOR_EMAIL=${GIT_AUTHOR_EMAIL:-local-forge@localhost}
       - GIT_HTTPS_TOKEN=${GIT_HTTPS_TOKEN:-}
       - RUN_COMMAND_TIMEOUT=${RUN_COMMAND_TIMEOUT:-120}
+    # Avoid minutes-long recursive SELinux relabeling (:Z) across large repos/node_modules/worktrees on Podman
+    security_opt:
+      - label=disable
     volumes:
-      - ./data:/app/data:Z
-      - ./projects:/app/projects:Z
+      - ./data:/app/data
+      - ./projects:/app/projects
       # Optional: uncomment to use host SSH keys for git@github.com:... remotes
-      # - ~/.ssh:/root/.ssh:ro,Z
+      # - ~/.ssh:/root/.ssh:ro
     ports:
       - "8000:8000"
 
