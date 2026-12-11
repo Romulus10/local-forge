@@ -6,7 +6,7 @@ from .db import get_conn, utc_now
 from .inbox import create_inbox_item
 from .planner import decompose_breakdown_card, run_triage_discovery
 
-_STAGE_ORDER = [("triage", "Discovery & Planning"), ("breakdown", "Breakdown"), ("ready", "Execution")]
+_STAGE_ORDER = [("triage", "Discovery & Planning"), ("breakdown", "Breakdown"), ("ready", "Execution"), ("in_progress", "In Progress")]
 _STAGE_LABELS = dict(_STAGE_ORDER)
 _QUEUED_STATUSES = tuple(_STAGE_LABELS.keys())
 _current_job: dict[str, Any] | None = None

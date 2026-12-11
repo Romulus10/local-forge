@@ -8,6 +8,7 @@ const stageColor: Record<string, string> = {
   triage: "var(--amber)",
   breakdown: "var(--cyan)",
   ready: "var(--lavender)",
+  in_progress: "var(--green)",
 };
 
 export default function QueueBar({ refreshKey, onJumpToCard }: { refreshKey: number; onJumpToCard: (projectId: number, cardId: number) => void }) {
