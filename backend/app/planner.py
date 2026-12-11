@@ -913,7 +913,7 @@ async def decompose_breakdown_card(card_id: int) -> list[dict[str, Any]]:
                 f"Instructions: {instr}\n"
                 + (f"Verify: {verify}" if verify else "")
             ).strip()
-            prio = 100 + (total - idx)
+            prio = card["priority"]
             cur = conn.execute(
                 """
                 INSERT INTO cards (project_id, parent_card_id, title, description, status, priority, created_at, updated_at)

@@ -282,7 +282,14 @@ def test_work_queue_orders_single_file(tmp_path, monkeypatch):
                          (pid, t, "", st, now, now))
     q = agent.get_work_queue()
     assert q["current"] is None
-    assert [p["stage"] for p in q["pending"]] == ["triage", "breakdown", "ready"]
+    assert [p["stage"] for p in q["pending"]] == ["ready", "triage", "breakdown"]
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at) VALUES (?,?,?,?,?,?,?)",
+            (pid, "urgent-triage", "", "triage", 4, now, now),
+        )
+    q2 = agent.get_work_queue()
+    assert [p["title"] for p in q2["pending"]] == ["urgent-triage", "a", "b", "c"]
     assert [p["position"] for p in q["pending"]] == [1, 2, 3]
 
 

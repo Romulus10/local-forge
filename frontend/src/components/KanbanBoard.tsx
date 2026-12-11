@@ -2,6 +2,7 @@ import { useState } from "react";
 import { ArrowUpRight, Eye, FolderGit2, GitBranch, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { Card, CardStatus, Project } from "../types";
+import { PRIORITY_OPTIONS, getPriorityMeta } from "../priority";
 
 export const COLUMNS: { key: CardStatus; label: string; accent: string; badge: string }[] = [
   { key: "backlog", label: "Backlog", accent: "var(--muted)", badge: "HUMAN" },
@@ -46,6 +47,8 @@ interface Props {
   onSelectCard: (id: number | null) => void;
   newCardTitle: string;
   onNewCardTitleChange: (v: string) => void;
+  newCardPriority?: number;
+  onNewCardPriorityChange?: (p: number) => void;
   onCreateCard: () => void;
   onPlanTask: () => void;
   onOpenReview: (c: Card) => void;
@@ -71,6 +74,8 @@ export default function KanbanBoard({
   onSelectCard,
   newCardTitle,
   onNewCardTitleChange,
+  newCardPriority = 0,
+  onNewCardPriorityChange,
   onCreateCard,
   onPlanTask,
   onOpenReview,
@@ -132,6 +137,18 @@ export default function KanbanBoard({
           placeholder="New task title..."
           style={{ flex: 1, minWidth: 160 }}
         />
+        <select
+          aria-label="New task priority"
+          value={newCardPriority}
+          onChange={(e) => onNewCardPriorityChange?.(Number(e.target.value))}
+          style={{ width: "auto" }}
+        >
+          {PRIORITY_OPTIONS.map((opt) => (
+            <option key={opt.value} value={opt.value}>
+              Priority: {opt.label}
+            </option>
+          ))}
+        </select>
         <button onClick={onCreateCard} disabled={globalMode && !createProjectId}>
           Add to Backlog
         </button>
@@ -316,7 +333,17 @@ export default function KanbanBoard({
                         <GitBranch size={10} /> {c.branch_name}
                       </div>
                     )}
-                    <div style={{ fontWeight: 600, marginBottom: 4 }}>{c.title}</div>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, marginBottom: 4 }}>
+                      <div style={{ fontWeight: 600 }}>{c.title}</div>
+                      {(() => {
+                        const prio = getPriorityMeta(c.priority);
+                        return prio ? (
+                          <span className={`px-1.5 py-0.5 rounded border text-[10px] font-medium shrink-0 ${prio.badgeClass}`}>
+                            {prio.label}
+                          </span>
+                        ) : null;
+                      })()}
+                    </div>
                     {c.description && (
                       <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 6, whiteSpace: "pre-wrap", maxHeight: selectedCardId === c.id ? 260 : 72, overflow: "auto" }}>
                         {c.description}
@@ -328,6 +355,23 @@ export default function KanbanBoard({
                       </div>
                     )}
                     <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                      <select
+                        aria-label="Card priority"
+                        value={c.priority ?? 0}
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={async (e) => {
+                          const nextPrio = Number(e.target.value);
+                          const updated = await api.updateCard(c.id, { priority: nextPrio });
+                          setCards((prev) => prev.map((x) => (x.id === c.id ? updated : x)));
+                        }}
+                        style={{ fontSize: 11, padding: "2px 4px" }}
+                      >
+                        {PRIORITY_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
                       <select
                         value={c.status}
                         onClick={(e) => e.stopPropagation()}

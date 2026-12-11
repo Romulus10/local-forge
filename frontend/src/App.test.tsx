@@ -211,7 +211,7 @@ describe("Local Forge UI", () => {
     const titleInput = screen.getByPlaceholderText("New task title...");
     fireEvent.change(titleInput, { target: { value: "Build auth" } });
     fireEvent.click(screen.getByText("Add to Triage"));
-    await waitFor(() => expect(api.planTask).toHaveBeenCalledWith(1, "Build auth", ""));
+    await waitFor(() => expect(api.planTask).toHaveBeenCalledWith(1, "Build auth", "", 0));
 
     fireEvent.click(screen.getByText("Promote 1 Subtasks to Ready"));
     await waitFor(() => expect(api.promoteSubtasks).toHaveBeenCalledWith(100));
@@ -344,7 +344,7 @@ describe("Local Forge UI", () => {
     // Create a task in Triage for the selected target project
     fireEvent.change(screen.getByPlaceholderText("New task title..."), { target: { value: "New beta task" } });
     fireEvent.click(screen.getByText("Add to Triage"));
-    await waitFor(() => expect(api.planTask).toHaveBeenCalledWith(2, "New beta task", ""));
+    await waitFor(() => expect(api.planTask).toHaveBeenCalledWith(2, "New beta task", "", 0));
 
     // Reset filter to All Projects and toggle In-flight only (hides Backlog & Done, persists in localStorage)
     fireEvent.change(filterSelect, { target: { value: "" } });

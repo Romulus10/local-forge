@@ -7,6 +7,8 @@ from .inbox import create_inbox_item
 from .planner import decompose_breakdown_card, run_triage_discovery
 
 _STAGE_ORDER = [("triage", "Discovery & Planning"), ("breakdown", "Breakdown"), ("ready", "Execution")]
+_STAGE_LABELS = dict(_STAGE_ORDER)
+_QUEUED_STATUSES = tuple(_STAGE_LABELS.keys())
 _current_job: dict[str, Any] | None = None
 _failed_cards: set[tuple[int, str]] = set()  # skipped until restart so one bad ticket cannot block the queue
 
@@ -20,37 +22,46 @@ async def update_current_job_label(card_id: int, stage_label: str) -> None:
 
 
 def get_work_queue() -> dict[str, Any]:
-    """Single-file ticket queue: one active job, everything else waits in order."""
+    """Single-file ticket queue: one active job, everything else waits in priority + FIFO order."""
     from .llm import get_queue_stats
     pending: list[dict[str, Any]] = []
+    placeholders = ",".join("?" for _ in _QUEUED_STATUSES)
     with get_conn() as conn:
-        for status, label in _STAGE_ORDER:
-            rows = conn.execute(
-                "SELECT id, project_id, title, priority FROM cards WHERE status = ? ORDER BY priority DESC, id ASC",
-                (status,),
-            ).fetchall()
-            for r in rows:
-                if _current_job and _current_job["card_id"] == r["id"]:
-                    continue
-                if (r["id"], status) in _failed_cards:
-                    continue
-                pending.append({"card_id": r["id"], "project_id": r["project_id"], "title": r["title"],
-                                "stage": status, "stage_label": label, "priority": r["priority"]})
+        rows = conn.execute(
+            f"SELECT id, project_id, title, status, priority FROM cards WHERE status IN ({placeholders}) ORDER BY priority DESC, id ASC",
+            _QUEUED_STATUSES,
+        ).fetchall()
+        for r in rows:
+            status = r["status"]
+            if _current_job and _current_job["card_id"] == r["id"]:
+                continue
+            if (r["id"], status) in _failed_cards:
+                continue
+            pending.append({
+                "card_id": r["id"],
+                "project_id": r["project_id"],
+                "title": r["title"],
+                "stage": status,
+                "stage_label": _STAGE_LABELS[status],
+                "priority": r["priority"],
+            })
     for n, item in enumerate(pending, 1):
         item["position"] = n
     return {"current": _current_job, "pending": pending, "llm": get_queue_stats()}
 
 
 def _next_job_sync() -> dict[str, Any] | None:
+    placeholders = ",".join("?" for _ in _QUEUED_STATUSES)
     with get_conn() as conn:
-        for status, label in _STAGE_ORDER:
-            rows = conn.execute(
-                "SELECT * FROM cards WHERE status = ? ORDER BY priority DESC, id ASC", (status,)
-            ).fetchall()
-            for row in rows:
-                if (row["id"], status) in _failed_cards:
-                    continue
-                return {"card": row, "stage": status, "stage_label": label}
+        rows = conn.execute(
+            f"SELECT * FROM cards WHERE status IN ({placeholders}) ORDER BY priority DESC, id ASC",
+            _QUEUED_STATUSES,
+        ).fetchall()
+        for row in rows:
+            status = row["status"]
+            if (row["id"], status) in _failed_cards:
+                continue
+            return {"card": row, "stage": status, "stage_label": _STAGE_LABELS[status]}
     return None
 
 

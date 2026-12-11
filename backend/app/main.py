@@ -427,7 +427,7 @@ async def submit_card_review(card_id: int, body: ReviewSubmitRequest) -> dict[st
                 INSERT INTO cards (project_id, parent_card_id, title, description, status, priority, created_at, updated_at)
                 VALUES (?, ?, ?, ?, 'on_deck', ?, ?, ?)
                 """,
-                (parent["project_id"], card_id, title, desc, parent["priority"] + 1, now, now),
+                (parent["project_id"], card_id, title, desc, parent["priority"], now, now),
             )
             child = dict(conn.execute("SELECT * FROM cards WHERE id = ?", (cur.lastrowid,)).fetchone())
             created_children.append(child)
