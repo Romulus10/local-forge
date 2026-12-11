@@ -290,6 +290,57 @@ async def execute_kanban_card(card: Any) -> None:
     prompt = f"Execute Kanban task: {card['title']}\n\nDetails:\n{desc}{preflight_ctx}{resume_ctx}"
     transcript = await run_agent_turn(project_id, card_id, prompt, used_skill_ids=used_skills)
 
+    max_review_passes = max(0, settings.execution_review_passes)
+    if max_review_passes > 0:
+        from .worker import update_current_job_label
+
+        def _get_worktree_diff(path: str) -> tuple[str, str]:
+            import subprocess
+            st = subprocess.run(
+                ["git", "status", "--porcelain"], cwd=path, capture_output=True, text=True, timeout=15
+            )
+            df = subprocess.run(
+                ["git", "diff", "HEAD"], cwd=path, capture_output=True, text=True, timeout=15
+            )
+            status_out = st.stdout.strip()
+            diff_out = df.stdout.strip()
+            if not diff_out:
+                diff_out = subprocess.run(
+                    ["git", "diff"], cwd=path, capture_output=True, text=True, timeout=15
+                ).stdout.strip()
+            return status_out, diff_out
+
+        for pass_idx in range(1, max_review_passes + 1):
+            before_status, before_diff = await asyncio.to_thread(_get_worktree_diff, wt_path)
+            await update_current_job_label(card_id, f"Execution (Review {pass_idx}/{max_review_passes})")
+            r_msg = _save_message(
+                project_id, card_id, "tool",
+                f"[self-review {pass_idx}/{max_review_passes}] Reviewing changes against ticket requirements..."
+            )
+            await emit({"type": "message", "data": r_msg})
+
+            diff_section = before_diff[:6000] if before_diff else "(no tracked diff)"
+            if before_status:
+                diff_section = f"Git status:\n{before_status[:1500]}\n\nGit diff:\n{diff_section}"
+            else:
+                diff_section = "(no uncommitted changes in worktree yet)"
+
+            review_prompt = (
+                f"Self-review pass {pass_idx}/{max_review_passes} for Kanban task: {card['title']}\n\n"
+                f"Ticket details:\n{desc}\n\n"
+                f"Current worktree changes:\n{diff_section}\n\n"
+                "Critically review the implementation against the ticket requirements. "
+                "Check for bugs, edge cases, missing requirements, or code quality issues. "
+                "If you find any issues, fix them directly using your file editing tools. "
+                "If everything is complete and looks good with no changes needed, reply with LGTM and make no edits."
+            )
+            review_transcript = await run_agent_turn(project_id, card_id, review_prompt, used_skill_ids=used_skills)
+            transcript += "\n" + review_transcript
+
+            after_status, after_diff = await asyncio.to_thread(_get_worktree_diff, wt_path)
+            if (after_status, after_diff) == (before_status, before_diff):
+                break
+
     verify_passed = True
     m_verify = re.search(r"Verify:\s*(.+)", desc)
     if m_verify and m_verify.group(1).strip():
