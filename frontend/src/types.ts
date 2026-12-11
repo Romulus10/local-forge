@@ -16,6 +16,12 @@ export type CardStatus =
   | "reviewing"
   | "done";
 
+export interface CardDependencyRef {
+  id: number;
+  title: string;
+  status: CardStatus;
+}
+
 export interface Card {
   id: number;
   project_id: number;
@@ -29,6 +35,9 @@ export interface Card {
   branch_name?: string | null;
   base_branch?: string | null;
   commit_sha?: string | null;
+  blocked_by?: CardDependencyRef[];
+  blocking?: CardDependencyRef[];
+  is_blocked?: boolean;
   created_at: string;
   updated_at: string;
 }

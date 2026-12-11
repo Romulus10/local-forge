@@ -2,7 +2,7 @@
 import asyncio
 from typing import Any
 
-from .db import get_conn, utc_now
+from .db import get_conn, get_unmet_blockers, utc_now
 from .inbox import create_inbox_item
 from .planner import decompose_breakdown_card, run_triage_discovery
 
@@ -37,6 +37,8 @@ def get_work_queue() -> dict[str, Any]:
                 continue
             if (r["id"], status) in _failed_cards:
                 continue
+            if get_unmet_blockers(conn, r["id"]):
+                continue
             pending.append({
                 "card_id": r["id"],
                 "project_id": r["project_id"],
@@ -60,6 +62,8 @@ def _next_job_sync() -> dict[str, Any] | None:
         for row in rows:
             status = row["status"]
             if (row["id"], status) in _failed_cards:
+                continue
+            if get_unmet_blockers(conn, row["id"]):
                 continue
             return {"card": row, "stage": status, "stage_label": _STAGE_LABELS[status]}
     return None
