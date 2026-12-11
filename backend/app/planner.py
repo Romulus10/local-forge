@@ -288,7 +288,8 @@ async def _run_readonly_pass(
                 ]
 
         if not tool_calls:
-            if require_inspection and not ledger.entries and not nudged and step + 1 < max_tool_steps:
+            has_pass_entries = any(e["pass"] == pass_tag for e in ledger.entries)
+            if require_inspection and not has_pass_entries and not nudged and step + 1 < max_tool_steps:
                 nudged = True
                 llm_messages.append({"role": "assistant", "content": content})
                 llm_messages.append(
@@ -306,7 +307,8 @@ async def _run_readonly_pass(
 
         finish_tc = next((tc for tc in tool_calls if tc["function"]["name"] == "finish_task"), None)
         if finish_tc is not None:
-            if require_inspection and not ledger.entries and not nudged and step + 1 < max_tool_steps:
+            has_pass_entries = any(e["pass"] == pass_tag for e in ledger.entries)
+            if require_inspection and not has_pass_entries and not nudged and step + 1 < max_tool_steps:
                 nudged = True
                 llm_messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
                 for tc in tool_calls:
