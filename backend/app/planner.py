@@ -158,7 +158,7 @@ class _EvidenceLedger:
                 "pass": pass_tag,
                 "tool": fn_name,
                 "target": target,
-                "output": (output or "").strip()[:3200],
+                "output": (output or "").strip()[:6000],
             }
         )
 
@@ -176,21 +176,37 @@ class _EvidenceLedger:
         selected = [e for e in self.entries if pass_filter is None or e["pass"] == pass_filter]
         if not selected:
             return "(No files or searches inspected yet.)"
-        # Prioritize read_file and search_code over directory listings
-        order = {"read_file": 0, "search_code": 1, "list_files": 2}
-        ranked = sorted(selected, key=lambda e: order.get(e["tool"], 3))
-        per_entry = max(900, min(3000, max_chars // max(1, len(ranked))))
+
+        has_reads = any(e["tool"] == "read_file" for e in selected)
+        if has_reads:
+            # Drop superseded directory listings once we have actual file reads
+            selected = [e for e in selected if e["tool"] != "list_files"]
+
+        # Prioritize read_file (most recent first) over search_code
+        reads = [e for e in reversed(selected) if e["tool"] == "read_file"]
+        searches = [e for e in selected if e["tool"] != "read_file"]
+        ranked = reads + searches
+
         chunks: list[str] = []
         total = 0
+        remaining_entries = len(ranked)
         for e in ranked:
+            remaining_budget = max(0, max_chars - total)
+            if remaining_budget < 200 and chunks:
+                break
+            if e["tool"] == "search_code" and has_reads:
+                cap = min(500, remaining_budget)
+            else:
+                cap = max(1200, remaining_budget // max(1, remaining_entries))
             body = e["output"]
-            if len(body) > per_entry:
-                body = body[:per_entry].rstrip() + "\n...(truncated)"
+            if len(body) > cap:
+                body = body[:cap].rstrip() + "\n...(truncated)"
             chunk = f"#### [{e['tool']}] {e['target']}\n{body}"
             if total + len(chunk) > max_chars and chunks:
                 break
             chunks.append(chunk)
             total += len(chunk) + 2
+            remaining_entries -= 1
         return "\n\n".join(chunks)
 
 
@@ -321,39 +337,59 @@ async def _run_readonly_pass(
             await _emit_card_message(project_id, card_id, "assistant", cleaned_thought[:1500])
 
         llm_messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
+        prepared: list[tuple[int, dict[str, Any], str, dict[str, Any], str | None]] = []
+        pending_indices: list[int] = []
         for idx, tc in enumerate(tool_calls):
             fn_name = tc["function"]["name"]
             if fn_name not in _READ_ONLY_TOOLS:
-                result = f"Error: tool '{fn_name}' is not allowed during read-only Triage."
-            else:
-                raw_args = tc["function"].get("arguments", "{}")
-                try:
-                    args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-                    if not isinstance(args, dict):
-                        args = {}
-                except Exception:
+                prepared.append((idx, tc, fn_name, {}, f"Error: tool '{fn_name}' is not allowed during read-only Triage."))
+                continue
+            raw_args = tc["function"].get("arguments", "{}")
+            try:
+                args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                if not isinstance(args, dict):
                     args = {}
-
-                if ledger.has_seen(fn_name, args):
-                    result = (
+            except Exception:
+                args = {}
+            if ledger.has_seen(fn_name, args):
+                prepared.append(
+                    (
+                        idx,
+                        tc,
+                        fn_name,
+                        args,
                         "Already inspected this exact file/query earlier. Inspect a different file/line range "
-                        "or call finish_task with your findings."
+                        "or call finish_task with your findings.",
                     )
-                else:
-                    result = await asyncio.to_thread(execute_tool, project_path, fn_name, args)
-                    ledger.record(pass_tag, fn_name, args, result)
-                    await _emit_card_message(
-                        project_id,
-                        card_id,
-                        "tool",
-                        f"[triage:{pass_tag}:{fn_name}] {result[:1200]}",
-                    )
+                )
+            else:
+                pending_indices.append(len(prepared))
+                prepared.append((idx, tc, fn_name, args, None))
 
+        if pending_indices:
+            fetched = await asyncio.gather(
+                *[
+                    asyncio.to_thread(execute_tool, project_path, prepared[i][2], prepared[i][3])
+                    for i in pending_indices
+                ]
+            )
+            for i, result in zip(pending_indices, fetched):
+                idx, tc, fn_name, args, _ = prepared[i]
+                ledger.record(pass_tag, fn_name, args, result)
+                await _emit_card_message(
+                    project_id,
+                    card_id,
+                    "tool",
+                    f"[triage:{pass_tag}:{fn_name}] {result[:1200]}",
+                )
+                prepared[i] = (idx, tc, fn_name, args, result)
+
+        for idx, tc, _fn_name, _args, result in prepared:
             llm_messages.append(
                 {
                     "role": "tool",
                     "tool_call_id": tc.get("id", f"{pass_tag}_{step}_{idx}"),
-                    "content": result[:3200],
+                    "content": (result or "")[:5000],
                 }
             )
 
@@ -442,6 +478,72 @@ def _build_evidence_fallback(
     return "\n\n".join(parts)
 
 
+_PREFETCH_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "with", "that", "this", "from", "into", "when", "where",
+        "what", "which", "should", "could", "would", "have", "has", "had", "not",
+        "are", "was", "were", "been", "being", "will", "can", "all", "any", "but",
+        "use", "using", "used", "add", "update", "fix", "make", "get", "set", "new",
+    }
+)
+
+
+def _prefetch_ticket_context(
+    project_path: Path,
+    files: list[str],
+    title: str,
+    description: str,
+    ledger: _EvidenceLedger,
+) -> str:
+    """Deterministically pre-fetch likely relevant files based on ticket keywords."""
+    if not files:
+        return ""
+    raw_tokens = re.findall(r"[A-Za-z0-9_./-]{3,}", f"{title} {description}")
+    keywords: list[str] = []
+    seen_kw: set[str] = set()
+    for tok in raw_tokens:
+        low = tok.lower().strip("./-_")
+        if len(low) < 3 or low in _PREFETCH_STOPWORDS or low in seen_kw:
+            continue
+        seen_kw.add(low)
+        keywords.append(tok)
+
+    if not keywords:
+        return ""
+
+    # Score files by keyword matches in their path
+    scored: list[tuple[int, str]] = []
+    for fpath in files:
+        low_path = fpath.lower()
+        score = sum(2 if kw.lower() in low_path else 0 for kw in keywords[:10])
+        if score > 0:
+            scored.append((score, fpath))
+    scored.sort(key=lambda item: (-item[0], len(item[1])))
+    candidate_files = [fpath for _, fpath in scored[:3]]
+
+    # If path matching found fewer than 2 files, run a quick search_code for the top keyword
+    if len(candidate_files) < 2 and keywords:
+        top_kw = max(keywords[:6], key=lambda k: (1 if "_" in k or "/" in k else 0, len(k)))
+        search_res = execute_tool(project_path, "search_code", {"pattern": top_kw, "path": "."})
+        ledger.record("prefetch", "search_code", {"pattern": top_kw, "path": "."}, search_res)
+        for line in search_res.splitlines():
+            m = re.match(r"^([^\s:]+):\d+:", line)
+            if m:
+                cand = m.group(1)
+                if cand in files and cand not in candidate_files:
+                    candidate_files.append(cand)
+                    if len(candidate_files) >= 3:
+                        break
+
+    for fpath in candidate_files[:3]:
+        args = {"path": fpath, "start_line": 1, "end_line": 150}
+        if not ledger.has_seen("read_file", args):
+            out = execute_tool(project_path, "read_file", args)
+            ledger.record("prefetch", "read_file", args, out)
+
+    return ledger.format_for_prompt(max_chars=6000, pass_filter="prefetch")
+
+
 async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
     """
     Run a 4-pass read-only discovery, drafting, gap-review, and refinement pipeline on a 'triage'
@@ -464,6 +566,9 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
     compact_repo_map = repo_map[:3000]
     memory_block = await asyncio.to_thread(_memory_block, project_id, f"{title} {original_desc}")
     ledger = _EvidenceLedger()
+    prefetch_block = await asyncio.to_thread(
+        _prefetch_ticket_context, project_path, files, title, original_desc, ledger
+    )
 
     async def _on_token(delta: str) -> None:
         from .agent import emit
@@ -484,12 +589,18 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
         "- Once you have inspected the relevant files, call finish_task(summary) with factual discovery notes "
         "(exact files read, key symbols/functions, how the code currently works, and constraints found)."
     )
+    prefetch_section = (
+        f"Pre-fetched relevant files (already read; do not re-read these same ranges):\n{prefetch_block}\n\n"
+        if prefetch_block
+        else ""
+    )
     pass1_user = (
         f"Ticket: {title}\n"
         f"Initial Details: {original_desc or '(none provided)'}\n\n"
         f"Repo map (files and key symbols):\n{repo_map}\n\n"
+        f"{prefetch_section}"
         f"{memory_block}"
-        "Inspect the relevant source files, callers, and test/config files, then call finish_task with your discovery notes."
+        "Inspect any remaining relevant source files, callers, and test/config files, then call finish_task with your discovery notes."
     )
     await _emit_card_message(
         project_id,

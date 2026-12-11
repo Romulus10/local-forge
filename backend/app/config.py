@@ -10,7 +10,7 @@ class Settings(BaseSettings):
     data_dir: Path = Path("/app/data")
     projects_dir: Path = Path("/app/projects")
     max_agent_steps: int = 15
-    triage_discovery_steps: int = 6
+    triage_discovery_steps: int = 3
     triage_followup_steps: int = 3
     triage_max_tokens: int = 3072
     git_author_name: str = "Local Forge"
