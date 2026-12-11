@@ -33,15 +33,15 @@ export const api = {
     return req<Card[]>(`/api/cards${q}`);
   },
   listCards: (projectId: number) => req<Card[]>(`/api/projects/${projectId}/cards`),
-  createCard: (projectId: number, title: string, description: string, status: CardStatus = "backlog") =>
+  createCard: (projectId: number, title: string, description: string, status: CardStatus = "backlog", priority: number = 0) =>
     req<Card>(`/api/projects/${projectId}/cards`, {
       method: "POST",
-      body: JSON.stringify({ title, description, status }),
+      body: JSON.stringify({ title, description, status, priority }),
     }),
-  planTask: (projectId: number, title: string, description: string) =>
+  planTask: (projectId: number, title: string, description: string, priority: number = 0) =>
     req<Card>(`/api/projects/${projectId}/plan`, {
       method: "POST",
-      body: JSON.stringify({ title, description, status: "triage" }),
+      body: JSON.stringify({ title, description, status: "triage", priority }),
     }),
   promoteSubtasks: (cardId: number) =>
     req<{ ok: boolean; promoted: number }>(`/api/cards/${cardId}/promote-subtasks`, {

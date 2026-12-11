@@ -46,7 +46,9 @@ export default function App() {
   const [chatInput, setChatInput] = useState("");
   const [newCardTitle, setNewCardTitle] = useState("");
   const [newCardDesc, setNewCardDesc] = useState("");
+  const [newCardPriority, setNewCardPriority] = useState(0);
   const [globalNewCardTitle, setGlobalNewCardTitle] = useState("");
+  const [globalNewCardPriority, setGlobalNewCardPriority] = useState(0);
   const [newProjName, setNewProjName] = useState("");
   const [reviewCard, setReviewCard] = useState<Card | null>(null);
   const [showGitSettings, setShowGitSettings] = useState(false);
@@ -151,26 +153,29 @@ export default function App() {
 
   const handleCreateCard = async () => {
     if (!activeProject || !newCardTitle.trim()) return;
-    await api.createCard(activeProject.id, newCardTitle.trim(), newCardDesc.trim(), "backlog");
+    await api.createCard(activeProject.id, newCardTitle.trim(), newCardDesc.trim(), "backlog", newCardPriority);
     setNewCardTitle("");
     setNewCardDesc("");
+    setNewCardPriority(0);
     api.listCards(activeProject.id).then(setCards);
     refreshAllCards();
   };
 
   const handlePlanTask = async () => {
     if (!activeProject || !newCardTitle.trim()) return;
-    await api.planTask(activeProject.id, newCardTitle.trim(), newCardDesc.trim());
+    await api.planTask(activeProject.id, newCardTitle.trim(), newCardDesc.trim(), newCardPriority);
     setNewCardTitle("");
     setNewCardDesc("");
+    setNewCardPriority(0);
     api.listCards(activeProject.id).then(setCards);
     refreshAllCards();
   };
 
   const handleCreateGlobalCard = async () => {
     if (!globalCreateProjectId || !globalNewCardTitle.trim()) return;
-    await api.createCard(globalCreateProjectId, globalNewCardTitle.trim(), "", "backlog");
+    await api.createCard(globalCreateProjectId, globalNewCardTitle.trim(), "", "backlog", globalNewCardPriority);
     setGlobalNewCardTitle("");
+    setGlobalNewCardPriority(0);
     refreshAllCards();
     if (activeProject && activeProject.id === globalCreateProjectId) {
       api.listCards(activeProject.id).then(setCards);
@@ -179,8 +184,9 @@ export default function App() {
 
   const handlePlanGlobalTask = async () => {
     if (!globalCreateProjectId || !globalNewCardTitle.trim()) return;
-    await api.planTask(globalCreateProjectId, globalNewCardTitle.trim(), "");
+    await api.planTask(globalCreateProjectId, globalNewCardTitle.trim(), "", globalNewCardPriority);
     setGlobalNewCardTitle("");
+    setGlobalNewCardPriority(0);
     refreshAllCards();
     if (activeProject && activeProject.id === globalCreateProjectId) {
       api.listCards(activeProject.id).then(setCards);
@@ -472,6 +478,8 @@ export default function App() {
               onSelectCard={setGlobalSelectedCardId}
               newCardTitle={globalNewCardTitle}
               onNewCardTitleChange={setGlobalNewCardTitle}
+              newCardPriority={globalNewCardPriority}
+              onNewCardPriorityChange={setGlobalNewCardPriority}
               onCreateCard={handleCreateGlobalCard}
               onPlanTask={handlePlanGlobalTask}
               onOpenReview={(c) => setReviewCard(c)}
@@ -512,6 +520,8 @@ export default function App() {
               onSelectCard={setSelectedCardId}
               newCardTitle={newCardTitle}
               onNewCardTitleChange={setNewCardTitle}
+              newCardPriority={newCardPriority}
+              onNewCardPriorityChange={setNewCardPriority}
               onCreateCard={handleCreateCard}
               onPlanTask={handlePlanTask}
               onOpenReview={(c) => setReviewCard(c)}

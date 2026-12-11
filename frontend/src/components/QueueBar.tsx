@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { ChevronDown, ChevronUp, Cpu } from "lucide-react";
 import { api } from "../api";
 import { WorkQueue } from "../types";
+import { getPriorityMeta } from "../priority";
 
 const stageColor: Record<string, string> = {
   triage: "var(--amber)",
@@ -43,12 +44,22 @@ export default function QueueBar({ refreshKey, onJumpToCard }: { refreshKey: num
               <div>#{q.current.card_id} {q.current.title}</div>
             </div>
           )}
-          {q.pending.map((p) => (
-            <div key={`${p.card_id}-${p.stage}`} className="queue-chip" onClick={() => onJumpToCard(p.project_id, p.card_id)}>
-              <div style={{ fontSize: 10, color: stageColor[p.stage] }}>{p.position}. {p.stage_label}</div>
-              <div>#{p.card_id} {p.title}</div>
-            </div>
-          ))}
+          {q.pending.map((p) => {
+            const prio = getPriorityMeta(p.priority);
+            return (
+              <div key={`${p.card_id}-${p.stage}`} className="queue-chip" onClick={() => onJumpToCard(p.project_id, p.card_id)}>
+                <div style={{ fontSize: 10, color: stageColor[p.stage], display: "flex", alignItems: "center", gap: 6 }}>
+                  <span>{p.position}. {p.stage_label}</span>
+                  {prio && (
+                    <span className={`px-1.5 py-0.5 rounded border text-[9px] font-medium ${prio.badgeClass}`}>
+                      {prio.label}
+                    </span>
+                  )}
+                </div>
+                <div>#{p.card_id} {p.title}</div>
+              </div>
+            );
+          })}
         </div>
       )}
     </div>
