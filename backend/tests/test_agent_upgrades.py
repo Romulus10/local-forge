@@ -78,7 +78,7 @@ async def test_kanban_ready_only_execution_retry_worktree_and_parent_auto_advanc
     async def fake_chat(messages, **kwargs):
         nonlocal turn_count
         user_last = messages[-1]["content"]
-        if "Deterministic verification failed" in user_last and turn_count == 1:
+        if "Deterministic verification failed" in user_last:
             turn_count += 1
             return {
                 "choices": [
