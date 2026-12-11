@@ -11,7 +11,16 @@ from pydantic import BaseModel
 
 from .agent import get_work_queue, emit, kanban_worker_loop, register_listener, run_agent_turn, unregister_listener
 from .config import settings
-from .db import get_conn, init_db, sync_projects_from_disk, utc_now
+from .db import (
+    add_card_dependency,
+    enrich_card_dependencies,
+    get_conn,
+    get_unmet_blockers,
+    init_db,
+    remove_card_dependency,
+    sync_projects_from_disk,
+    utc_now,
+)
 from .git_ops import (
     get_public_git_settings,
     inspect_card_diff,
@@ -168,7 +177,7 @@ def list_all_cards(project_id: int | None = None) -> list[dict[str, Any]]:
                 ORDER BY c.priority DESC, c.id ASC
                 """
             ).fetchall()
-        return [dict(r) for r in rows]
+        return [enrich_card_dependencies(conn, dict(r)) for r in rows]
 
 
 @app.get("/api/projects/{project_id}/cards")
@@ -178,7 +187,7 @@ def list_cards(project_id: int) -> list[dict[str, Any]]:
             "SELECT * FROM cards WHERE project_id = ? ORDER BY priority DESC, id ASC",
             (project_id,),
         ).fetchall()
-        return [dict(r) for r in rows]
+        return [enrich_card_dependencies(conn, dict(r)) for r in rows]
 
 
 @app.post("/api/projects/{project_id}/cards")
@@ -211,6 +220,14 @@ async def update_card(card_id: int, body: CardUpdate) -> dict[str, Any]:
         title = body.title if body.title is not None else existing["title"]
         desc = body.description if body.description is not None else existing["description"]
         status = body.status if body.status is not None else existing["status"]
+        if status == "in_progress" and existing["status"] != "in_progress":
+            unmet = get_unmet_blockers(conn, card_id)
+            if unmet:
+                names = ", ".join(f"#{b['id']} ({b['title']})" for b in unmet)
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Card #{card_id} cannot move to In Progress while blocked by: {names}",
+                )
         priority = body.priority if body.priority is not None else existing["priority"]
         conn.execute(
             "UPDATE cards SET title = ?, description = ?, status = ?, priority = ?, updated_at = ? WHERE id = ?",
@@ -224,7 +241,10 @@ async def update_card(card_id: int, body: CardUpdate) -> dict[str, Any]:
                     "UPDATE cards SET status = 'reviewing', updated_at = ? WHERE id = ? AND status = 'on_deck'",
                     (now, parent_id),
                 )
-        card = dict(conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone())
+        card = enrich_card_dependencies(
+            conn,
+            dict(conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()),
+        )
     await emit({"type": "card_updated", "data": card})
     return card
 
@@ -243,6 +263,37 @@ async def promote_subtasks(card_id: int) -> dict[str, Any]:
         promoted = cur.rowcount
     await emit({"type": "card_updated", "data": {"id": card_id, "promoted": promoted}})
     return {"ok": True, "promoted": promoted}
+
+
+class CardDependencyRequest(BaseModel):
+    blocker_card_id: int
+
+
+@app.post("/api/cards/{card_id}/dependencies")
+async def add_dependency(card_id: int, body: CardDependencyRequest) -> dict[str, Any]:
+    with get_conn() as conn:
+        try:
+            add_card_dependency(conn, card_id, body.blocker_card_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        row = conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()
+        card = enrich_card_dependencies(conn, dict(row))
+    await emit({"type": "card_updated", "data": card})
+    await emit({"type": "queue_updated", "data": {}})
+    return card
+
+
+@app.delete("/api/cards/{card_id}/dependencies/{blocker_id}")
+async def delete_dependency(card_id: int, blocker_id: int) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Card not found")
+        remove_card_dependency(conn, card_id, blocker_id)
+        card = enrich_card_dependencies(conn, dict(row))
+    await emit({"type": "card_updated", "data": card})
+    await emit({"type": "queue_updated", "data": {}})
+    return card
 
 
 @app.delete("/api/cards/{card_id}")

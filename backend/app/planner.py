@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from .config import settings
-from .db import get_conn, utc_now
+from .db import add_card_dependency, get_conn, utc_now
 from .inbox import create_inbox_item
 from .llm import Priority, chat_completion
 from .repomap import _iter_files, get_repo_map
@@ -869,13 +869,14 @@ async def decompose_breakdown_card(card_id: int) -> list[dict[str, Any]]:
         "Rules:\n"
         "- Each subtask must touch at most 1-2 files and have 1 clear, single-responsibility goal.\n"
         "- Order subtasks sequentially (dependencies first).\n"
-        "- Include exact target file paths and a deterministic shell verify_cmd whenever possible.\n\n"
+        "- Include exact target file paths and a deterministic shell verify_cmd whenever possible.\n"
+        "- If a subtask depends on earlier subtasks, list their 0-based indices in \"depends_on\" (e.g. [0]).\n\n"
         f"Repo map (files and key symbols):\n{repo_map}\n\n"
         f"{memory_block}"
         f"Parent Ticket: {title}\n"
         f"Fleshed-Out Plan:\n{description}\n\n"
         "Respond ONLY with a JSON array:\n"
-        '[{"title": "short atomic action", "target_files": ["path/file"], "instructions": "exact surgical change", "verify_cmd": "optional command"}]'
+        '[{"title": "short atomic action", "target_files": ["path/file"], "instructions": "exact surgical change", "verify_cmd": "optional command", "depends_on": [0]}]'
     )
 
     resp = await chat_completion(
@@ -922,6 +923,16 @@ async def decompose_breakdown_card(card_id: int) -> list[dict[str, Any]]:
                 (project_id, card_id, sub_title, sub_desc, prio, now, now),
             )
             created.append(dict(conn.execute("SELECT * FROM cards WHERE id = ?", (cur.lastrowid,)).fetchone()))
+
+        for idx, item in enumerate(items):
+            deps = item.get("depends_on") or []
+            if isinstance(deps, list):
+                for dep_idx in deps:
+                    if isinstance(dep_idx, int) and 0 <= dep_idx < len(created) and dep_idx != idx:
+                        try:
+                            add_card_dependency(conn, created[idx]["id"], created[dep_idx]["id"])
+                        except ValueError:
+                            pass
 
         conn.execute("UPDATE cards SET status = 'on_deck', updated_at = ? WHERE id = ?", (now, card_id))
 

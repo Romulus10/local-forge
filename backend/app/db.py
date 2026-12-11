@@ -128,6 +128,14 @@ def init_db() -> None:
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS card_dependencies (
+                card_id INTEGER NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+                blocker_card_id INTEGER NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (card_id, blocker_card_id),
+                CHECK (card_id != blocker_card_id)
+            );
             """
         )
         cols = [r["name"] for r in conn.execute("PRAGMA table_info(cards)").fetchall()]
@@ -174,3 +182,91 @@ def get_conn() -> Iterator[sqlite3.Connection]:
         conn.commit()
     finally:
         conn.close()
+
+
+def _would_create_cycle(conn: sqlite3.Connection, card_id: int, blocker_card_id: int) -> bool:
+    """Return True if making card_id depend on blocker_card_id would introduce a cycle."""
+    if card_id == blocker_card_id:
+        return True
+    visited: set[int] = set()
+    stack = [blocker_card_id]
+    while stack:
+        curr = stack.pop()
+        if curr == card_id:
+            return True
+        if curr in visited:
+            continue
+        visited.add(curr)
+        rows = conn.execute(
+            "SELECT blocker_card_id FROM card_dependencies WHERE card_id = ?",
+            (curr,),
+        ).fetchall()
+        for r in rows:
+            stack.append(r["blocker_card_id"])
+    return False
+
+
+def add_card_dependency(conn: sqlite3.Connection, card_id: int, blocker_card_id: int) -> None:
+    if card_id == blocker_card_id:
+        raise ValueError("A card cannot depend on itself.")
+    existing = conn.execute(
+        "SELECT id FROM cards WHERE id IN (?, ?)",
+        (card_id, blocker_card_id),
+    ).fetchall()
+    if len(existing) < 2:
+        raise ValueError("Both card and blocker card must exist.")
+    if _would_create_cycle(conn, card_id, blocker_card_id):
+        raise ValueError(f"Adding dependency #{card_id} -> #{blocker_card_id} would create a cycle.")
+    conn.execute(
+        "INSERT OR IGNORE INTO card_dependencies (card_id, blocker_card_id, created_at) VALUES (?, ?, ?)",
+        (card_id, blocker_card_id, utc_now()),
+    )
+
+
+def remove_card_dependency(conn: sqlite3.Connection, card_id: int, blocker_card_id: int) -> None:
+    conn.execute(
+        "DELETE FROM card_dependencies WHERE card_id = ? AND blocker_card_id = ?",
+        (card_id, blocker_card_id),
+    )
+
+
+def get_card_blockers(conn: sqlite3.Connection, card_id: int) -> list[dict]:
+    rows = conn.execute(
+        """
+        SELECT c.id, c.title, c.status
+        FROM card_dependencies d
+        JOIN cards c ON c.id = d.blocker_card_id
+        WHERE d.card_id = ?
+        ORDER BY c.id ASC
+        """,
+        (card_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_unmet_blockers(conn: sqlite3.Connection, card_id: int) -> list[dict]:
+    return [b for b in get_card_blockers(conn, card_id) if b["status"] != "done"]
+
+
+def get_card_blocking(conn: sqlite3.Connection, card_id: int) -> list[dict]:
+    rows = conn.execute(
+        """
+        SELECT c.id, c.title, c.status
+        FROM card_dependencies d
+        JOIN cards c ON c.id = d.card_id
+        WHERE d.blocker_card_id = ?
+        ORDER BY c.id ASC
+        """,
+        (card_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def enrich_card_dependencies(conn: sqlite3.Connection, card_dict: dict) -> dict:
+    cid = card_dict["id"]
+    blocked_by = get_card_blockers(conn, cid)
+    blocking = get_card_blocking(conn, cid)
+    card_dict["blocked_by"] = blocked_by
+    card_dict["blocking"] = blocking
+    card_dict["is_blocked"] = any(b["status"] != "done" for b in blocked_by)
+    return card_dict

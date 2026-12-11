@@ -333,6 +333,22 @@ export default function KanbanBoard({
                         <GitBranch size={10} /> {c.branch_name}
                       </div>
                     )}
+                    {c.is_blocked && c.blocked_by && (
+                      <div
+                        style={{
+                          fontSize: 10,
+                          color: "var(--amber)",
+                          marginBottom: 4,
+                          fontWeight: 500,
+                        }}
+                      >
+                        Blocked by{" "}
+                        {c.blocked_by
+                          .filter((b) => b.status !== "done")
+                          .map((b) => `#${b.id}`)
+                          .join(", ")}
+                      </div>
+                    )}
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, marginBottom: 4 }}>
                       <div style={{ fontWeight: 600 }}>{c.title}</div>
                       {(() => {

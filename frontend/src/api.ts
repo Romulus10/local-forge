@@ -50,6 +50,15 @@ export const api = {
   updateCard: (cardId: number, patch: Partial<Card>) =>
     req<Card>(`/api/cards/${cardId}`, { method: "PATCH", body: JSON.stringify(patch) }),
   deleteCard: (cardId: number) => req<{ ok: boolean }>(`/api/cards/${cardId}`, { method: "DELETE" }),
+  addCardDependency: (cardId: number, blockerCardId: number) =>
+    req<Card>(`/api/cards/${cardId}/dependencies`, {
+      method: "POST",
+      body: JSON.stringify({ blocker_card_id: blockerCardId }),
+    }),
+  removeCardDependency: (cardId: number, blockerCardId: number) =>
+    req<Card>(`/api/cards/${cardId}/dependencies/${blockerCardId}`, {
+      method: "DELETE",
+    }),
 
   listMessages: (projectId: number, cardId: number | null) => {
     const q = cardId === null ? "" : `?card_id=${cardId}`;
