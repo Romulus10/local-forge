@@ -180,7 +180,9 @@ export default function KanbanBoard({
             : undefined
         }
       >
-        {visibleColumns.map((col) => (
+        {visibleColumns.map((col) => {
+          const colCards = filteredCards.filter((c) => c.status === col.key);
+          return (
           <div
             key={col.key}
             onDragOver={(e) => {
@@ -221,11 +223,26 @@ export default function KanbanBoard({
             }}
           >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <span style={{ fontSize: 11, fontWeight: 700, color: col.accent, textTransform: "uppercase", letterSpacing: "0.06em" }}>{col.label}</span>
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 11, fontWeight: 700, color: col.accent, textTransform: "uppercase", letterSpacing: "0.06em" }}>
+                {col.label}
+                <span
+                  style={{
+                    fontSize: 10,
+                    fontWeight: 600,
+                    color: "var(--muted)",
+                    background: "rgba(255, 255, 255, 0.06)",
+                    border: "1px solid var(--border)",
+                    borderRadius: 999,
+                    padding: "1px 6px",
+                    lineHeight: 1.3,
+                  }}
+                >
+                  {colCards.length}
+                </span>
+              </span>
               <span style={{ fontSize: 9, color: "var(--muted)", letterSpacing: "0.05em" }}>{col.badge}</span>
             </div>
-            {filteredCards
-              .filter((c) => c.status === col.key)
+            {colCards
               .map((c) => {
                 const children = cards.filter((ch) => ch.parent_card_id === c.id);
                 const doneChildren = children.filter((ch) => ch.status === "done" || ch.status === "reviewing").length;
@@ -370,7 +387,8 @@ export default function KanbanBoard({
                 );
               })}
           </div>
-        ))}
+          );
+        })}
       </div>
     </section>
   );
