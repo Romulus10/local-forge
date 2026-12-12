@@ -42,6 +42,7 @@ def init_db() -> None:
                 branch_name TEXT,
                 base_branch TEXT,
                 commit_sha TEXT,
+                archived INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -151,6 +152,8 @@ def init_db() -> None:
             conn.execute("ALTER TABLE memories ADD COLUMN anchor_sig TEXT NOT NULL DEFAULT ''")
         if "run_attempts" not in cols:
             conn.execute("ALTER TABLE cards ADD COLUMN run_attempts INTEGER NOT NULL DEFAULT 0")
+        if "archived" not in cols:
+            conn.execute("ALTER TABLE cards ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
         skill_cols = [r["name"] for r in conn.execute("PRAGMA table_info(skills)").fetchall()]
         if "fail_count" not in skill_cols:
             conn.execute("ALTER TABLE skills ADD COLUMN fail_count INTEGER NOT NULL DEFAULT 0")

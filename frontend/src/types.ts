@@ -35,6 +35,7 @@ export interface Card {
   branch_name?: string | null;
   base_branch?: string | null;
   commit_sha?: string | null;
+  archived?: number;
   blocked_by?: CardDependencyRef[];
   blocking?: CardDependencyRef[];
   is_blocked?: boolean;

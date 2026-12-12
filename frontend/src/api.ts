@@ -41,11 +41,17 @@ export const api = {
   createProject: (name: string, description = "") =>
     req<Project>("/api/projects", { method: "POST", body: JSON.stringify({ name, description }) }),
 
-  listAllCards: (projectId?: number | null) => {
-    const q = projectId ? `?project_id=${projectId}` : "";
+  listAllCards: (projectId?: number | null, includeArchived: boolean = false) => {
+    const params = new URLSearchParams();
+    if (projectId) params.set("project_id", String(projectId));
+    if (includeArchived) params.set("include_archived", "true");
+    const q = params.toString() ? `?${params.toString()}` : "";
     return req<Card[]>(`/api/cards${q}`);
   },
-  listCards: (projectId: number) => req<Card[]>(`/api/projects/${projectId}/cards`),
+  listCards: (projectId: number, includeArchived: boolean = false) => {
+    const q = includeArchived ? "?include_archived=true" : "";
+    return req<Card[]>(`/api/projects/${projectId}/cards${q}`);
+  },
   createCard: (projectId: number, title: string, description: string, status: CardStatus = "backlog", priority: number = 0) =>
     req<Card>(`/api/projects/${projectId}/cards`, {
       method: "POST",
@@ -63,6 +69,14 @@ export const api = {
   updateCard: (cardId: number, patch: Partial<Card>) =>
     req<Card>(`/api/cards/${cardId}`, { method: "PATCH", body: JSON.stringify(patch) }),
   deleteCard: (cardId: number) => req<{ ok: boolean }>(`/api/cards/${cardId}`, { method: "DELETE" }),
+  archiveCard: (cardId: number) =>
+    req<{ ok: boolean; archived_ids: number[] }>(`/api/cards/${cardId}/archive`, { method: "POST" }),
+  unarchiveCard: (cardId: number) =>
+    req<{ ok: boolean; unarchived_ids: number[] }>(`/api/cards/${cardId}/unarchive`, { method: "POST" }),
+  archiveDoneCards: (projectId?: number | null) => {
+    const q = projectId ? `?project_id=${projectId}` : "";
+    return req<{ ok: boolean; archived_ids: number[] }>(`/api/cards/archive-done${q}`, { method: "POST" });
+  },
   addCardDependency: (cardId: number, blockerCardId: number) =>
     req<Card>(`/api/cards/${cardId}/dependencies`, {
       method: "POST",
