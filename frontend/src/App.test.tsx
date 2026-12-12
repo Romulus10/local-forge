@@ -640,4 +640,47 @@ describe("Local Forge UI", () => {
     await waitFor(() => expect(screen.getByTestId("comms-waiting-llm").textContent).toContain("Model is still loading"));
     expect(screen.getByText(/WAITING FOR LLM/)).toBeTruthy();
   });
+
+  it("disables invalid triage/breakdown options and surfaces API 409 errors in the alert banner", async () => {
+    vi.mocked(api.updateCard).mockRejectedValueOnce(
+      new Error(JSON.stringify({ detail: "Subtask #101 cannot move to Breakdown." }))
+    );
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("CODEBASE MIND MAP")).toBeTruthy());
+
+    // Switch to Workspace Kanban where Parent #100 and Subtask #101 are shown
+    fireEvent.click(screen.getByText("Kanban & Comms"));
+    await waitFor(() => expect(screen.getByText("Atomic Step 1")).toBeTruthy());
+
+    const subtaskCard = screen.getByText("Atomic Step 1").closest("[draggable='true']") as HTMLElement;
+    const subtaskSelect = subtaskCard.querySelector("select[aria-label='Card status']") as HTMLSelectElement;
+    const subtaskBreakdownOpt = subtaskSelect.querySelector("option[value='breakdown']") as HTMLOptionElement;
+    const subtaskTriageOpt = subtaskSelect.querySelector("option[value='triage']") as HTMLOptionElement;
+    expect(subtaskBreakdownOpt.disabled).toBe(true);
+    expect(subtaskTriageOpt.disabled).toBe(false);
+
+    // Parent card #100 (no in_progress children) can move to both Triage and Breakdown
+    const parentCard = screen.getByText("Decomposed Epic").closest("[draggable='true']") as HTMLElement;
+    const parentSelect = parentCard.querySelector("select[aria-label='Card status']") as HTMLSelectElement;
+    expect((parentSelect.querySelector("option[value='triage']") as HTMLOptionElement).disabled).toBe(false);
+    expect((parentSelect.querySelector("option[value='breakdown']") as HTMLOptionElement).disabled).toBe(false);
+
+    // Failed move reverts status and surfaces the 409 detail in the alert banner
+    fireEvent.change(subtaskSelect, { target: { value: "triage" } });
+    await waitFor(() =>
+      expect(screen.getByRole("alert").textContent).toContain("Subtask #101 cannot move to Breakdown.")
+    );
+    const revertedCard = screen.getByText("Atomic Step 1").closest("[draggable='true']") as HTMLElement;
+    const revertedSelect = revertedCard.querySelector("select[aria-label='Card status']") as HTMLSelectElement;
+    expect(revertedSelect.value).toBe("on_deck");
+
+    // In Global Kanban, Done card #206 has both Triage and Breakdown disabled
+    fireEvent.click(screen.getByText("Global Kanban"));
+    await waitFor(() => expect(screen.getByText("Old finished job")).toBeTruthy());
+    const doneCard = screen.getByText("Old finished job").closest("[draggable='true']") as HTMLElement;
+    const doneSelect = doneCard.querySelector("select[aria-label='Card status']") as HTMLSelectElement;
+    expect((doneSelect.querySelector("option[value='triage']") as HTMLOptionElement).disabled).toBe(true);
+    expect((doneSelect.querySelector("option[value='breakdown']") as HTMLOptionElement).disabled).toBe(true);
+  });
 });

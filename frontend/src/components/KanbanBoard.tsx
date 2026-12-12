@@ -40,6 +40,26 @@ export function projectTagColor(projectId: number): string {
   return PROJECT_TAG_COLORS[idx];
 }
 
+function extractErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? "Failed to update card status");
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed.detail === "string") return parsed.detail;
+  } catch {
+    // Plain error string
+  }
+  return raw || "Failed to update card status";
+}
+
+function isStatusOptionDisabled(card: Card, target: CardStatus, children: Card[]): boolean {
+  if (target === card.status) return false;
+  if (target !== "triage" && target !== "breakdown") return false;
+  if (card.parent_card_id !== null && target === "breakdown") return true;
+  if (card.status === "in_progress" || card.status === "done") return true;
+  if (card.parent_card_id === null && children.some((ch) => ch.status === "in_progress")) return true;
+  return false;
+}
+
 interface Props {
   cards: Card[];
   setCards: React.Dispatch<React.SetStateAction<Card[]>>;
@@ -65,6 +85,7 @@ interface Props {
   onToggleInFlightOnly?: () => void;
   onJumpToCard?: (projectId: number, cardId: number) => void;
   onCardStatusUpdated?: (cardId: number, status: CardStatus) => void;
+  onError?: (message: string) => void;
 }
 
 export default function KanbanBoard({
@@ -92,6 +113,7 @@ export default function KanbanBoard({
   onToggleInFlightOnly,
   onJumpToCard,
   onCardStatusUpdated,
+  onError,
 }: Props) {
   const [draggingCardId, setDraggingCardId] = useState<number | null>(null);
   const [dragOverCol, setDragOverCol] = useState<CardStatus | null>(null);
@@ -223,8 +245,9 @@ export default function KanbanBoard({
               try {
                 await api.updateCard(cid, { status: col.key });
                 onCardStatusUpdated?.(cid, col.key);
-              } catch {
+              } catch (err) {
                 setCards((prev) => prev.map((x) => (x.id === cid ? { ...x, status: prevStatus } : x)));
+                onError?.(extractErrorMessage(err));
               }
             }}
             style={{
@@ -389,6 +412,7 @@ export default function KanbanBoard({
                         ))}
                       </select>
                       <select
+                        aria-label="Card status"
                         value={c.status}
                         onClick={(e) => e.stopPropagation()}
                         onChange={async (e) => {
@@ -398,14 +422,21 @@ export default function KanbanBoard({
                           try {
                             await api.updateCard(c.id, { status: next });
                             onCardStatusUpdated?.(c.id, next);
-                          } catch {
+                          } catch (err) {
                             setCards((prev) => prev.map((x) => (x.id === c.id ? { ...x, status: prevStatus } : x)));
+                            onError?.(extractErrorMessage(err));
                           }
                         }}
                         style={{ fontSize: 11, padding: "2px 6px", borderRadius: 999 }}
                       >
                         {COLUMNS.map((opt) => (
-                          <option key={opt.key} value={opt.key}>{opt.label}</option>
+                          <option
+                            key={opt.key}
+                            value={opt.key}
+                            disabled={isStatusOptionDisabled(c, opt.key, children)}
+                          >
+                            {opt.label}
+                          </option>
                         ))}
                       </select>
                       {(c.status === "reviewing" || c.status === "done") && (

@@ -270,3 +270,40 @@ def enrich_card_dependencies(conn: sqlite3.Connection, card_dict: dict) -> dict:
     card_dict["blocking"] = blocking
     card_dict["is_blocked"] = any(b["status"] != "done" for b in blocked_by)
     return card_dict
+
+
+_PRESERVED_SUBTASK_STATUSES = frozenset({"in_progress", "reviewing", "done"})
+_REPLANNING_STATUSES = frozenset({"triage", "breakdown"})
+
+
+def is_review_subtask(card: sqlite3.Row | dict) -> bool:
+    """Return True for human code-review child cards created by submit_card_review."""
+    title = (card["title"] or "").lstrip()
+    return title.startswith("[Review]")
+
+
+def is_preserved_subtask(card: sqlite3.Row | dict) -> bool:
+    """Return True if a child subtask must be preserved during parent re-breakdown."""
+    if card["status"] in _PRESERVED_SUBTASK_STATUSES:
+        return True
+    if card["commit_sha"]:
+        return True
+    if (card["run_attempts"] or 0) > 0:
+        return True
+    if is_review_subtask(card):
+        return True
+    return False
+
+
+def is_replaceable_subtask(card: sqlite3.Row | dict) -> bool:
+    """Return True if an unstarted, auto-generated child subtask can be safely replaced on re-breakdown."""
+    return not is_preserved_subtask(card)
+
+
+def has_replanning_parent(conn: sqlite3.Connection, parent_card_id: int | None) -> bool:
+    """Return True if the card's parent is actively in triage or breakdown."""
+    if parent_card_id is None:
+        return False
+    row = conn.execute("SELECT status FROM cards WHERE id = ?", (parent_card_id,)).fetchone()
+    return bool(row and row["status"] in _REPLANNING_STATUSES)
+
