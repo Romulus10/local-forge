@@ -125,8 +125,11 @@ export const api = {
       body: JSON.stringify({ path, symbols }),
     }),
 
-  listInbox: (projectId?: number | null) => {
-    const q = projectId ? `?project_id=${projectId}` : "";
+  listInbox: (projectId?: number | null, includeArchived = false) => {
+    const params = new URLSearchParams();
+    if (projectId) params.set("project_id", String(projectId));
+    if (includeArchived) params.set("include_archived", "true");
+    const q = params.toString() ? `?${params.toString()}` : "";
     return req<InboxItem[]>(`/api/inbox${q}`);
   },
   updateInboxItem: (itemId: number, patch: { is_read?: boolean; archived?: boolean }) =>
@@ -137,6 +140,12 @@ export const api = {
   markAllInboxRead: (projectId?: number | null) => {
     const q = projectId ? `?project_id=${projectId}` : "";
     return req<{ ok: boolean; marked_read: number }>(`/api/inbox/mark-all-read${q}`, {
+      method: "POST",
+    });
+  },
+  archiveReadInbox: (projectId?: number | null) => {
+    const q = projectId ? `?project_id=${projectId}` : "";
+    return req<{ ok: boolean; archived_read: number }>(`/api/inbox/archive-read${q}`, {
       method: "POST",
     });
   },

@@ -759,6 +759,21 @@ async def mark_all_inbox_read(project_id: int | None = None) -> dict[str, Any]:
     return {"ok": True, "marked_read": updated_count}
 
 
+@app.post("/api/inbox/archive-read")
+async def archive_read_inbox(project_id: int | None = None) -> dict[str, Any]:
+    with get_conn() as conn:
+        if project_id is None:
+            cur = conn.execute("UPDATE inbox_items SET archived = 1 WHERE is_read = 1 AND archived = 0")
+        else:
+            cur = conn.execute(
+                "UPDATE inbox_items SET archived = 1 WHERE project_id = ? AND is_read = 1 AND archived = 0",
+                (project_id,),
+            )
+        archived_count = cur.rowcount
+    await emit({"type": "inbox_updated", "data": {"archived_read": archived_count}})
+    return {"ok": True, "archived_read": archived_count}
+
+
 @app.delete("/api/inbox/{item_id}")
 async def delete_inbox_item(item_id: int) -> dict[str, bool]:
     with get_conn() as conn:
