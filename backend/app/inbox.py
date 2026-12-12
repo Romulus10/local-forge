@@ -42,6 +42,24 @@ def create_inbox_item(
         return dict(row)
 
 
+def update_inbox_item(item_id: int, title: str, body: str) -> dict[str, Any] | None:
+    """Update an existing unarchived Inbox item in place and mark it unread."""
+    now = utc_now()
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            UPDATE inbox_items
+            SET title = ?, body = ?, is_read = 0, created_at = ?
+            WHERE id = ? AND archived = 0
+            """,
+            (title, body, now, item_id),
+        )
+        if cur.rowcount == 0:
+            return None
+        row = conn.execute(f"{_ENRICHED_SELECT} WHERE i.id = ?", (item_id,)).fetchone()
+        return dict(row) if row else None
+
+
 def list_inbox_items(
     project_id: int | None = None,
     include_archived: bool = False,

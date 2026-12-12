@@ -61,7 +61,7 @@ async def test_worker_executes_in_progress_card_without_flickering(
 
 
 @pytest.mark.asyncio
-async def test_worker_exception_moves_card_to_on_deck_logs_and_clears_on_manual_retry(
+async def test_worker_exception_keeps_card_in_stage_with_backoff_and_clears_on_edit(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     now = utc_now()
@@ -75,10 +75,16 @@ async def test_worker_exception_moves_card_to_on_deck_logs_and_clears_on_manual_
         )
         card_id = cur.lastrowid
 
-    async def boom(job: dict[str, Any]) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(worker, "_now_monotonic", lambda: clock[0])
+
+    async def boom_after_in_progress(job: dict[str, Any]) -> None:
+        # Simulate execute_kanban_card transitioning ready -> in_progress before crashing
+        with get_conn() as conn:
+            conn.execute("UPDATE cards SET status = 'in_progress' WHERE id = ?", (job["card"]["id"],))
         raise RuntimeError("LLM connection refused")
 
-    monkeypatch.setattr(worker, "_run_job", boom)
+    monkeypatch.setattr(worker, "_run_job", boom_after_in_progress)
 
     events: list[dict[str, Any]] = []
 
@@ -89,56 +95,79 @@ async def test_worker_exception_moves_card_to_on_deck_logs_and_clears_on_manual_
     caplog.set_level(logging.INFO, logger="app")
     try:
         worked = await worker._run_worker_iteration()
+        # During the 30s backoff window, the card is skipped so it does not spin-loop
         worked_again = await worker._run_worker_iteration()
     finally:
         agent.unregister_listener(listener)
 
     assert worked is True
     assert worked_again is False
-    assert (card_id, "ready") in worker._failed_cards
+    assert (card_id, "ready") in worker._retry_state
+    assert worker._retry_state[(card_id, "ready")]["retry_count"] == 1
     assert worker._current_job is None
 
     with get_conn() as conn:
         row = conn.execute("SELECT status FROM cards WHERE id = ?", (card_id,)).fetchone()
         inbox = conn.execute("SELECT category, title, body FROM inbox_items WHERE card_id = ?", (card_id,)).fetchall()
-    assert row["status"] == "on_deck"
+    # Returned to 'ready' (not bumped to 'on_deck' and not stuck in 'in_progress')
+    assert row["status"] == "ready"
     assert len(inbox) == 1
     assert inbox[0]["category"] == "blocker"
+    assert "Kept in Ready" in inbox[0]["body"]
+    assert "attempt #1; retrying in 30s" in inbox[0]["body"]
     assert "LLM connection refused" in inbox[0]["body"]
+
+    q = worker.get_work_queue()
+    assert len(q["pending"]) == 1
+    assert q["pending"][0]["card_id"] == card_id
+    assert q["pending"][0]["retry_count"] == 1
+    assert q["pending"][0]["retry_in_seconds"] == 30
+    assert q["pending"][0]["retry_after"] is not None
 
     assert any(e["type"] == "error" and "LLM connection refused" in str(e["data"]) for e in events)
     assert any(e["type"] == "inbox_updated" for e in events)
     assert any("Worker job failed" in rec.message for rec in caplog.records)
 
-    # Manually moving the card back to 'ready' via API clears _failed_cards so it can run again
+    # Editing the card via API (even without changing status) clears backoff so it can run immediately
     client = TestClient(app)
-    resp = client.patch(f"/api/cards/{card_id}", json={"status": "ready"})
+    resp = client.patch(f"/api/cards/{card_id}", json={"description": "Clarified details"})
     assert resp.status_code == 200
-    assert (card_id, "ready") not in worker._failed_cards
+    assert (card_id, "ready") not in worker._retry_state
     next_job = await worker._next_job()
     assert next_job is not None
     assert next_job["card"]["id"] == card_id
 
 
 @pytest.mark.asyncio
-async def test_worker_silent_noop_stall_guard_prevents_spin_loop(
+async def test_triage_and_breakdown_failures_stay_in_column_instead_of_on_deck(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     now = utc_now()
     with get_conn() as conn:
-        cur = conn.execute(
+        triage_id = conn.execute(
             """
             INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at)
-            VALUES (1, 'Stalled triage task', '', 'triage', 1, ?, ?)
+            VALUES (1, 'Stalled triage task', '', 'triage', 2, ?, ?)
             """,
             (now, now),
-        )
-        card_id = cur.lastrowid
+        ).lastrowid
+        breakdown_id = conn.execute(
+            """
+            INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at)
+            VALUES (1, 'Failing breakdown task', '', 'breakdown', 1, ?, ?)
+            """,
+            (now, now),
+        ).lastrowid
 
-    async def silent_noop(job: dict[str, Any]) -> None:
-        return None
+    clock = [500.0]
+    monkeypatch.setattr(worker, "_now_monotonic", lambda: clock[0])
 
-    monkeypatch.setattr(worker, "_run_job", silent_noop)
+    async def fail_or_noop(job: dict[str, Any]) -> None:
+        if job["stage"] == "triage":
+            return None  # silent no-op stall
+        raise RuntimeError("Breakdown JSON parse error")
+
+    monkeypatch.setattr(worker, "_run_job", fail_or_noop)
 
     events: list[dict[str, Any]] = []
 
@@ -148,24 +177,194 @@ async def test_worker_silent_noop_stall_guard_prevents_spin_loop(
     agent.register_listener(listener)
     caplog.set_level(logging.WARNING, logger="app")
     try:
-        worked = await worker._run_worker_iteration()
-        worked_again = await worker._run_worker_iteration()
+        # 1st iteration runs higher-priority triage card (stalls)
+        assert await worker._run_worker_iteration() is True
+        # 2nd iteration skips cooling-down triage card and picks breakdown card (raises)
+        assert await worker._run_worker_iteration() is True
+        # 3rd iteration: both are cooling down -> idle (no spin-loop)
+        assert await worker._run_worker_iteration() is False
     finally:
         agent.unregister_listener(listener)
 
-    assert worked is True
-    assert worked_again is False
-    assert (card_id, "triage") in worker._failed_cards
-
     with get_conn() as conn:
-        row = conn.execute("SELECT status FROM cards WHERE id = ?", (card_id,)).fetchone()
-        inbox = conn.execute("SELECT category, body FROM inbox_items WHERE card_id = ?", (card_id,)).fetchall()
-    assert row["status"] == "on_deck"
-    assert len(inbox) == 1
-    assert inbox[0]["category"] == "blocker"
-    assert "without advancing" in inbox[0]["body"]
+        triage_status = conn.execute("SELECT status FROM cards WHERE id = ?", (triage_id,)).fetchone()["status"]
+        breakdown_status = conn.execute("SELECT status FROM cards WHERE id = ?", (breakdown_id,)).fetchone()["status"]
+        triage_inbox = conn.execute("SELECT category, body FROM inbox_items WHERE card_id = ?", (triage_id,)).fetchall()
+        breakdown_inbox = conn.execute("SELECT category, body FROM inbox_items WHERE card_id = ?", (breakdown_id,)).fetchall()
+
+    assert triage_status == "triage"
+    assert breakdown_status == "breakdown"
+    assert (triage_id, "triage") in worker._retry_state
+    assert (breakdown_id, "breakdown") in worker._retry_state
+    assert len(triage_inbox) == 1
+    assert "Kept in Triage" in triage_inbox[0]["body"]
+    assert "without advancing" in triage_inbox[0]["body"]
+    assert len(breakdown_inbox) == 1
+    assert "Kept in Breakdown" in breakdown_inbox[0]["body"]
+    assert "Breakdown JSON parse error" in breakdown_inbox[0]["body"]
     assert any(e["type"] == "error" and "without advancing" in str(e["data"]) for e in events)
     assert any("spin-loop" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_failed_card_requeues_to_end_of_own_priority_tier(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = utc_now()
+    with get_conn() as conn:
+        high_a = conn.execute(
+            "INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at) VALUES (1, 'High A', '', 'triage', 3, ?, ?)",
+            (now, now),
+        ).lastrowid
+        high_b = conn.execute(
+            "INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at) VALUES (1, 'High B', '', 'triage', 3, ?, ?)",
+            (now, now),
+        ).lastrowid
+        normal_c = conn.execute(
+            "INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at) VALUES (1, 'Normal C', '', 'triage', 0, ?, ?)",
+            (now, now),
+        ).lastrowid
+
+    clock = [100.0]
+    monkeypatch.setattr(worker, "_now_monotonic", lambda: clock[0])
+
+    ran: list[int] = []
+
+    async def run_job(job: dict[str, Any]) -> None:
+        cid = job["card"]["id"]
+        ran.append(cid)
+        if cid == high_a and ran.count(high_a) == 1:
+            raise RuntimeError("transient LLM timeout")
+        next_status = "breakdown" if job["stage"] == "triage" else "on_deck"
+        with get_conn() as conn:
+            conn.execute("UPDATE cards SET status = ? WHERE id = ?", (next_status, cid))
+
+    monkeypatch.setattr(worker, "_run_job", run_job)
+
+    # Iteration 1 (t=100): High A runs and fails -> cools down until t=130, moves to back of High tier
+    assert await worker._run_worker_iteration() is True
+    assert ran == [high_a]
+
+    # Queue now shows ready cards (High B, Normal C) ahead of cooling-down High A
+    q_during_cooldown = worker.get_work_queue()
+    assert [p["card_id"] for p in q_during_cooldown["pending"]] == [high_b, normal_c, high_a]
+
+    # Iteration 2 & 3 (t=105): High B runs triage -> breakdown -> on_deck while High A is cooling down
+    clock[0] = 105.0
+    assert await worker._run_worker_iteration() is True  # High B triage -> breakdown
+    assert await worker._run_worker_iteration() is True  # High B breakdown -> on_deck
+    assert ran == [high_a, high_b, high_b]
+
+    # Add a fresh High D, then advance clock past High A's 30s backoff (t=135)
+    with get_conn() as conn:
+        high_d = conn.execute(
+            "INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at) VALUES (1, 'High D', '', 'triage', 3, ?, ?)",
+            (now, now),
+        ).lastrowid
+
+    clock[0] = 135.0
+    # Once backoff expires: fresh High D runs BEFORE retried High A, and retried High A runs BEFORE Normal C!
+    q_after_cooldown = worker.get_work_queue()
+    assert [p["card_id"] for p in q_after_cooldown["pending"]] == [high_d, high_a, normal_c]
+
+    next_1 = await worker._next_job()
+    assert next_1 is not None and next_1["card"]["id"] == high_d
+    assert await worker._run_worker_iteration() is True  # High D triage -> breakdown
+    assert await worker._run_worker_iteration() is True  # High D breakdown -> on_deck
+
+    # Now High A (High priority, retried) runs ahead of Normal C
+    next_2 = await worker._next_job()
+    assert next_2 is not None and next_2["card"]["id"] == high_a
+    assert await worker._run_worker_iteration() is True  # High A succeeds and advances to breakdown
+    # Advancing clears High A's retry state so it starts fresh in breakdown
+    assert (high_a, "triage") not in worker._retry_state
+    assert (high_a, "breakdown") not in worker._retry_state
+
+
+@pytest.mark.asyncio
+async def test_exponential_backoff_caps_at_120s_and_deduplicates_inbox_blocker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = utc_now()
+    with get_conn() as conn:
+        card_id = conn.execute(
+            "INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at) VALUES (1, 'Flaky triage', '', 'triage', 0, ?, ?)",
+            (now, now),
+        ).lastrowid
+
+    clock = [1000.0]
+    monkeypatch.setattr(worker, "_now_monotonic", lambda: clock[0])
+
+    attempt_num = 0
+
+    async def always_fail(job: dict[str, Any]) -> None:
+        nonlocal attempt_num
+        attempt_num += 1
+        raise RuntimeError(f"LLM error #{attempt_num}")
+
+    monkeypatch.setattr(worker, "_run_job", always_fail)
+
+    expected_backoffs = [30.0, 60.0, 120.0, 120.0]
+    for idx, expected in enumerate(expected_backoffs, start=1):
+        assert await worker._run_worker_iteration() is True
+        state = worker._retry_state[(card_id, "triage")]
+        assert state["retry_count"] == idx
+        assert state["backoff_seconds"] == expected
+
+        # Just before backoff expires -> still skipped
+        clock[0] += expected - 1.0
+        assert await worker._next_job() is None
+
+        # Mark inbox item read to verify the next retry updates it in place and marks it unread again
+        with get_conn() as conn:
+            items = conn.execute("SELECT id, body, is_read FROM inbox_items WHERE card_id = ?", (card_id,)).fetchall()
+            assert len(items) == 1
+            assert f"attempt #{idx}; retrying in {int(expected)}s" in items[0]["body"]
+            assert f"LLM error #{idx}" in items[0]["body"]
+            assert items[0]["is_read"] == 0
+            conn.execute("UPDATE inbox_items SET is_read = 1 WHERE id = ?", (items[0]["id"],))
+
+        # Advance past backoff
+        clock[0] += 2.0
+
+    # If the user archives the blocker, the next failure creates a fresh Inbox item
+    with get_conn() as conn:
+        conn.execute("UPDATE inbox_items SET archived = 1 WHERE card_id = ?", (card_id,))
+
+    assert await worker._run_worker_iteration() is True
+    with get_conn() as conn:
+        all_items = conn.execute("SELECT id, archived, body FROM inbox_items WHERE card_id = ? ORDER BY id ASC", (card_id,)).fetchall()
+    assert len(all_items) == 2
+    assert all_items[0]["archived"] == 1
+    assert all_items[1]["archived"] == 0
+    assert "attempt #5; retrying in 120s" in all_items[1]["body"]
+
+
+@pytest.mark.asyncio
+async def test_manually_moved_card_not_requeued_on_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = utc_now()
+    with get_conn() as conn:
+        card_id = conn.execute(
+            "INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at) VALUES (1, 'Moved mid-run', '', 'triage', 1, ?, ?)",
+            (now, now),
+        ).lastrowid
+
+    async def move_then_fail(job: dict[str, Any]) -> None:
+        with get_conn() as conn:
+            conn.execute("UPDATE cards SET status = 'backlog' WHERE id = ?", (job["card"]["id"],))
+        raise RuntimeError("cancelled after move")
+
+    monkeypatch.setattr(worker, "_run_job", move_then_fail)
+
+    assert await worker._run_worker_iteration() is True
+    with get_conn() as conn:
+        status = conn.execute("SELECT status FROM cards WHERE id = ?", (card_id,)).fetchone()["status"]
+        inbox = conn.execute("SELECT id FROM inbox_items WHERE card_id = ?", (card_id,)).fetchall()
+    assert status == "backlog"
+    assert (card_id, "triage") not in worker._retry_state
+    assert len(inbox) == 0
 
 
 @pytest.mark.asyncio
@@ -202,7 +401,7 @@ async def test_agent_status_ref_counting_and_ws_initial_sync() -> None:
         agent.unregister_listener(listener)
 
 
-def test_card_mutations_emit_queue_updated_and_clear_failed_cards() -> None:
+def test_card_mutations_emit_queue_updated_and_clear_retry_state() -> None:
     events: list[dict[str, Any]] = []
 
     async def listener(ev: dict[str, Any]) -> None:
@@ -212,9 +411,17 @@ def test_card_mutations_emit_queue_updated_and_clear_failed_cards() -> None:
     client = TestClient(app)
     try:
         c = client.post("/api/projects/1/cards", json={"title": "Queued card", "status": "ready"}).json()
-        worker._failed_cards.add((c["id"], "ready"))
-        client.patch(f"/api/cards/{c['id']}", json={"status": "in_progress"})
-        assert (c["id"], "ready") not in worker._failed_cards
+        worker._retry_state[(c["id"], "ready")] = {
+            "retry_count": 1,
+            "retry_order": 1,
+            "retry_after_mono": worker._now_monotonic() + 30.0,
+            "retry_after": utc_now(),
+            "backoff_seconds": 30.0,
+            "last_error": "boom",
+            "inbox_item_id": None,
+        }
+        client.patch(f"/api/cards/{c['id']}", json={"title": "Edited title"})
+        assert (c["id"], "ready") not in worker._retry_state
         client.delete(f"/api/cards/{c['id']}")
     finally:
         agent.unregister_listener(listener)

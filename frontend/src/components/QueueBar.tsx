@@ -13,18 +13,37 @@ const stageColor: Record<string, string> = {
 
 export default function QueueBar({ refreshKey, onJumpToCard }: { refreshKey: number; onJumpToCard: (projectId: number, cardId: number) => void }) {
   const [q, setQ] = useState<WorkQueue | null>(null);
+  const [loadedAt, setLoadedAt] = useState<number>(() => Date.now());
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [open, setOpen] = useState(true);
 
   useEffect(() => {
     let alive = true;
-    const load = () => Promise.resolve(api.getQueue()).then((d) => alive && setQ(d)).catch(() => {});
+    const load = () =>
+      Promise.resolve(api.getQueue())
+        .then((d) => {
+          if (!alive) return;
+          const ts = Date.now();
+          setQ(d);
+          setLoadedAt(ts);
+          setNowMs(ts);
+        })
+        .catch(() => {});
     load();
     const t = setInterval(load, 5000);
     return () => { alive = false; clearInterval(t); };
   }, [refreshKey]);
 
+  const hasCoolingDown = Boolean(q?.pending.some((p) => (p.retry_in_seconds ?? 0) > 0));
+  useEffect(() => {
+    if (!hasCoolingDown) return;
+    const tick = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(tick);
+  }, [hasCoolingDown]);
+
   if (!q) return null;
   const total = q.pending.length + (q.current ? 1 : 0);
+  const elapsedSec = Math.floor(Math.max(0, nowMs - loadedAt) / 1000);
 
   return (
     <div className="queue-bar" data-testid="queue-bar">
@@ -47,13 +66,28 @@ export default function QueueBar({ refreshKey, onJumpToCard }: { refreshKey: num
           )}
           {q.pending.map((p) => {
             const prio = getPriorityMeta(p.priority);
+            const retryCount = p.retry_count ?? 0;
+            const remainingSec = Math.max(0, (p.retry_in_seconds ?? 0) - elapsedSec);
             return (
-              <div key={`${p.card_id}-${p.stage}`} className="queue-chip" onClick={() => onJumpToCard(p.project_id, p.card_id)}>
+              <div
+                key={`${p.card_id}-${p.stage}`}
+                className={`queue-chip${retryCount > 0 ? " retry" : ""}`}
+                title={p.last_error ?? undefined}
+                onClick={() => onJumpToCard(p.project_id, p.card_id)}
+              >
                 <div style={{ fontSize: 10, color: stageColor[p.stage], display: "flex", alignItems: "center", gap: 6 }}>
                   <span>{p.position}. {p.stage_label}</span>
                   {prio && (
                     <span className={`px-1.5 py-0.5 rounded border text-[9px] font-medium ${prio.badgeClass}`}>
                       {prio.label}
+                    </span>
+                  )}
+                  {retryCount > 0 && (
+                    <span
+                      className="queue-retry-badge"
+                      data-testid={`queue-retry-${p.card_id}`}
+                    >
+                      {remainingSec > 0 ? `retry #${retryCount} · ${remainingSec}s` : `retry #${retryCount}`}
                     </span>
                   )}
                 </div>

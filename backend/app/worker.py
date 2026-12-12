@@ -1,10 +1,13 @@
 """Single-file Kanban worker loop, work queue, and crash recovery."""
 import asyncio
+from datetime import datetime, timedelta, timezone
 import logging
+import math
+import time
 from typing import Any
 
 from .db import get_conn, get_unmet_blockers, utc_now
-from .inbox import create_inbox_item
+from .inbox import create_inbox_item, update_inbox_item
 from .planner import decompose_breakdown_card, run_triage_discovery
 
 logger = logging.getLogger(__name__)
@@ -12,14 +15,48 @@ logger = logging.getLogger(__name__)
 _STAGE_ORDER = [("triage", "Discovery & Planning"), ("breakdown", "Breakdown"), ("ready", "Execution"), ("in_progress", "In Progress")]
 _STAGE_LABELS = dict(_STAGE_ORDER)
 _QUEUED_STATUSES = tuple(_STAGE_LABELS.keys())
+_FAILURE_STAGE_TARGET = {
+    "triage": "triage",
+    "breakdown": "breakdown",
+    "ready": "ready",
+    "in_progress": "ready",
+}
+_STAGE_DISPLAY_NAMES = {
+    "triage": "Triage",
+    "breakdown": "Breakdown",
+    "ready": "Ready",
+    "in_progress": "In Progress",
+}
+
+RETRY_BACKOFF_BASE_SECONDS = 30.0
+RETRY_BACKOFF_MAX_SECONDS = 120.0
+
 _current_job: dict[str, Any] | None = None
-_failed_cards: set[tuple[int, str]] = set()  # skipped until cleared or restarted so one bad ticket cannot block the queue
+# In-memory retry tracking keyed by (card_id, status):
+# {retry_count, retry_order, retry_after_mono, retry_after, backoff_seconds, last_error, inbox_item_id}
+_retry_state: dict[tuple[int, str], dict[str, Any]] = {}
+_retry_seq: int = 0
+
+
+def _now_monotonic() -> float:
+    return time.monotonic()
+
+
+def _backoff_seconds(retry_count: int) -> float:
+    return min(RETRY_BACKOFF_MAX_SECONDS, RETRY_BACKOFF_BASE_SECONDS * (2 ** max(0, retry_count - 1)))
+
+
+def reset_retry_state() -> None:
+    """Clear all in-memory retry/backoff state (primarily for tests)."""
+    global _retry_seq
+    _retry_state.clear()
+    _retry_seq = 0
 
 
 def clear_failed_card(card_id: int) -> None:
-    """Clear any skip entries for a card so manual retries can run immediately."""
-    for entry in [e for e in _failed_cards if e[0] == card_id]:
-        _failed_cards.discard(entry)
+    """Clear any retry/backoff entries for a card so edits or manual retries run immediately."""
+    for entry in [e for e in _retry_state if e[0] == card_id]:
+        _retry_state.pop(entry, None)
 
 
 async def update_current_job_label(card_id: int, stage_label: str) -> None:
@@ -31,9 +68,10 @@ async def update_current_job_label(card_id: int, stage_label: str) -> None:
 
 
 def get_work_queue() -> dict[str, Any]:
-    """Single-file ticket queue: one active job, everything else waits in priority + FIFO order."""
+    """Single-file ticket queue: one active job, pending sorted by readiness, priority, retry order, and FIFO."""
     from .llm import get_queue_stats
-    pending: list[dict[str, Any]] = []
+    now_mono = _now_monotonic()
+    candidates: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     placeholders = ",".join("?" for _ in _QUEUED_STATUSES)
     with get_conn() as conn:
         rows = conn.execute(
@@ -44,25 +82,43 @@ def get_work_queue() -> dict[str, Any]:
             status = r["status"]
             if _current_job and _current_job["card_id"] == r["id"]:
                 continue
-            if (r["id"], status) in _failed_cards:
-                continue
             if get_unmet_blockers(conn, r["id"]):
                 continue
-            pending.append({
-                "card_id": r["id"],
-                "project_id": r["project_id"],
-                "title": r["title"],
-                "stage": status,
-                "stage_label": _STAGE_LABELS[status],
-                "priority": r["priority"],
-            })
+            retry = _retry_state.get((r["id"], status))
+            retry_count = retry["retry_count"] if retry else 0
+            retry_order = retry["retry_order"] if retry else 0
+            remaining = max(0.0, retry["retry_after_mono"] - now_mono) if retry else 0.0
+            is_cooling_down = remaining > 0.0
+            if is_cooling_down:
+                sort_key: tuple[Any, ...] = (1, retry["retry_after_mono"], -r["priority"], retry_order, r["id"])
+            else:
+                sort_key = (0, -r["priority"], retry_order, r["id"])
+            candidates.append((
+                sort_key,
+                {
+                    "card_id": r["id"],
+                    "project_id": r["project_id"],
+                    "title": r["title"],
+                    "stage": status,
+                    "stage_label": _STAGE_LABELS[status],
+                    "priority": r["priority"],
+                    "retry_count": retry_count,
+                    "retry_after": retry["retry_after"] if (retry and is_cooling_down) else None,
+                    "retry_in_seconds": math.ceil(remaining) if is_cooling_down else 0,
+                    "last_error": retry["last_error"] if retry else None,
+                },
+            ))
+    candidates.sort(key=lambda item: item[0])
+    pending = [item for _, item in candidates]
     for n, item in enumerate(pending, 1):
         item["position"] = n
     return {"current": _current_job, "pending": pending, "llm": get_queue_stats()}
 
 
 def _next_job_sync() -> dict[str, Any] | None:
+    now_mono = _now_monotonic()
     placeholders = ",".join("?" for _ in _QUEUED_STATUSES)
+    eligible: list[tuple[tuple[int, int, int], Any, str]] = []
     with get_conn() as conn:
         rows = conn.execute(
             f"SELECT * FROM cards WHERE status IN ({placeholders}) ORDER BY priority DESC, id ASC",
@@ -70,12 +126,18 @@ def _next_job_sync() -> dict[str, Any] | None:
         ).fetchall()
         for row in rows:
             status = row["status"]
-            if (row["id"], status) in _failed_cards:
-                continue
             if get_unmet_blockers(conn, row["id"]):
                 continue
-            return {"card": row, "stage": status, "stage_label": _STAGE_LABELS[status]}
-    return None
+            retry = _retry_state.get((row["id"], status))
+            if retry and retry["retry_after_mono"] > now_mono:
+                continue
+            retry_order = retry["retry_order"] if retry else 0
+            eligible.append(((-row["priority"], retry_order, row["id"]), row, status))
+    if not eligible:
+        return None
+    eligible.sort(key=lambda item: item[0])
+    _, row, status = eligible[0]
+    return {"card": row, "stage": status, "stage_label": _STAGE_LABELS[status]}
 
 
 async def _next_job() -> dict[str, Any] | None:
@@ -108,23 +170,63 @@ async def _run_job(job: dict[str, Any]) -> None:
 
 async def _fail_job_card(job_info: dict[str, Any], reason: str) -> None:
     from .agent import emit
+    global _retry_seq
+
     card_id = job_info["card_id"]
     stage = job_info["stage"]
-    _failed_cards.add((card_id, stage))
+    target_status = _FAILURE_STAGE_TARGET.get(stage, stage)
+    now = utc_now()
+
     with get_conn() as conn:
-        conn.execute(
-            "UPDATE cards SET status = 'on_deck', updated_at = ? WHERE id = ? AND status IN ('triage', 'breakdown', 'ready', 'in_progress')",
-            (utc_now(), card_id),
-        )
-    create_inbox_item(
-        job_info["project_id"],
-        card_id,
-        "blocker",
-        f"{job_info['stage_label']} failed: {job_info['title']}",
-        f"Moved back to On Deck. {reason}",
+        row = conn.execute("SELECT status FROM cards WHERE id = ?", (card_id,)).fetchone()
+        current_status = row["status"] if row else None
+        if current_status is None or current_status not in _QUEUED_STATUSES:
+            clear_failed_card(card_id)
+            return
+        if current_status != target_status:
+            conn.execute(
+                "UPDATE cards SET status = ?, updated_at = ? WHERE id = ?",
+                (target_status, now, card_id),
+            )
+
+    prev = _retry_state.get((card_id, target_status))
+    _retry_seq += 1
+    retry_count = (prev["retry_count"] if prev else 0) + 1
+    backoff = _backoff_seconds(retry_count)
+    retry_after_mono = _now_monotonic() + backoff
+    retry_after_iso = (datetime.now(timezone.utc) + timedelta(seconds=backoff)).isoformat()
+
+    stage_display = _STAGE_DISPLAY_NAMES.get(target_status, target_status)
+    inbox_title = f"{job_info['stage_label']} failed: {job_info['title']}"
+    inbox_body = (
+        f"Kept in {stage_display} and re-queued at the end of its priority tier "
+        f"(attempt #{retry_count}; retrying in {int(round(backoff))}s). {reason}"
     )
-    await emit({"type": "card_updated", "data": {"id": card_id, "status": "on_deck"}})
-    await emit({"type": "inbox_updated", "data": {"card_id": card_id}})
+
+    inbox_item: dict[str, Any] | None = None
+    if prev and prev.get("inbox_item_id"):
+        inbox_item = update_inbox_item(prev["inbox_item_id"], inbox_title, inbox_body)
+    if inbox_item is None:
+        inbox_item = create_inbox_item(
+            job_info["project_id"],
+            card_id,
+            "blocker",
+            inbox_title,
+            inbox_body,
+        )
+
+    _retry_state[(card_id, target_status)] = {
+        "retry_count": retry_count,
+        "retry_order": _retry_seq,
+        "retry_after_mono": retry_after_mono,
+        "retry_after": retry_after_iso,
+        "backoff_seconds": backoff,
+        "last_error": reason,
+        "inbox_item_id": inbox_item["id"],
+    }
+
+    await emit({"type": "card_updated", "data": {"id": card_id, "status": target_status}})
+    await emit({"type": "inbox_updated", "data": inbox_item})
 
 
 MAX_RUN_ATTEMPTS = 3
@@ -191,15 +293,20 @@ async def _run_worker_iteration() -> bool:
     try:
         await _run_job(job)
         after_status = await asyncio.to_thread(_get_card_status_sync, card["id"])
-        if after_status == job_info["stage"]:
+        stalled = (
+            after_status == job_info["stage"]
+            or (job_info["stage"] == "ready" and after_status == "in_progress")
+        )
+        if stalled:
             reason = (
                 f"Worker completed stage '{job_info['stage']}' without advancing card #{card['id']} "
                 f"(status remained '{after_status}')."
             )
-            logger.warning("%s Moving card to on_deck to prevent spin-loop.", reason)
+            logger.warning("%s Keeping card in queue with backoff to prevent spin-loop.", reason)
             await _fail_job_card(job_info, reason)
             await emit({"type": "error", "data": reason})
         else:
+            clear_failed_card(card["id"])
             logger.info(
                 "Completed worker job: card #%s (%s) %s -> %s",
                 job_info["card_id"],
