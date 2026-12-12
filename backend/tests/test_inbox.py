@@ -113,3 +113,37 @@ async def test_triage_breakdown_and_execution_emit_inbox_reports(monkeypatch: py
     inbox_final = client.get("/api/inbox").json()
     categories = {i["category"] for i in inbox_final}
     assert {"triage", "breakdown", "review", "epic"}.issubset(categories)
+
+
+def test_archive_read_and_unarchive_inbox_items() -> None:
+    client = TestClient(app)
+    r1 = client.post(
+        "/api/inbox",
+        json={"project_id": 1, "category": "report", "title": "Read item", "body": "Done"},
+    ).json()
+    r2 = client.post(
+        "/api/inbox",
+        json={"project_id": 1, "category": "report", "title": "Unread item", "body": "Pending"},
+    ).json()
+
+    # Mark only r1 as read
+    assert client.patch(f"/api/inbox/{r1['id']}", json={"is_read": True}).status_code == 200
+
+    # Archive all read items
+    res = client.post("/api/inbox/archive-read")
+    assert res.status_code == 200
+    assert res.json()["archived_read"] == 1
+
+    # Only r2 remains unarchived
+    active = client.get("/api/inbox").json()
+    assert [i["id"] for i in active] == [r2["id"]]
+
+    # Archived item is visible when include_archived=true
+    with_archived = client.get("/api/inbox?include_archived=true").json()
+    assert len(with_archived) == 2
+
+    # Unarchive r1
+    unarchived = client.patch(f"/api/inbox/{r1['id']}", json={"archived": False})
+    assert unarchived.status_code == 200
+    assert unarchived.json()["archived"] == 0
+    assert len(client.get("/api/inbox").json()) == 2

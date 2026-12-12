@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Archive, ArrowUpRight, CheckCheck, Eye, Inbox, Mail, Play, Trash2 } from "lucide-react";
+import { Archive, ArchiveRestore, ArrowUpRight, CheckCheck, Eye, Inbox, Mail, Play, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { InboxItem } from "../types";
 
@@ -29,11 +29,28 @@ function categoryAccent(category: string): string {
 }
 
 export function InboxTab({ items, onRefresh, onJumpToCard, onOpenReview }: Props) {
-  const [unreadOnly, setUnreadOnly] = useState(false);
+  const [filter, setFilter] = useState<"all" | "unread" | "archived">("all");
+  const [archivedItems, setArchivedItems] = useState<InboxItem[]>([]);
   const [selectedId, setSelectedId] = useState<number | null>(null);
 
+  const loadArchived = async () => {
+    const all = await api.listInbox(null, true);
+    setArchivedItems(all.filter((it) => Boolean(it.archived)));
+  };
+
+  useEffect(() => {
+    if (filter === "archived") {
+      loadArchived();
+    }
+  }, [filter, items]);
+
   const unreadCount = items.filter((it) => !it.is_read).length;
-  const visible = unreadOnly ? items.filter((it) => !it.is_read) : items;
+  const visible =
+    filter === "unread"
+      ? items.filter((it) => !it.is_read)
+      : filter === "archived"
+        ? archivedItems
+        : items;
 
   useEffect(() => {
     if (visible.length > 0 && !visible.some((v) => v.id === selectedId)) {
@@ -58,6 +75,11 @@ export function InboxTab({ items, onRefresh, onJumpToCard, onOpenReview }: Props
     onRefresh();
   };
 
+  const handleArchiveAllRead = async () => {
+    await api.archiveReadInbox();
+    onRefresh();
+  };
+
   const handlePromote = async (cardId: number) => {
     await api.promoteSubtasks(cardId);
     onRefresh();
@@ -73,8 +95,17 @@ export function InboxTab({ items, onRefresh, onJumpToCard, onOpenReview }: Props
     onRefresh();
   };
 
+  const handleUnarchive = async (item: InboxItem) => {
+    await api.updateInboxItem(item.id, { archived: false });
+    await loadArchived();
+    onRefresh();
+  };
+
   const handleDelete = async (item: InboxItem) => {
     await api.deleteInboxItem(item.id);
+    if (filter === "archived") {
+      await loadArchived();
+    }
     onRefresh();
   };
 
@@ -83,30 +114,43 @@ export function InboxTab({ items, onRefresh, onJumpToCard, onOpenReview }: Props
       {/* Left Master List */}
       <aside className="inbox-list-pane">
         <div style={{ padding: "10px 12px", borderBottom: "1px solid var(--border)", display: "flex", flexDirection: "column", gap: 8 }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
             <span style={{ fontSize: 12, fontWeight: 700, color: "var(--amber)", letterSpacing: "0.06em" }}>
               AGENT DISPATCHES ({visible.length})
             </span>
-            <button onClick={handleMarkAllRead} style={{ padding: "3px 8px", fontSize: 11 }} title="Mark all read">
-              <CheckCheck size={12} style={{ verticalAlign: "middle", marginRight: 4 }} />
-              Mark All Read
-            </button>
+            <div style={{ display: "flex", gap: 4 }}>
+              <button onClick={handleMarkAllRead} style={{ padding: "3px 8px", fontSize: 11 }} title="Mark all read">
+                <CheckCheck size={12} style={{ verticalAlign: "middle", marginRight: 4 }} />
+                Mark All Read
+              </button>
+              <button onClick={handleArchiveAllRead} style={{ padding: "3px 8px", fontSize: 11 }} title="Archive all read">
+                <Archive size={12} style={{ verticalAlign: "middle", marginRight: 4 }} />
+                Archive All Read
+              </button>
+            </div>
           </div>
 
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
             <button
-              className={!unreadOnly ? "accent-cyan" : ""}
-              onClick={() => setUnreadOnly(false)}
+              className={filter === "all" ? "accent-cyan" : ""}
+              onClick={() => setFilter("all")}
               style={{ padding: "3px 10px", fontSize: 11 }}
             >
               All ({items.length})
             </button>
             <button
-              className={unreadOnly ? "primary" : ""}
-              onClick={() => setUnreadOnly(true)}
+              className={filter === "unread" ? "primary" : ""}
+              onClick={() => setFilter("unread")}
               style={{ padding: "3px 10px", fontSize: 11 }}
             >
               Unread Only ({unreadCount})
+            </button>
+            <button
+              className={filter === "archived" ? "accent-cyan" : ""}
+              onClick={() => setFilter("archived")}
+              style={{ padding: "3px 10px", fontSize: 11 }}
+            >
+              Archived
             </button>
           </div>
         </div>
@@ -189,10 +233,17 @@ export function InboxTab({ items, onRefresh, onJumpToCard, onOpenReview }: Props
                     <Mail size={12} style={{ verticalAlign: "middle", marginRight: 4 }} />
                     {selected.is_read ? "Mark Unread" : "Mark Read"}
                   </button>
-                  <button onClick={() => handleArchive(selected)}>
-                    <Archive size={12} style={{ verticalAlign: "middle", marginRight: 4 }} />
-                    Archive
-                  </button>
+                  {selected.archived ? (
+                    <button onClick={() => handleUnarchive(selected)}>
+                      <ArchiveRestore size={12} style={{ verticalAlign: "middle", marginRight: 4 }} />
+                      Unarchive
+                    </button>
+                  ) : (
+                    <button onClick={() => handleArchive(selected)}>
+                      <Archive size={12} style={{ verticalAlign: "middle", marginRight: 4 }} />
+                      Archive
+                    </button>
+                  )}
                   <button onClick={() => handleDelete(selected)}>
                     <Trash2 size={12} />
                   </button>
