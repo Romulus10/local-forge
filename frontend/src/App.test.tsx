@@ -493,4 +493,44 @@ describe("Local Forge UI", () => {
     fireEvent.click(screen.getByLabelText("Dismiss error"));
     await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
   });
+
+  it("displays retry badge and backoff countdown on re-queued chips in QueueBar", async () => {
+    vi.mocked(api.getQueue).mockResolvedValueOnce({
+      current: null,
+      pending: [
+        {
+          card_id: 201,
+          project_id: 1,
+          title: "Retry triage task",
+          stage: "triage",
+          stage_label: "Discovery & Planning",
+          priority: 3,
+          position: 1,
+          retry_count: 2,
+          retry_after: "2026-12-12T15:00:00Z",
+          retry_in_seconds: 45,
+          last_error: "Error: LLM offline",
+        },
+        {
+          card_id: 202,
+          project_id: 1,
+          title: "Ready retry task",
+          stage: "breakdown",
+          stage_label: "Breakdown",
+          priority: 1,
+          position: 2,
+          retry_count: 1,
+          retry_after: null,
+          retry_in_seconds: 0,
+          last_error: "Error: timeout",
+        },
+      ],
+      llm: { queued: 0, in_flight: false },
+    });
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId("queue-retry-201")).toBeTruthy());
+    expect(screen.getByTestId("queue-retry-201").textContent).toBe("retry #2 · 45s");
+    expect(screen.getByTestId("queue-retry-202").textContent).toBe("retry #1");
+  });
 });

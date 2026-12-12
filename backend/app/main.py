@@ -257,8 +257,7 @@ async def update_card(card_id: int, body: CardUpdate) -> dict[str, Any]:
             conn,
             dict(conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()),
         )
-    if body.status is not None:
-        clear_failed_card(card_id)
+    clear_failed_card(card_id)
     await emit({"type": "card_updated", "data": card})
     await emit({"type": "queue_updated", "data": {}})
     return card

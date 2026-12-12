@@ -148,6 +148,13 @@ export interface QueueJob {
 
 export interface WorkQueue {
   current: QueueJob | null;
-  pending: (QueueJob & { position: number; priority: number })[];
+  pending: (QueueJob & {
+    position: number;
+    priority: number;
+    retry_count?: number;
+    retry_after?: string | null;
+    retry_in_seconds?: number;
+    last_error?: string | null;
+  })[];
   llm: { queued: number; in_flight: boolean };
 }

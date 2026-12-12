@@ -503,4 +503,4 @@ async def execute_kanban_card(card: Any) -> None:
         await emit({"type": "inbox_updated", "data": epic_item})
 
 
-from .worker import _current_job, _failed_cards, _next_job, _run_job, _run_worker_iteration, _STAGE_ORDER, clear_failed_card, get_work_queue, kanban_worker_loop, recover_interrupted_work  # noqa: E402,F401
+from .worker import _current_job, _next_job, _retry_state, _run_job, _run_worker_iteration, _STAGE_ORDER, clear_failed_card, get_work_queue, kanban_worker_loop, recover_interrupted_work, reset_retry_state  # noqa: E402,F401
