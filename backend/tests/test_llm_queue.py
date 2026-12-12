@@ -18,8 +18,20 @@ async def test_priority_queue_orders_high_before_low(monkeypatch: pytest.MonkeyP
         def raise_for_status(self) -> None:
             pass
 
-        def json(self) -> dict:
-            return {"choices": [{"message": {"content": self._label}}]}
+        async def aiter_lines(self):
+            import json as _json
+            yield f"data: {_json.dumps({'choices': [{'delta': {'content': self._label}}]})}"
+            yield "data: [DONE]"
+
+    class FakeStreamCtx:
+        def __init__(self, resp):
+            self._resp = resp
+
+        async def __aenter__(self):
+            return self._resp
+
+        async def __aexit__(self, *args):
+            pass
 
     class FakeClient:
         def __init__(self, *args, **kwargs) -> None:
@@ -31,11 +43,10 @@ async def test_priority_queue_orders_high_before_low(monkeypatch: pytest.MonkeyP
         async def __aexit__(self, *args):
             pass
 
-        async def post(self, url: str, json: dict):
+        def stream(self, method: str, url: str, json: dict):
             label = json["messages"][0]["content"]
             order.append(label)
-            await asyncio.sleep(0.01)
-            return FakeResp(label)
+            return FakeStreamCtx(FakeResp(label))
 
     monkeypatch.setattr(llm.httpx, "AsyncClient", FakeClient)
 
@@ -170,18 +181,31 @@ async def test_chat_completion_waits_and_retries_on_connect_error_and_503(
                 raise nxt
             return nxt
 
-        async def post(self, url: str, json: dict):
+        def stream(self, method: str, url: str, json: dict):
             nonlocal post_calls
             post_calls += 1
             req = httpx.Request("POST", url)
-            if post_calls == 1:
-                # Simulate llama-cpp reloading mid-request (HTTP 503)
-                return httpx.Response(503, request=req, json={"error": {"message": "Loading model"}})
-            return httpx.Response(
-                200,
-                request=req,
-                json={"choices": [{"message": {"content": "hello after warmup"}}]},
-            )
+            call_num = post_calls
+
+            class _StreamResp:
+                def raise_for_status(self) -> None:
+                    if call_num == 1:
+                        resp = httpx.Response(503, request=req, json={"error": {"message": "Loading model"}})
+                        resp.raise_for_status()
+
+                async def aiter_lines(self):
+                    import json as _json
+                    yield f"data: {_json.dumps({'choices': [{'delta': {'content': 'hello after warmup'}}]})}"
+                    yield "data: [DONE]"
+
+            class _StreamCtx:
+                async def __aenter__(self):
+                    return _StreamResp()
+
+                async def __aexit__(self, *args):
+                    pass
+
+            return _StreamCtx()
 
     monkeypatch.setattr(llm.httpx, "AsyncClient", FakeClient)
 
@@ -209,11 +233,27 @@ async def test_chat_completion_fails_fast_on_real_http_error(monkeypatch: pytest
         async def __aexit__(self, *args):
             pass
 
-        async def post(self, url: str, json: dict):
+        def stream(self, method: str, url: str, json: dict):
             nonlocal post_calls
             post_calls += 1
             req = httpx.Request("POST", url)
-            return httpx.Response(500, request=req, text="Internal Server Error")
+
+            class _StreamResp:
+                def raise_for_status(self) -> None:
+                    httpx.Response(500, request=req, text="Internal Server Error").raise_for_status()
+
+                async def aiter_lines(self):
+                    if False:
+                        yield ""
+
+            class _StreamCtx:
+                async def __aenter__(self):
+                    return _StreamResp()
+
+                async def __aexit__(self, *args):
+                    pass
+
+            return _StreamCtx()
 
     monkeypatch.setattr(llm.httpx, "AsyncClient", FakeClient)
 
