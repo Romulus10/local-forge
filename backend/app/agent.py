@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import re
 from pathlib import Path
 from typing import Any, Callable, Coroutine
@@ -13,9 +14,23 @@ from .memory import add_memory, extract_existing_paths, record_skill_outcome, re
 from .planner import decompose_breakdown_card, run_triage_discovery
 from .tools import TOOL_DEFINITIONS, execute_tool
 
+logger = logging.getLogger(__name__)
+
 EventCallback = Callable[[dict[str, Any]], Coroutine[Any, Any, None]]
 _listeners: set[EventCallback] = set()
 _kanban_running = False
+_active_agent_ops = 0
+_active_agent_meta: dict[str, Any] = {"project_id": None, "card_id": None}
+
+
+def configure_logging() -> None:
+    """Ensure app.* loggers emit INFO+ logs when running under Uvicorn/Docker."""
+    app_logger = logging.getLogger("app")
+    app_logger.setLevel(logging.INFO)
+    if not logging.getLogger().handlers and not app_logger.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(levelname)s [%(name)s] %(message)s"))
+        app_logger.addHandler(handler)
 
 
 def register_listener(cb: EventCallback) -> None:
@@ -32,6 +47,45 @@ async def emit(event: dict[str, Any]) -> None:
             await cb(event)
         except Exception:
             pass
+
+
+def get_agent_status() -> dict[str, Any]:
+    """Return the current aggregated agent busy status for newly connected clients."""
+    busy = _active_agent_ops > 0
+    return {
+        "busy": busy,
+        "project_id": _active_agent_meta["project_id"] if busy else None,
+        "card_id": _active_agent_meta["card_id"] if busy else None,
+    }
+
+
+async def acquire_agent_busy(project_id: int | None = None, card_id: int | None = None) -> None:
+    """Increment active agent work counter and emit busy=True on 0 -> 1 transition."""
+    global _active_agent_ops
+    was_busy = _active_agent_ops > 0
+    _active_agent_ops += 1
+    _active_agent_meta["project_id"] = project_id
+    _active_agent_meta["card_id"] = card_id
+    if not was_busy:
+        await emit({"type": "agent_status", "data": {"busy": True, "project_id": project_id, "card_id": card_id}})
+
+
+async def release_agent_busy(project_id: int | None = None, card_id: int | None = None) -> None:
+    """Decrement active agent work counter and emit busy=False only when all work finishes."""
+    global _active_agent_ops
+    _active_agent_ops = max(0, _active_agent_ops - 1)
+    if _active_agent_ops == 0:
+        _active_agent_meta["project_id"] = None
+        _active_agent_meta["card_id"] = None
+        await emit({"type": "agent_status", "data": {"busy": False, "project_id": project_id, "card_id": card_id}})
+
+
+def reset_agent_busy_state() -> None:
+    """Reset in-memory busy tracking (primarily for test isolation)."""
+    global _active_agent_ops
+    _active_agent_ops = 0
+    _active_agent_meta["project_id"] = None
+    _active_agent_meta["card_id"] = None
 
 
 def _save_message(
@@ -149,7 +203,7 @@ async def run_agent_turn(
     final_reply = ""
     transcript_parts = [f"User: {user_text}"]
 
-    await emit({"type": "agent_status", "data": {"busy": True, "project_id": project_id, "card_id": card_id}})
+    await acquire_agent_busy(project_id, card_id)
 
     prio = Priority.HIGH if card_id is None else Priority.NORMAL
     max_steps = 8 if card_id is not None else settings.max_agent_steps
@@ -222,7 +276,7 @@ async def run_agent_turn(
             msg = _save_message(project_id, card_id, "assistant", final_reply)
             await emit({"type": "message", "data": msg})
     finally:
-        await emit({"type": "agent_status", "data": {"busy": False, "project_id": project_id, "card_id": card_id}})
+        await release_agent_busy(project_id, card_id)
 
     return "\n".join(transcript_parts)
 
@@ -249,7 +303,12 @@ async def execute_kanban_card(card: Any) -> None:
     now = utc_now()
     with get_conn() as conn:
         current = conn.execute("SELECT status FROM cards WHERE id = ?", (card_id,)).fetchone()
-        if not current or current["status"] != "ready":
+        if not current or current["status"] not in ("ready", "in_progress"):
+            logger.warning(
+                "Skipping execution for card #%s: status is %r (expected 'ready' or 'in_progress')",
+                card_id,
+                current["status"] if current else None,
+            )
             return
         conn.execute(
             "UPDATE cards SET status = 'in_progress', run_attempts = run_attempts + 1, updated_at = ? WHERE id = ?",
@@ -444,4 +503,4 @@ async def execute_kanban_card(card: Any) -> None:
         await emit({"type": "inbox_updated", "data": epic_item})
 
 
-from .worker import _current_job, _failed_cards, _next_job, _run_job, _STAGE_ORDER, get_work_queue, kanban_worker_loop, recover_interrupted_work  # noqa: E402,F401
+from .worker import _current_job, _failed_cards, _next_job, _run_job, _run_worker_iteration, _STAGE_ORDER, clear_failed_card, get_work_queue, kanban_worker_loop, recover_interrupted_work  # noqa: E402,F401

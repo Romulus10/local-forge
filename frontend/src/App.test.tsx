@@ -468,4 +468,29 @@ describe("Local Forge UI", () => {
       })
     );
   });
+
+  it("displays and dismisses worker error banner from WebSocket error events", async () => {
+    const sockets: Array<{ close: ReturnType<typeof vi.fn>; onmessage: ((ev: { data: string }) => void) | null }> = [];
+    (globalThis as unknown as { WebSocket: unknown }).WebSocket = vi.fn(() => {
+      const ws = { close: vi.fn(), onmessage: null as ((ev: { data: string }) => void) | null };
+      sockets.push(ws);
+      return ws;
+    });
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("CODEBASE MIND MAP")).toBeTruthy());
+    expect(sockets.length).toBeGreaterThan(0);
+
+    const activeWs = sockets[sockets.length - 1];
+    expect(activeWs.onmessage).toBeTypeOf("function");
+
+    activeWs.onmessage?.({
+      data: JSON.stringify({ type: "error", data: "Card #101 (Execution) failed: LLM offline" }),
+    });
+
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("Card #101 (Execution) failed: LLM offline"));
+
+    fireEvent.click(screen.getByLabelText("Dismiss error"));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  });
 });

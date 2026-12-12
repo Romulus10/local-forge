@@ -3,7 +3,7 @@ import CommsPanel from "./components/CommsPanel";
 import KanbanBoard, { IN_FLIGHT_STATUSES } from "./components/KanbanBoard";
 import LearningTab from "./components/LearningTab";
 import QueueBar from "./components/QueueBar";
-import { Bot, Brain, ChevronLeft, ChevronRight, Eye, FolderGit2, GitBranch, Inbox, Kanban, MessageSquare, Network, Plus, Send, Sparkles, Trash2 } from "lucide-react";
+import { AlertTriangle, Bot, Brain, ChevronLeft, ChevronRight, Eye, FolderGit2, GitBranch, Inbox, Kanban, MessageSquare, Network, Plus, Send, Sparkles, Trash2, X } from "lucide-react";
 import { api } from "./api";
 import { GitSettingsModal } from "./components/GitSettingsModal";
 import { InboxTab } from "./components/InboxTab";
@@ -43,6 +43,7 @@ export default function App() {
     model: "qwen3.5-9b-q3_k_m",
   });
   const [busy, setBusy] = useState(false);
+  const [workerError, setWorkerError] = useState<string | null>(null);
   const [chatInput, setChatInput] = useState("");
   const [newCardTitle, setNewCardTitle] = useState("");
   const [newCardDesc, setNewCardDesc] = useState("");
@@ -123,6 +124,9 @@ export default function App() {
         const b = Boolean(event.data?.busy);
         setBusy(b);
         if (!b) setStreamingContent("");
+      } else if (event.type === "error") {
+        const msg = typeof event.data === "string" ? event.data : JSON.stringify(event.data ?? "Unknown worker error");
+        setWorkerError(msg);
       }
     };
     return () => ws.close();
@@ -445,6 +449,33 @@ export default function App() {
         </header>
 
         <QueueBar refreshKey={queueKey} onJumpToCard={(pid, cid) => { const pr = projects.find((x) => x.id === pid); if (pr) setActiveProject(pr); setSelectedCardId(cid); selectProjectTab("workspace", "kanban"); }} />
+
+        {workerError && (
+          <div
+            role="alert"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              padding: "8px 14px",
+              fontSize: 12,
+              color: "var(--red)",
+              background: "rgba(255, 107, 107, 0.12)",
+              borderBottom: "1px solid rgba(255, 107, 107, 0.35)",
+            }}
+          >
+            <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+            <span style={{ flex: 1, wordBreak: "break-word" }}>{workerError}</span>
+            <button
+              type="button"
+              aria-label="Dismiss error"
+              onClick={() => setWorkerError(null)}
+              style={{ padding: "2px 6px", display: "inline-flex", alignItems: "center", color: "var(--red)", borderColor: "rgba(255, 107, 107, 0.4)" }}
+            >
+              <X size={13} />
+            </button>
+          </div>
+        )}
 
         {/* Mobile Projects View */}
         {mobileTab === "projects" && (

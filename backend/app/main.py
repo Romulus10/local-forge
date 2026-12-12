@@ -9,7 +9,17 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-from .agent import get_work_queue, emit, kanban_worker_loop, register_listener, run_agent_turn, unregister_listener
+from .agent import (
+    clear_failed_card,
+    configure_logging,
+    emit,
+    get_agent_status,
+    get_work_queue,
+    kanban_worker_loop,
+    register_listener,
+    run_agent_turn,
+    unregister_listener,
+)
 from .config import settings
 from .db import (
     add_card_dependency,
@@ -46,6 +56,7 @@ VALID_CARD_STATUSES = {
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    configure_logging()
     await asyncio.to_thread(init_db)
     worker_task = asyncio.create_task(kanban_worker_loop())
     try:
@@ -205,6 +216,7 @@ async def create_card(project_id: int, body: CardCreate) -> dict[str, Any]:
         )
         card = dict(conn.execute("SELECT * FROM cards WHERE id = ?", (cur.lastrowid,)).fetchone())
     await emit({"type": "card_updated", "data": card})
+    await emit({"type": "queue_updated", "data": {}})
     return card
 
 
@@ -245,7 +257,10 @@ async def update_card(card_id: int, body: CardUpdate) -> dict[str, Any]:
             conn,
             dict(conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()),
         )
+    if body.status is not None:
+        clear_failed_card(card_id)
     await emit({"type": "card_updated", "data": card})
+    await emit({"type": "queue_updated", "data": {}})
     return card
 
 
@@ -256,12 +271,22 @@ async def promote_subtasks(card_id: int) -> dict[str, Any]:
         parent = conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()
         if not parent:
             raise HTTPException(status_code=404, detail="Card not found")
+        to_promote = [
+            r["id"]
+            for r in conn.execute(
+                "SELECT id FROM cards WHERE parent_card_id = ? AND status = 'on_deck'",
+                (card_id,),
+            ).fetchall()
+        ]
         cur = conn.execute(
             "UPDATE cards SET status = 'ready', updated_at = ? WHERE parent_card_id = ? AND status = 'on_deck'",
             (now, card_id),
         )
         promoted = cur.rowcount
+    for sub_id in to_promote:
+        clear_failed_card(sub_id)
     await emit({"type": "card_updated", "data": {"id": card_id, "promoted": promoted}})
+    await emit({"type": "queue_updated", "data": {}})
     return {"ok": True, "promoted": promoted}
 
 
@@ -297,7 +322,7 @@ async def delete_dependency(card_id: int, blocker_id: int) -> dict[str, Any]:
 
 
 @app.delete("/api/cards/{card_id}")
-def delete_card(card_id: int) -> dict[str, bool]:
+async def delete_card(card_id: int) -> dict[str, bool]:
     with get_conn() as conn:
         row = conn.execute("SELECT project_id, worktree_path FROM cards WHERE id = ?", (card_id,)).fetchone()
         if row and row["worktree_path"]:
@@ -310,6 +335,9 @@ def delete_card(card_id: int) -> dict[str, bool]:
                     capture_output=True,
                 )
         conn.execute("DELETE FROM cards WHERE id = ?", (card_id,))
+    clear_failed_card(card_id)
+    await emit({"type": "card_updated", "data": {"id": card_id, "deleted": True}})
+    await emit({"type": "queue_updated", "data": {}})
     return {"ok": True}
 
 
@@ -327,6 +355,7 @@ async def plan_and_decompose(project_id: int, body: CardCreate) -> dict[str, Any
         )
         parent = dict(conn.execute("SELECT * FROM cards WHERE id = ?", (cur.lastrowid,)).fetchone())
     await emit({"type": "card_updated", "data": parent})
+    await emit({"type": "queue_updated", "data": {}})
     return parent
 
 
@@ -437,6 +466,7 @@ async def ship_card(card_id: int, body: ShipCardRequest) -> dict[str, Any]:
 
     await emit({"type": "card_updated", "data": {"id": card_id, "status": "done"}})
     await emit({"type": "inbox_updated", "data": {"card_id": card_id}})
+    await emit({"type": "queue_updated", "data": {}})
     return res
 
 
@@ -496,6 +526,7 @@ async def submit_card_review(card_id: int, body: ReviewSubmitRequest) -> dict[st
                     )
 
     await emit({"type": "card_updated", "data": {"id": card_id}})
+    await emit({"type": "queue_updated", "data": {}})
     # Learn from reviewer feedback (deterministic, anchored to the file)
     try:
         from .memory import add_memory
@@ -665,7 +696,10 @@ async def websocket_endpoint(ws: WebSocket) -> None:
 
     register_listener(send_event)
     try:
+        await ws.send_json({"type": "agent_status", "data": get_agent_status()})
         while True:
             await ws.receive_text()
     except WebSocketDisconnect:
+        pass
+    finally:
         unregister_listener(send_event)
