@@ -39,7 +39,14 @@ from .git_ops import (
     ship_card_worktree,
 )
 from .inbox import create_inbox_item, get_inbox_item, list_inbox_items
-from .llm import chat_completion, llm_health
+from .llm import (
+    LLMNotReadyError,
+    Priority,
+    chat_completion,
+    get_llm_status,
+    llm_health_monitor_loop,
+    probe_llm_status,
+)
 from .tools import _resolve_safe
 
 VALID_CARD_STATUSES = {
@@ -58,15 +65,18 @@ VALID_CARD_STATUSES = {
 async def lifespan(_: FastAPI):
     configure_logging()
     await asyncio.to_thread(init_db)
+    health_task = asyncio.create_task(llm_health_monitor_loop())
     worker_task = asyncio.create_task(kanban_worker_loop())
     try:
         yield
     finally:
+        health_task.cancel()
         worker_task.cancel()
-        try:
-            await worker_task
-        except asyncio.CancelledError:
-            pass
+        for task in (health_task, worker_task):
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
 
 app = FastAPI(title="Local Forge API", lifespan=lifespan)
@@ -140,7 +150,13 @@ class GitSettingsRequest(BaseModel):
 
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
-    return {"status": "ok", "llm_connected": await llm_health(), "model": settings.llm_model}
+    state = await probe_llm_status()
+    return {
+        "status": "ok",
+        "llm_connected": state == "ready",
+        "llm_state": state,
+        "model": settings.llm_model,
+    }
 
 
 @app.get("/api/projects")
@@ -600,7 +616,21 @@ async def annotate_mindmap_node(project_id: int, body: MindMapAnnotateRequest) -
         f"Symbols: {', '.join(body.symbols) or 'none'}\n"
         f"Snippet:\n{snippet}"
     )
-    resp = await chat_completion([{"role": "user", "content": prompt}], temperature=0.2, max_tokens=180)
+    try:
+        resp = await chat_completion(
+            [{"role": "user", "content": prompt}],
+            temperature=0.2,
+            max_tokens=180,
+            priority=Priority.HIGH,
+            wait_timeout=settings.llm_sync_wait_timeout,
+        )
+    except LLMNotReadyError as exc:
+        state = get_llm_status()["state"]
+        state_desc = "loading the model" if state == "loading" else "starting up"
+        raise HTTPException(
+            status_code=503,
+            detail=f"LLM is still {state_desc}; please try again shortly.",
+        ) from exc
     summary = resp["choices"][0]["message"]["content"] or "No summary generated."
     return {"summary": summary.strip()}
 
@@ -696,6 +726,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
     register_listener(send_event)
     try:
         await ws.send_json({"type": "agent_status", "data": get_agent_status()})
+        await ws.send_json({"type": "llm_status", "data": get_llm_status()})
         while True:
             await ws.receive_text()
     except WebSocketDisconnect:

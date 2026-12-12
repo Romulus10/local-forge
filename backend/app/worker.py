@@ -266,7 +266,11 @@ def recover_interrupted_work() -> list[dict[str, Any]]:
 async def _run_worker_iteration() -> bool:
     """Pick and run at most one queued job. Returns True if a job was picked up."""
     from .agent import acquire_agent_busy, emit, release_agent_busy
+    from .llm import is_llm_ready
     global _current_job
+
+    if not is_llm_ready():
+        return False
 
     job = await _next_job()
     if not job:
@@ -334,6 +338,7 @@ async def _run_worker_iteration() -> bool:
 async def kanban_worker_loop() -> None:
     """Process exactly ONE ticket at a time, in queue order (triage -> breakdown -> ready)."""
     from .agent import emit
+    from .llm import get_llm_status, is_llm_ready, wait_for_llm_ready
     _kanban_running = True
     # Yield so FastAPI/Uvicorn finishes lifespan startup and binds its HTTP socket immediately.
     await asyncio.sleep(0.5)
@@ -344,7 +349,20 @@ async def kanban_worker_loop() -> None:
     except Exception as exc:
         logger.exception("Startup recovery failed")
         await emit({"type": "error", "data": f"recovery failed: {exc}"})
+    waiting_logged = False
     while _kanban_running:
+        if not is_llm_ready():
+            if not waiting_logged:
+                logger.info(
+                    "LLM is %s; holding Kanban worker until LLM is ready.",
+                    get_llm_status()["state"],
+                )
+                waiting_logged = True
+            await wait_for_llm_ready()
+            logger.info("LLM is ready; resuming Kanban worker.")
+            waiting_logged = False
+            continue
+
         worked = False
         try:
             worked = await _run_worker_iteration()

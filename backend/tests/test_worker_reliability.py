@@ -428,3 +428,110 @@ def test_card_mutations_emit_queue_updated_and_clear_retry_state() -> None:
 
     queue_events = [e for e in events if e["type"] == "queue_updated"]
     assert len(queue_events) >= 3
+
+
+@pytest.mark.asyncio
+async def test_worker_holds_queued_cards_until_llm_ready_without_failures_or_blockers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app import llm
+
+    now = utc_now()
+    with get_conn() as conn:
+        triage_id = conn.execute(
+            "INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at) VALUES (1, 'Queued triage', '', 'triage', 2, ?, ?)",
+            (now, now),
+        ).lastrowid
+        ready_id = conn.execute(
+            "INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at) VALUES (1, 'Queued execution', '', 'ready', 1, ?, ?)",
+            (now, now),
+        ).lastrowid
+
+    llm.reset_llm_state("starting")
+
+    ran: list[int] = []
+
+    async def fake_run_job(job: dict[str, Any]) -> None:
+        cid = job["card"]["id"]
+        ran.append(cid)
+        next_status = "breakdown" if job["stage"] == "triage" else "reviewing"
+        with get_conn() as conn:
+            conn.execute("UPDATE cards SET status = ? WHERE id = ?", (next_status, cid))
+
+    monkeypatch.setattr(worker, "_run_job", fake_run_job)
+
+    events: list[dict[str, Any]] = []
+
+    async def listener(ev: dict[str, Any]) -> None:
+        events.append(ev)
+
+    agent.register_listener(listener)
+    try:
+        # While LLM is starting or loading, worker holds cards with zero failures/retries/blockers
+        assert await worker._run_worker_iteration() is False
+        await llm._set_llm_state("loading")
+        assert await worker._run_worker_iteration() is False
+
+        assert ran == []
+        assert worker._retry_state == {}
+        assert worker._current_job is None
+
+        with get_conn() as conn:
+            t_row = conn.execute("SELECT status, run_attempts FROM cards WHERE id = ?", (triage_id,)).fetchone()
+            r_row = conn.execute("SELECT status, run_attempts FROM cards WHERE id = ?", (ready_id,)).fetchone()
+            inbox = conn.execute("SELECT id FROM inbox_items").fetchall()
+        assert t_row["status"] == "triage" and t_row["run_attempts"] == 0
+        assert r_row["status"] == "ready" and r_row["run_attempts"] == 0
+        assert inbox == []
+        assert not any(e["type"] == "error" for e in events)
+
+        q = worker.get_work_queue()
+        assert q["llm"]["state"] == "loading"
+        assert q["llm"]["connected"] is False
+        assert [p["card_id"] for p in q["pending"]] == [triage_id, ready_id]
+        assert all(p["retry_count"] == 0 for p in q["pending"])
+
+        # Once LLM becomes ready, the worker immediately runs queued cards
+        await llm._set_llm_state("ready")
+        assert await worker._run_worker_iteration() is True
+        assert ran == [triage_id]
+    finally:
+        agent.unregister_listener(listener)
+
+
+def test_health_and_ws_initial_sync_report_llm_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+    from app import llm
+
+    llm.reset_llm_state("loading")
+
+    class LoadingClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def get(self, url: str):
+            return httpx.Response(503, json={"error": {"message": "Loading model"}})
+
+    monkeypatch.setattr(llm.httpx, "AsyncClient", LoadingClient)
+
+    client = TestClient(app)
+    health_resp = client.get("/api/health")
+    assert health_resp.status_code == 200
+    body = health_resp.json()
+    assert body["status"] == "ok"
+    assert body["llm_connected"] is False
+    assert body["llm_state"] == "loading"
+
+    with client.websocket_connect("/ws") as ws:
+        first = ws.receive_json()
+        second = ws.receive_json()
+        assert first["type"] == "agent_status"
+        assert second["type"] == "llm_status"
+        assert second["data"]["state"] == "loading"
+        assert second["data"]["connected"] is False

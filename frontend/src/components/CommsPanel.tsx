@@ -1,6 +1,6 @@
 import { RefObject } from "react";
 import { ChevronLeft, ChevronRight, Send } from "lucide-react";
-import { Message, Project } from "../types";
+import { LLMStatus, Message, Project } from "../types";
 
 interface Props {
   activeProject: Project | null;
@@ -12,6 +12,7 @@ interface Props {
   onChatInputChange: (v: string) => void;
   onSendChat: () => void;
   busy: boolean;
+  llmStatus?: LLMStatus;
   chatCollapsed: boolean;
   onToggleCollapse: () => void;
   chatEndRef: RefObject<HTMLDivElement>;
@@ -27,10 +28,13 @@ export default function CommsPanel({
   onChatInputChange,
   onSendChat,
   busy,
+  llmStatus,
   chatCollapsed,
   onToggleCollapse,
   chatEndRef,
 }: Props) {
+  const waitingForLlm = Boolean(llmStatus && !llmStatus.connected);
+
   return (
     <section className={`chat-pane${chatCollapsed ? " collapsed" : ""}`}>
       <div className="chat-head" style={{ padding: "8px 12px", borderBottom: "1px solid var(--border)", fontSize: 12, display: "flex", justifyContent: "space-between", alignItems: "center", background: "var(--panel)" }}>
@@ -67,6 +71,27 @@ export default function CommsPanel({
             {m.content}
           </div>
         ))}
+        {busy && !streamingContent && waitingForLlm && (
+          <div
+            data-testid="comms-waiting-llm"
+            style={{
+              alignSelf: "flex-start",
+              maxWidth: "88%",
+              padding: "8px 10px",
+              borderRadius: 4,
+              fontSize: 12,
+              whiteSpace: "pre-wrap",
+              background: "#131720",
+              border: "1px solid var(--amber)",
+              color: "var(--amber)",
+            }}
+          >
+            <div style={{ fontSize: 10, marginBottom: 3 }}>assistant · waiting for LLM</div>
+            {llmStatus?.state === "loading"
+              ? "Model is still loading — your message is queued and will run automatically once ready."
+              : "LLM container is starting — your message is queued and will run automatically once ready."}
+          </div>
+        )}
         {streamingContent && (
           <div
             style={{
@@ -92,7 +117,7 @@ export default function CommsPanel({
           value={chatInput}
           onChange={(e) => onChatInputChange(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && onSendChat()}
-          placeholder="Message the agent (HIGH priority)..."
+          placeholder={waitingForLlm ? "Message the agent (queues until LLM is ready)..." : "Message the agent (HIGH priority)..."}
           style={{ flex: 1 }}
         />
         <button className="primary" onClick={onSendChat} disabled={busy}>

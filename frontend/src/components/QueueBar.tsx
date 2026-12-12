@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { ChevronDown, ChevronUp, Cpu } from "lucide-react";
 import { api } from "../api";
-import { WorkQueue } from "../types";
+import { LLMState, LLMStatus, WorkQueue } from "../types";
 import { getPriorityMeta } from "../priority";
 
 const stageColor: Record<string, string> = {
@@ -11,7 +11,15 @@ const stageColor: Record<string, string> = {
   in_progress: "var(--green)",
 };
 
-export default function QueueBar({ refreshKey, onJumpToCard }: { refreshKey: number; onJumpToCard: (projectId: number, cardId: number) => void }) {
+export default function QueueBar({
+  refreshKey,
+  llmStatus,
+  onJumpToCard,
+}: {
+  refreshKey: number;
+  llmStatus?: LLMStatus;
+  onJumpToCard: (projectId: number, cardId: number) => void;
+}) {
   const [q, setQ] = useState<WorkQueue | null>(null);
   const [loadedAt, setLoadedAt] = useState<number>(() => Date.now());
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
@@ -44,14 +52,30 @@ export default function QueueBar({ refreshKey, onJumpToCard }: { refreshKey: num
   if (!q) return null;
   const total = q.pending.length + (q.current ? 1 : 0);
   const elapsedSec = Math.floor(Math.max(0, nowMs - loadedAt) / 1000);
+  const effectiveState: LLMState =
+    q.llm.state ?? llmStatus?.state ?? (q.llm.connected === false ? "starting" : "ready");
+  const llmReady = effectiveState === "ready";
+  const waitingLabel = effectiveState === "loading" ? "loading model" : "starting";
 
   return (
     <div className="queue-bar" data-testid="queue-bar">
       <div className="queue-head" onClick={() => setOpen(!open)}>
-        <Cpu size={13} className={q.current ? "pulse" : ""} style={{ color: q.current ? "var(--cyan)" : "var(--muted)" }} />
+        <Cpu
+          size={13}
+          className={q.current || !llmReady ? "pulse" : ""}
+          style={{ color: !llmReady ? "var(--amber)" : q.current ? "var(--cyan)" : "var(--muted)" }}
+        />
         <span style={{ fontWeight: 600, color: "var(--cyan)" }}>AGENT QUEUE</span>
-        <span style={{ color: "var(--muted)" }}>
-          {q.current ? `thinking: #${q.current.card_id} ${q.current.title}` : "idle"} · {q.pending.length} waiting
+        <span style={{ color: !llmReady ? "var(--amber)" : "var(--muted)" }} data-testid="queue-status-text">
+          {!llmReady
+            ? q.current
+              ? `waiting for LLM (${waitingLabel}): #${q.current.card_id} ${q.current.title}`
+              : `waiting for LLM (${waitingLabel})`
+            : q.current
+              ? `thinking: #${q.current.card_id} ${q.current.title}`
+              : "idle"}
+          {" · "}
+          {q.pending.length} {llmReady ? "waiting" : "queued"}
           {q.llm.queued > 0 ? ` · ${q.llm.queued} LLM req` : ""}
         </span>
         <span style={{ marginLeft: "auto" }}>{open ? <ChevronUp size={13} /> : <ChevronDown size={13} />}</span>

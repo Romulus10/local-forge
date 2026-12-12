@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import { FileCode, Folder, Kanban, RefreshCw, Sparkles, ZoomIn, ZoomOut } from "lucide-react";
 import { api } from "../api";
-import { MindMapNode } from "../types";
+import { LLMStatus, MindMapNode } from "../types";
 
 interface Props {
   projectId: number;
+  llmStatus?: LLMStatus;
   onCardCreated: () => void;
 }
 
@@ -46,17 +47,19 @@ function layoutTree(root: MindMapNode): PositionedNode[] {
   return result;
 }
 
-export function MindMapTab({ projectId, onCardCreated }: Props) {
+export function MindMapTab({ projectId, llmStatus, onCardCreated }: Props) {
   const [root, setRoot] = useState<MindMapNode | null>(null);
   const [selected, setSelected] = useState<MindMapNode | null>(null);
   const [zoom, setZoom] = useState(1);
   const [annotations, setAnnotations] = useState<Record<string, string>>({});
   const [annotating, setAnnotating] = useState(false);
+  const [annotateNotice, setAnnotateNotice] = useState<string | null>(null);
 
   const load = () => {
     api.getMindMap(projectId).then((res) => {
       setRoot(res.root);
       setSelected(res.root);
+      setAnnotateNotice(null);
     });
   };
 
@@ -71,9 +74,25 @@ export function MindMapTab({ projectId, onCardCreated }: Props) {
   const handleAnnotate = async () => {
     if (!selected) return;
     setAnnotating(true);
+    setAnnotateNotice(null);
     try {
       const res = await api.annotateMindMapNode(projectId, selected.id, selected.symbols);
       setAnnotations((prev) => ({ ...prev, [selected.id]: res.summary }));
+    } catch (err) {
+      let msg = "LLM is still warming up; please try again shortly.";
+      if (err instanceof Error && err.message) {
+        try {
+          const parsed = JSON.parse(err.message);
+          if (typeof parsed?.detail === "string" && parsed.detail.trim()) {
+            msg = parsed.detail.trim();
+          } else {
+            msg = err.message;
+          }
+        } catch {
+          msg = err.message;
+        }
+      }
+      setAnnotateNotice(msg);
     } finally {
       setAnnotating(false);
     }
@@ -122,7 +141,15 @@ export function MindMapTab({ projectId, onCardCreated }: Props) {
                 const isSel = selected?.id === p.node.id;
                 const stroke = isSel ? "var(--amber)" : p.node.kind === "dir" ? "var(--cyan)" : "var(--lavender)";
                 return (
-                  <g key={p.node.id} transform={`translate(${p.x}, ${p.y})`} onClick={() => setSelected(p.node)} style={{ cursor: "pointer" }}>
+                  <g
+                    key={p.node.id}
+                    transform={`translate(${p.x}, ${p.y})`}
+                    onClick={() => {
+                      setSelected(p.node);
+                      setAnnotateNotice(null);
+                    }}
+                    style={{ cursor: "pointer" }}
+                  >
                     <rect x={-75} y={-18} width={150} height={36} rx={18} fill="var(--panel)" stroke={stroke} strokeWidth={isSel ? 2 : 1.2} />
                     <text x={0} y={4} textAnchor="middle" fill="var(--text)" fontSize={11} fontWeight={600}>
                       {p.node.name.length > 18 ? `${p.node.name.slice(0, 16)}…` : p.node.name}
@@ -162,13 +189,34 @@ export function MindMapTab({ projectId, onCardCreated }: Props) {
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 4 }}>
               <button className="accent-cyan" onClick={handleAnnotate} disabled={annotating}>
                 <Sparkles size={12} style={{ verticalAlign: "middle", marginRight: 4 }} />
-                {annotating ? "Annotating..." : "AI Annotate"}
+                {annotating
+                  ? llmStatus && !llmStatus.connected
+                    ? "Waiting for LLM..."
+                    : "Annotating..."
+                  : "AI Annotate"}
               </button>
               <button className="primary" onClick={handleCreateTask}>
                 <Kanban size={12} style={{ verticalAlign: "middle", marginRight: 4 }} />
                 Add to Backlog
               </button>
             </div>
+
+            {annotateNotice && (
+              <div
+                data-testid="mindmap-annotate-notice"
+                style={{
+                  background: "rgba(255, 159, 67, 0.1)",
+                  border: "1px solid rgba(255, 159, 67, 0.45)",
+                  color: "var(--amber)",
+                  borderRadius: 8,
+                  padding: 10,
+                  fontSize: 12,
+                  lineHeight: 1.45,
+                }}
+              >
+                {annotateNotice}
+              </div>
+            )}
 
             {annotations[selected.id] && (
               <div style={{ background: "var(--bg)", border: "1px solid var(--cyan)", borderRadius: 8, padding: 10, fontSize: 12, lineHeight: 1.45 }}>

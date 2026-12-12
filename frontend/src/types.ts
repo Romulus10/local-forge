@@ -146,6 +146,14 @@ export interface QueueJob {
   started_at?: string;
 }
 
+export type LLMState = "starting" | "loading" | "ready";
+
+export interface LLMStatus {
+  state: LLMState;
+  connected: boolean;
+  model: string;
+}
+
 export interface WorkQueue {
   current: QueueJob | null;
   pending: (QueueJob & {
@@ -156,5 +164,5 @@ export interface WorkQueue {
     retry_in_seconds?: number;
     last_error?: string | null;
   })[];
-  llm: { queued: number; in_flight: boolean };
+  llm: { queued: number; in_flight: boolean; state?: LLMState; connected?: boolean };
 }

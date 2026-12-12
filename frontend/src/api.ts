@@ -4,6 +4,7 @@ import { WorkQueue,
   CardStatus,
   GitSettings,
   InboxItem,
+  LLMState,
   Memory,
   Message,
   MindMapNode,
@@ -23,7 +24,7 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  health: () => req<{ status: string; llm_connected: boolean; model: string }>("/api/health"),
+  health: () => req<{ status: string; llm_connected: boolean; llm_state?: LLMState; model: string }>("/api/health"),
   listProjects: () => req<Project[]>("/api/projects"),
   createProject: (name: string, description = "") =>
     req<Project>("/api/projects", { method: "POST", body: JSON.stringify({ name, description }) }),

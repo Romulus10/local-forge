@@ -7,6 +7,9 @@ class Settings(BaseSettings):
     llm_model: str = "qwen3.5-9b-q3_k_m"
     llm_ctx_size: int = 16384
     llm_timeout: float = 420.0
+    llm_sync_wait_timeout: float = 60.0
+    llm_health_poll_interval: float = 2.0
+    llm_health_ready_poll_interval: float = 15.0
     data_dir: Path = Path("/app/data")
     projects_dir: Path = Path("/app/projects")
     max_agent_steps: int = 15
