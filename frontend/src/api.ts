@@ -19,7 +19,19 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
     headers: { "Content-Type": "application/json" },
     ...init,
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) {
+    const raw = await res.text();
+    let message = raw || `Request failed (${res.status})`;
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.detail === "string") {
+        message = parsed.detail;
+      }
+    } catch {
+      // Keep raw text when response body is not JSON
+    }
+    throw new Error(message);
+  }
   return res.json();
 }
 

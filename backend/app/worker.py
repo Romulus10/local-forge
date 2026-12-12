@@ -6,7 +6,7 @@ import math
 import time
 from typing import Any
 
-from .db import get_conn, get_unmet_blockers, utc_now
+from .db import get_conn, get_unmet_blockers, has_replanning_parent, utc_now
 from .inbox import create_inbox_item, update_inbox_item
 from .planner import decompose_breakdown_card, run_triage_discovery
 
@@ -75,12 +75,14 @@ def get_work_queue() -> dict[str, Any]:
     placeholders = ",".join("?" for _ in _QUEUED_STATUSES)
     with get_conn() as conn:
         rows = conn.execute(
-            f"SELECT id, project_id, title, status, priority FROM cards WHERE status IN ({placeholders}) ORDER BY priority DESC, id ASC",
+            f"SELECT id, project_id, parent_card_id, title, status, priority FROM cards WHERE status IN ({placeholders}) ORDER BY priority DESC, id ASC",
             _QUEUED_STATUSES,
         ).fetchall()
         for r in rows:
             status = r["status"]
             if _current_job and _current_job["card_id"] == r["id"]:
+                continue
+            if has_replanning_parent(conn, r["parent_card_id"]):
                 continue
             if get_unmet_blockers(conn, r["id"]):
                 continue
@@ -126,6 +128,8 @@ def _next_job_sync() -> dict[str, Any] | None:
         ).fetchall()
         for row in rows:
             status = row["status"]
+            if has_replanning_parent(conn, row["parent_card_id"]):
+                continue
             if get_unmet_blockers(conn, row["id"]):
                 continue
             retry = _retry_state.get((row["id"], status))
@@ -161,8 +165,9 @@ async def _run_job(job: dict[str, Any]) -> None:
             await emit({"type": "inbox_updated", "data": {"card_id": card["id"]}})
     elif stage == "breakdown":
         created = await decompose_breakdown_card(card["id"])
-        await emit({"type": "card_updated", "data": {"id": card["id"], "status": "on_deck"}})
-        if created:
+        new_status = await asyncio.to_thread(_get_card_status_sync, card["id"]) or "on_deck"
+        await emit({"type": "card_updated", "data": {"id": card["id"], "status": new_status}})
+        if created or new_status != "breakdown":
             await emit({"type": "inbox_updated", "data": {"card_id": card["id"]}})
     else:
         await execute_kanban_card(card)

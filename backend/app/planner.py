@@ -6,10 +6,18 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from .config import settings
-from .db import add_card_dependency, get_conn, utc_now
+from .db import (
+    add_card_dependency,
+    get_conn,
+    is_preserved_subtask,
+    is_replaceable_subtask,
+    is_review_subtask,
+    utc_now,
+)
+from .git_ops import resolve_card_workspace
 from .inbox import create_inbox_item
 from .llm import Priority, chat_completion
-from .repomap import _iter_files, get_repo_map
+from .repomap import _iter_files, build_repo_map, get_repo_map
 from .tools import TOOL_DEFINITIONS, execute_tool
 
 _READ_ONLY_TOOLS = {"list_files", "read_file", "search_code"}
@@ -29,16 +37,59 @@ _REQUIRED_PLAN_SECTIONS = (
     "### Verification & Test Plan"
 )
 
+_PLAN_SECTION_HEADER = "## Discovery & Implementation Plan"
+_PLAN_SECTION_RE = re.compile(r"(?:^|\n)##\s+Discovery\s*&\s*Implementation\s+Plan\b", re.IGNORECASE)
+
+
+def _split_plan_description(description: str) -> tuple[str, str]:
+    """Split a card description into (user_base_description, previous_plan_body)."""
+    text = (description or "").strip()
+    if not text:
+        return "", ""
+    match = _PLAN_SECTION_RE.search(text)
+    if not match:
+        return text, ""
+    base = text[:match.start()].strip()
+    prev_plan = text[match.end():].strip()
+    return base, prev_plan
+
+
+def _normalize_title(title: str) -> str:
+    return re.sub(r"\W+", "", (title or "").lower())
+
+
+def _format_subtask_summary(card: dict[str, Any]) -> str:
+    tags = [card["status"]]
+    if card.get("commit_sha"):
+        tags.append(f"commit {card['commit_sha']}")
+    if is_review_subtask(card):
+        tags.append("review")
+    meta = ", ".join(tags)
+    first_desc = ""
+    raw_desc = (card.get("description") or "").strip()
+    if raw_desc:
+        first_desc = " — " + raw_desc.splitlines()[0][:140]
+    return f"- #{card['id']} [{meta}] {card['title']}{first_desc}"
+
 
 def _list_project_paths(root: Path, limit: int = 300) -> list[str]:
     return [str(p.relative_to(root)) for p in _iter_files(root, limit=limit)]
 
 
-def _load_project_files_and_map(project_id: int, root: Path, limit: int = 300) -> tuple[list[str], str]:
-    """Enumerate project files once (pruning ignored dirs) and build/fetch the cached repo map."""
-    raw_files = _iter_files(root)
-    files = [str(p.relative_to(root)) for p in raw_files[:limit]]
-    repo_map = get_repo_map(project_id, root, files=raw_files)
+def _load_project_files_and_map(
+    project_id: int,
+    workspace_path: Path,
+    main_project_path: Path | None = None,
+    limit: int = 300,
+) -> tuple[list[str], str]:
+    """Enumerate workspace files once and build/fetch the repo map (uncached when inspecting a worktree)."""
+    raw_files = _iter_files(workspace_path)
+    files = [str(p.relative_to(workspace_path)) for p in raw_files[:limit]]
+    use_cache = main_project_path is None or workspace_path.resolve() == main_project_path.resolve()
+    if use_cache:
+        repo_map = get_repo_map(project_id, workspace_path, files=raw_files)
+    else:
+        repo_map = build_repo_map(workspace_path, files=raw_files)
     return files, repo_map
 
 
@@ -549,28 +600,88 @@ def _prefetch_ticket_context(
 async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
     """
     Run a 4-pass read-only discovery, drafting, gap-review, and refinement pipeline on a 'triage'
-    ticket, enrich its description with thorough implementation notes, and advance it to 'breakdown'.
+    ticket, refresh its implementation notes in-place (without stacking duplicate plans), and
+    advance top-level tickets to 'breakdown' or subtasks straight back to 'on_deck'.
     """
     with get_conn() as conn:
         card = conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()
         if not card or card["status"] != "triage":
             return None
         project_id = card["project_id"]
+        parent_card_id = card["parent_card_id"]
+        is_subtask = parent_card_id is not None
         title = card["title"]
-        original_desc = (card["description"] or "").strip()
+        raw_desc = (card["description"] or "").strip()
         proj = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
         if not proj:
             return None
 
-    project_path = Path(proj["path"])
-    files, raw_repo_map = await asyncio.to_thread(_load_project_files_and_map, project_id, project_path)
+        parent_row: dict[str, Any] | None = None
+        sibling_rows: list[dict[str, Any]] = []
+        preserved_children: list[dict[str, Any]] = []
+        if is_subtask:
+            p_row = conn.execute(
+                "SELECT id, title, description, status FROM cards WHERE id = ?",
+                (parent_card_id,),
+            ).fetchone()
+            parent_row = dict(p_row) if p_row else None
+            sibling_rows = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT id, title, description, status, commit_sha, run_attempts FROM cards "
+                    "WHERE parent_card_id = ? AND id != ? ORDER BY id ASC",
+                    (parent_card_id, card_id),
+                ).fetchall()
+            ]
+        else:
+            child_rows = conn.execute(
+                "SELECT * FROM cards WHERE parent_card_id = ? ORDER BY id ASC",
+                (card_id,),
+            ).fetchall()
+            preserved_children = [dict(r) for r in child_rows if is_preserved_subtask(r)]
+
+    base_desc, prev_plan = _split_plan_description(raw_desc)
+    main_project_path = Path(proj["path"]).resolve()
+    workspace_path = await asyncio.to_thread(resolve_card_workspace, project_id, card_id)
+    files, raw_repo_map = await asyncio.to_thread(
+        _load_project_files_and_map, project_id, workspace_path, main_project_path
+    )
     repo_map = raw_repo_map or "\n".join(files) or "(empty workspace)"
     compact_repo_map = repo_map[:3000]
-    memory_block = await asyncio.to_thread(_memory_block, project_id, f"{title} {original_desc}")
+    memory_block = await asyncio.to_thread(_memory_block, project_id, f"{title} {base_desc}")
     ledger = _EvidenceLedger()
     prefetch_block = await asyncio.to_thread(
-        _prefetch_ticket_context, project_path, files, title, original_desc, ledger
+        _prefetch_ticket_context, workspace_path, files, title, base_desc, ledger
     )
+
+    context_sections: list[str] = []
+    if is_subtask:
+        scope_lines = [
+            "Subtask Mode: This card is an atomic subtask being re-triaged in-place (it will return directly to On Deck and will NOT be split into grandchildren)."
+        ]
+        if parent_row:
+            p_base, _ = _split_plan_description(parent_row.get("description") or "")
+            scope_lines.append(f"Parent Ticket (#{parent_row['id']} [{parent_row['status']}]): {parent_row['title']}")
+            if p_base:
+                scope_lines.append(f"Parent Details: {p_base[:800]}")
+        if sibling_rows:
+            scope_lines.append("Sibling Subtasks (keep this plan scoped strictly to this subtask; do not duplicate sibling work):")
+            scope_lines.extend(_format_subtask_summary(s) for s in sibling_rows[:20])
+        context_sections.append("\n".join(scope_lines))
+    elif preserved_children:
+        child_lines = [
+            "Existing Preserved Subtasks (already started, completed, or code-review tracked — DO NOT re-plan or duplicate this work; focus on remaining work and integration):"
+        ]
+        child_lines.extend(_format_subtask_summary(c) for c in preserved_children[:20])
+        context_sections.append("\n".join(child_lines))
+
+    if prev_plan:
+        context_sections.append(
+            "Previous Implementation Plan (for reference — verify against the current codebase and update/supersede as needed):\n"
+            f"{prev_plan[:4000]}"
+        )
+
+    prior_context_block = ("\n\n".join(context_sections) + "\n\n") if context_sections else ""
 
     async def _on_token(delta: str) -> None:
         from .agent import emit
@@ -598,7 +709,8 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
     )
     pass1_user = (
         f"Ticket: {title}\n"
-        f"Initial Details: {original_desc or '(none provided)'}\n\n"
+        f"Initial Details: {base_desc or '(none provided)'}\n\n"
+        f"{prior_context_block}"
         f"Repo map (files and key symbols):\n{repo_map}\n\n"
         f"{prefetch_section}"
         f"{memory_block}"
@@ -608,12 +720,12 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
         project_id,
         card_id,
         "user",
-        f"[Triage Pass 1/4 · Discovery]\nTicket: {title}\n{original_desc or '(no initial details)'}",
+        f"[Triage Pass 1/4 · Discovery]\nTicket: {title}\n{base_desc or '(no initial details)'}",
     )
     discovery_notes = await _run_readonly_pass(
         project_id=project_id,
         card_id=card_id,
-        project_path=project_path,
+        project_path=workspace_path,
         pass_tag="pass1",
         system_msg=pass1_system,
         user_msg=pass1_user,
@@ -652,7 +764,8 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
     )
     pass2_user = (
         f"Ticket: {title}\n"
-        f"Initial Details: {original_desc or '(none provided)'}\n\n"
+        f"Initial Details: {base_desc or '(none provided)'}\n\n"
+        f"{prior_context_block}"
         f"{memory_block}"
         f"Repo map (compact):\n{compact_repo_map}\n\n"
         f"Discovery Notes (Pass 1):\n{discovery_notes or '(See inspected code evidence below.)'}\n\n"
@@ -695,9 +808,10 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
         "user",
         "[Triage Pass 3/4 · Gap Review & Verification]\nAuditing draft for missing callers, types, edge cases, vague steps, or test gaps.",
     )
+    pass3_target_stage = "execution" if is_subtask else "Breakdown"
     pass3_system = (
         f"You are a Principal Engineer reviewing a draft implementation plan for project '{proj['name']}' (Triage Pass 3 of 4).\n"
-        "Inspect the draft for gaps before it goes to Breakdown:\n"
+        f"Inspect the draft for gaps before it goes to {pass3_target_stage}:\n"
         "1. Any uninspected callers, types, schemas, routes, UI components, or test files that the plan touches or depends on.\n"
         "2. Any vague or shallow steps (e.g., 'update X' without specifying exact functions, parameters, or behavior).\n"
         "3. Missing edge cases, error handling, or missing/inaccurate verification commands.\n"
@@ -707,7 +821,8 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
     )
     pass3_user = (
         f"Ticket: {title}\n"
-        f"Initial Details: {original_desc or '(none provided)'}\n\n"
+        f"Initial Details: {base_desc or '(none provided)'}\n\n"
+        f"{prior_context_block}"
         f"Inspection Inventory:\n{ledger.format_inventory()}\n\n"
         f"Repo map (compact):\n{repo_map[:2800]}\n\n"
         f"Draft Implementation Plan (Pass 2):\n{(draft_plan or discovery_notes or '(empty draft)')[:7500]}\n\n"
@@ -718,7 +833,7 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
         critique_notes = await _run_readonly_pass(
             project_id=project_id,
             card_id=card_id,
-            project_path=project_path,
+            project_path=workspace_path,
             pass_tag="pass3",
             system_msg=pass3_system,
             user_msg=pass3_user,
@@ -763,10 +878,14 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
             else ""
         )
     )
+    pass4_goal = (
+        "focused, directly executable technical specification for this atomic subtask (it will return to On Deck without further splitting)."
+        if is_subtask
+        else "deeply filled-out technical specification ready for Breakdown into atomic coding subtasks."
+    )
     pass4_system = (
         f"You are a Senior Staff Software Architect producing the FINAL authoritative Implementation Notes for project '{proj['name']}' (Triage Pass 4 of 4).\n"
-        "Merge the Draft Plan, the Principal Engineer's Review Critique, and any newly inspected code into a single cohesive, "
-        "deeply filled-out technical specification ready for Breakdown into atomic coding subtasks.\n"
+        f"Merge the Draft Plan, the Principal Engineer's Review Critique, and any newly inspected code into a single cohesive, {pass4_goal}\n"
         "Strict rules:\n"
         "- Respond ONLY in clean Markdown with no preamble ('Here is the updated plan...') and NO tool calls.\n"
         "- Every section must be concrete and substantive: cite exact file paths, function/class/component names, "
@@ -776,7 +895,8 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
     )
     pass4_user = (
         f"Ticket: {title}\n"
-        f"Initial Details: {original_desc or '(none provided)'}\n\n"
+        f"Initial Details: {base_desc or '(none provided)'}\n\n"
+        f"{prior_context_block}"
         f"Draft Implementation Plan (Pass 2):\n{(draft_plan or discovery_notes or '(no draft produced)')[:8000]}\n\n"
         f"Review Critique & Additions (Pass 3):\n{critique_notes or '(no additional critique notes)'}\n\n"
         f"{extra_evidence_block}"
@@ -810,7 +930,7 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
     if not plan_text:
         plan_text = _build_evidence_fallback(
             title=title,
-            original_desc=original_desc,
+            original_desc=base_desc,
             files=files,
             ledger=ledger,
             discovery_notes=discovery_notes,
@@ -818,10 +938,11 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
         )
 
     enriched_desc = (
-        f"{original_desc}\n\n## Discovery & Implementation Plan\n{plan_text}".strip()
-        if original_desc
-        else f"## Discovery & Implementation Plan\n{plan_text}"
+        f"{base_desc}\n\n{_PLAN_SECTION_HEADER}\n{plan_text}".strip()
+        if base_desc
+        else f"{_PLAN_SECTION_HEADER}\n{plan_text}"
     )
+    next_status = "on_deck" if is_subtask else "breakdown"
 
     now = utc_now()
     with get_conn() as conn:
@@ -829,24 +950,33 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
         if not current or current["status"] != "triage":
             return None
         conn.execute(
-            "UPDATE cards SET description = ?, status = 'breakdown', updated_at = ? WHERE id = ?",
-            (enriched_desc, now, card_id),
+            "UPDATE cards SET description = ?, status = ?, updated_at = ? WHERE id = ?",
+            (enriched_desc, next_status, now, card_id),
         )
         updated_card = dict(conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone())
 
     await _emit_card_message(project_id, card_id, "assistant", f"Triage Discovery & Plan completed:\n\n{plan_text}")
+    advance_note = (
+        f"In-place triage refinement finished for subtask #{card_id}. Returned directly to On Deck (no further breakdown)."
+        if is_subtask
+        else f"Multi-pass discovery and planning finished for ticket #{card_id}. Advancing to Breakdown."
+    )
     create_inbox_item(
         project_id=project_id,
         card_id=card_id,
         category="triage",
         title=f"Triage Plan Complete: {title}",
-        body=f"Multi-pass discovery and planning finished for ticket #{card_id}. Advancing to Breakdown.\n\n{plan_text}",
+        body=f"{advance_note}\n\n{plan_text}",
     )
     return updated_card
 
 
 async def decompose_breakdown_card(card_id: int) -> list[dict[str, Any]]:
-    """Decompose a ticket ONLY if it is currently in 'breakdown', then move parent and atomic subtasks to 'on_deck'."""
+    """
+    Decompose a top-level ticket ONLY if it is currently in 'breakdown', reconciling any existing
+    subtasks (preserving started/completed/review subtasks and atomically replacing unstarted ones),
+    then move parent and atomic subtasks to 'on_deck' (or 'reviewing' if all work is already covered).
+    """
     with get_conn() as conn:
         card = conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()
         if not card or card["status"] != "breakdown":
@@ -854,14 +984,39 @@ async def decompose_breakdown_card(card_id: int) -> list[dict[str, Any]]:
         project_id = card["project_id"]
         title = card["title"]
         description = card["description"] or ""
+        if card["parent_card_id"] is not None:
+            # Defensive guard: never create grandchildren from a subtask
+            conn.execute(
+                "UPDATE cards SET status = 'on_deck', updated_at = ? WHERE id = ? AND status = 'breakdown'",
+                (utc_now(), card_id),
+            )
+            return []
         proj = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
         if not proj:
             return []
+        existing_children = conn.execute(
+            "SELECT * FROM cards WHERE parent_card_id = ? ORDER BY id ASC",
+            (card_id,),
+        ).fetchall()
+        preserved_children = [dict(c) for c in existing_children if is_preserved_subtask(c)]
 
-    project_path = Path(proj["path"])
-    files, raw_repo_map = await asyncio.to_thread(_load_project_files_and_map, project_id, project_path)
+    main_project_path = Path(proj["path"]).resolve()
+    workspace_path = await asyncio.to_thread(resolve_card_workspace, project_id, card_id)
+    files, raw_repo_map = await asyncio.to_thread(
+        _load_project_files_and_map, project_id, workspace_path, main_project_path
+    )
     repo_map = raw_repo_map or "\n".join(files) or "(empty)"
     memory_block = await asyncio.to_thread(_memory_block, project_id, title + " " + description[:300])
+
+    preserved_block = ""
+    if preserved_children:
+        preserved_lines = "\n".join(_format_subtask_summary(c) for c in preserved_children)
+        preserved_block = (
+            "Existing Preserved Subtasks (already started, completed, or code-review tracked — "
+            "DO NOT recreate, duplicate, or overlap with these; emit ONLY net-new subtasks needed for remaining work, "
+            "or [] if all work is already covered):\n"
+            f"{preserved_lines}\n\n"
+        )
 
     prompt = (
         "You are an Aider-style task decomposer for a low-RAM, CPU-bound 9B coding agent.\n"
@@ -870,9 +1025,16 @@ async def decompose_breakdown_card(card_id: int) -> list[dict[str, Any]]:
         "- Each subtask must touch at most 1-2 files and have 1 clear, single-responsibility goal.\n"
         "- Order subtasks sequentially (dependencies first).\n"
         "- Include exact target file paths and a deterministic shell verify_cmd whenever possible.\n"
-        "- If a subtask depends on earlier subtasks, list their 0-based indices in \"depends_on\" (e.g. [0]).\n\n"
+        "- If a subtask depends on earlier subtasks, list their 0-based indices in \"depends_on\" (e.g. [0]).\n"
+        + (
+            "- If existing preserved subtasks already cover all remaining work, respond with an empty JSON array `[]`.\n"
+            if preserved_children
+            else ""
+        )
+        + "\n"
         f"Repo map (files and key symbols):\n{repo_map}\n\n"
         f"{memory_block}"
+        f"{preserved_block}"
         f"Parent Ticket: {title}\n"
         f"Fleshed-Out Plan:\n{description}\n\n"
         "Respond ONLY with a JSON array:\n"
@@ -887,25 +1049,58 @@ async def decompose_breakdown_card(card_id: int) -> list[dict[str, Any]]:
     )
     raw = _strip_thinking(resp["choices"][0]["message"]["content"] or "[]")
     match = re.search(r"\[.*\]", raw, re.DOTALL)
-    try:
-        items = json.loads(match.group(0)) if match else []
-    except Exception:
-        items = []
+    parsed_items: Any = None
+    if match:
+        try:
+            parsed_items = json.loads(match.group(0))
+        except Exception:
+            parsed_items = None
 
-    if not isinstance(items, list) or not items:
+    items: list[dict[str, Any]] = [it for it in parsed_items if isinstance(it, dict)] if isinstance(parsed_items, list) else []
+    if not items and not preserved_children:
         items = [{"title": title, "target_files": [], "instructions": description or title, "verify_cmd": ""}]
 
     now = utc_now()
     created: list[dict[str, Any]] = []
-    total = len(items)
+    replaceable_ids: list[int] = []
+    latest_preserved: list[dict[str, Any]] = []
+    next_parent_status = "on_deck"
+
     with get_conn() as conn:
-        # Re-check that the card is still in 'breakdown'
-        current = conn.execute("SELECT status FROM cards WHERE id = ?", (card_id,)).fetchone()
-        if not current or current["status"] != "breakdown":
+        # Re-check that the card is still a top-level card in 'breakdown'
+        current = conn.execute("SELECT status, parent_card_id FROM cards WHERE id = ?", (card_id,)).fetchone()
+        if not current or current["status"] != "breakdown" or current["parent_card_id"] is not None:
             return []
 
-        for idx, item in enumerate(items):
-            sub_title = str(item.get("title", f"Step {idx + 1}"))[:80]
+        latest_children = conn.execute(
+            "SELECT * FROM cards WHERE parent_card_id = ? ORDER BY id ASC",
+            (card_id,),
+        ).fetchall()
+        latest_preserved = [dict(c) for c in latest_children if is_preserved_subtask(c)]
+        replaceable_ids = [c["id"] for c in latest_children if is_replaceable_subtask(c)]
+
+        if replaceable_ids:
+            placeholders = ",".join("?" for _ in replaceable_ids)
+            conn.execute(f"DELETE FROM cards WHERE id IN ({placeholders})", tuple(replaceable_ids))
+
+        preserved_norm_titles = {_normalize_title(c["title"]) for c in latest_preserved if _normalize_title(c["title"])}
+        seen_new_titles: set[str] = set()
+        kept_items: list[tuple[int, dict[str, Any]]] = []
+        for orig_idx, item in enumerate(items):
+            sub_title = str(item.get("title", f"Step {orig_idx + 1}"))[:80]
+            norm = _normalize_title(sub_title)
+            if norm and (norm in preserved_norm_titles or norm in seen_new_titles):
+                continue
+            if norm:
+                seen_new_titles.add(norm)
+            kept_items.append((orig_idx, item))
+
+        if not kept_items and not latest_preserved:
+            kept_items = [(0, {"title": title, "target_files": [], "instructions": description or title, "verify_cmd": ""})]
+
+        orig_to_created_idx: dict[int, int] = {}
+        for orig_idx, item in kept_items:
+            sub_title = str(item.get("title", f"Step {orig_idx + 1}"))[:80]
             targets = ", ".join(item.get("target_files") or [])
             instr = str(item.get("instructions", ""))
             verify = str(item.get("verify_cmd", ""))
@@ -922,31 +1117,62 @@ async def decompose_breakdown_card(card_id: int) -> list[dict[str, Any]]:
                 """,
                 (project_id, card_id, sub_title, sub_desc, prio, now, now),
             )
+            orig_to_created_idx[orig_idx] = len(created)
             created.append(dict(conn.execute("SELECT * FROM cards WHERE id = ?", (cur.lastrowid,)).fetchone()))
 
-        for idx, item in enumerate(items):
+        for orig_idx, item in kept_items:
             deps = item.get("depends_on") or []
             if isinstance(deps, list):
+                new_idx = orig_to_created_idx[orig_idx]
                 for dep_idx in deps:
-                    if isinstance(dep_idx, int) and 0 <= dep_idx < len(created) and dep_idx != idx:
+                    if isinstance(dep_idx, int) and dep_idx in orig_to_created_idx and dep_idx != orig_idx:
+                        dep_new_idx = orig_to_created_idx[dep_idx]
                         try:
-                            add_card_dependency(conn, created[idx]["id"], created[dep_idx]["id"])
+                            add_card_dependency(conn, created[new_idx]["id"], created[dep_new_idx]["id"])
                         except ValueError:
                             pass
 
-        conn.execute("UPDATE cards SET status = 'on_deck', updated_at = ? WHERE id = ?", (now, card_id))
+        if not created and latest_preserved and all(c["status"] in ("reviewing", "done") for c in latest_preserved):
+            next_parent_status = "reviewing"
+        else:
+            next_parent_status = "on_deck"
+        conn.execute("UPDATE cards SET status = ?, updated_at = ? WHERE id = ?", (next_parent_status, now, card_id))
 
-    bullets = "\n".join(f"{idx + 1}. {c['title']}" for idx, c in enumerate(created))
-    create_inbox_item(
-        project_id=project_id,
-        card_id=card_id,
-        category="breakdown",
-        title=f"Breakdown Complete: {title} ({len(created)} atomic subtasks)",
-        body=(
-            f"Split plan for ticket #{card_id} into {len(created)} atomic subtasks staged in On Deck:\n\n"
-            f"{bullets}\n\n"
-            "Review and promote subtasks to Ready when you want execution to begin."
-        ),
-    )
+    if replaceable_ids:
+        from .worker import clear_failed_card
+        for rid in replaceable_ids:
+            clear_failed_card(rid)
+
+    notes: list[str] = []
+    if replaceable_ids:
+        notes.append(f"Replaced {len(replaceable_ids)} unstarted subtask(s).")
+    if latest_preserved:
+        notes.append(f"Preserved {len(latest_preserved)} started/completed/review subtask(s).")
+    note_line = (" " + " ".join(notes)) if notes else ""
+
+    if created:
+        bullets = "\n".join(f"{idx + 1}. {c['title']}" for idx, c in enumerate(created))
+        create_inbox_item(
+            project_id=project_id,
+            card_id=card_id,
+            category="breakdown",
+            title=f"Breakdown Complete: {title} ({len(created)} atomic subtasks)",
+            body=(
+                f"Split plan for ticket #{card_id} into {len(created)} atomic subtasks staged in On Deck.{note_line}\n\n"
+                f"{bullets}\n\n"
+                "Review and promote subtasks to Ready when you want execution to begin."
+            ),
+        )
+    else:
+        create_inbox_item(
+            project_id=project_id,
+            card_id=card_id,
+            category="breakdown",
+            title=f"Breakdown Complete: {title} (no new subtasks needed)",
+            body=(
+                f"Re-breakdown for ticket #{card_id} determined all work is already covered by existing subtasks.{note_line}\n\n"
+                f"Parent moved to {next_parent_status.replace('_', ' ').title()}."
+            ),
+        )
 
     return created

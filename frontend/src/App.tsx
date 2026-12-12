@@ -550,6 +550,7 @@ export default function App() {
               onToggleInFlightOnly={toggleGlobalInFlightOnly}
               onJumpToCard={handleJumpToCard}
               onCardStatusUpdated={handleCardStatusUpdated}
+              onError={setWorkerError}
             />
           </div>
         )}
@@ -584,6 +585,7 @@ export default function App() {
               onPromoteSubtasks={handlePromoteSubtasks}
               onDeleteCard={handleDeleteCard}
               onCardStatusUpdated={handleCardStatusUpdated}
+              onError={setWorkerError}
               mobileHidden={mobileTab === "chat"}
             />
             <CommsPanel

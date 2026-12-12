@@ -27,6 +27,7 @@ from .db import (
     get_conn,
     get_unmet_blockers,
     init_db,
+    is_replaceable_subtask,
     remove_card_dependency,
     sync_projects_from_disk,
     utc_now,
@@ -241,6 +242,7 @@ async def update_card(card_id: int, body: CardUpdate) -> dict[str, Any]:
     if body.status is not None and body.status not in VALID_CARD_STATUSES:
         raise HTTPException(status_code=400, detail=f"Invalid status: {body.status}")
     now = utc_now()
+    paused_children: list[dict[str, Any]] = []
     with get_conn() as conn:
         existing = conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()
         if not existing:
@@ -256,11 +258,57 @@ async def update_card(card_id: int, body: CardUpdate) -> dict[str, Any]:
                     status_code=409,
                     detail=f"Card #{card_id} cannot move to In Progress while blocked by: {names}",
                 )
+        if status in ("triage", "breakdown") and existing["status"] != status:
+            target_label = "Triage" if status == "triage" else "Breakdown"
+            if existing["parent_card_id"] is not None and status == "breakdown":
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Subtask #{card_id} cannot move to Breakdown. "
+                        "Move it to Triage to re-plan in-place, or re-triage its parent card."
+                    ),
+                )
+            if existing["status"] == "in_progress":
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Card #{card_id} cannot move to {target_label} while it is In Progress.",
+                )
+            if existing["status"] == "done":
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Card #{card_id} is Done and cannot move directly to {target_label}. "
+                        "Move it to Backlog or On Deck first to reopen, or create a follow-up ticket."
+                    ),
+                )
+            if existing["parent_card_id"] is None:
+                active_children = conn.execute(
+                    "SELECT id, title FROM cards WHERE parent_card_id = ? AND status = 'in_progress' ORDER BY id ASC",
+                    (card_id,),
+                ).fetchall()
+                if active_children:
+                    names = ", ".join(f"#{r['id']} ({r['title']})" for r in active_children)
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"Card #{card_id} cannot move to {target_label} while subtask(s) are In Progress: {names}",
+                    )
         priority = body.priority if body.priority is not None else existing["priority"]
         conn.execute(
             "UPDATE cards SET title = ?, description = ?, status = ?, priority = ?, updated_at = ? WHERE id = ?",
             (title, desc, status, priority, now, card_id),
         )
+        if existing["parent_card_id"] is None and status in ("triage", "breakdown") and existing["status"] != status:
+            ready_children = conn.execute(
+                "SELECT * FROM cards WHERE parent_card_id = ? AND status = 'ready' ORDER BY id ASC",
+                (card_id,),
+            ).fetchall()
+            for child in ready_children:
+                if is_replaceable_subtask(child):
+                    conn.execute(
+                        "UPDATE cards SET status = 'on_deck', updated_at = ? WHERE id = ?",
+                        (now, child["id"]),
+                    )
+                    paused_children.append({"id": child["id"], "status": "on_deck"})
         parent_id = existing["parent_card_id"]
         if parent_id is not None and status in ("reviewing", "done"):
             siblings = conn.execute("SELECT status FROM cards WHERE parent_card_id = ?", (parent_id,)).fetchall()
@@ -274,6 +322,9 @@ async def update_card(card_id: int, body: CardUpdate) -> dict[str, Any]:
             dict(conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()),
         )
     clear_failed_card(card_id)
+    for child in paused_children:
+        clear_failed_card(child["id"])
+        await emit({"type": "card_updated", "data": child})
     await emit({"type": "card_updated", "data": card})
     await emit({"type": "queue_updated", "data": {}})
     return card
