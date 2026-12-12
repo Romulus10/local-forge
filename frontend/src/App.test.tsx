@@ -533,4 +533,111 @@ describe("Local Forge UI", () => {
     expect(screen.getByTestId("queue-retry-201").textContent).toBe("retry #2 · 45s");
     expect(screen.getByTestId("queue-retry-202").textContent).toBe("retry #1");
   });
+
+  it("updates sidebar LLM status and QueueBar live over WebSocket from starting to loading to ready without error banner", async () => {
+    const sockets: Array<{ close: ReturnType<typeof vi.fn>; onmessage: ((ev: { data: string }) => void) | null }> = [];
+    (globalThis as unknown as { WebSocket: unknown }).WebSocket = vi.fn(() => {
+      const ws = { close: vi.fn(), onmessage: null as ((ev: { data: string }) => void) | null };
+      sockets.push(ws);
+      return ws;
+    });
+
+    vi.mocked(api.health).mockResolvedValue({
+      status: "ok",
+      llm_connected: false,
+      llm_state: "starting",
+      model: "qwen3.5-9b-q3_k_m",
+    });
+    vi.mocked(api.getQueue).mockResolvedValue({
+      current: null,
+      pending: [
+        {
+          card_id: 101,
+          project_id: 1,
+          title: "Atomic Step 1",
+          stage: "ready",
+          stage_label: "Execution",
+          priority: 1,
+          position: 1,
+          retry_count: 0,
+          retry_after: null,
+          retry_in_seconds: 0,
+          last_error: null,
+        },
+      ],
+      llm: { queued: 0, in_flight: false },
+    });
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByTestId("llm-status-badge").textContent).toContain("STARTING LLM: qwen3.5-9b-q3_k_m"));
+    await waitFor(() => expect(screen.getByTestId("queue-status-text").textContent).toContain("waiting for LLM (starting)"));
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    const activeWs = sockets[sockets.length - 1];
+    activeWs.onmessage?.({
+      data: JSON.stringify({
+        type: "llm_status",
+        data: { state: "loading", connected: false, model: "qwen3.5-9b-q3_k_m" },
+      }),
+    });
+
+    await waitFor(() => expect(screen.getByTestId("llm-status-badge").textContent).toContain("LOADING MODEL: qwen3.5-9b-q3_k_m"));
+    await waitFor(() => expect(screen.getByTestId("queue-status-text").textContent).toContain("waiting for LLM (loading model)"));
+
+    activeWs.onmessage?.({
+      data: JSON.stringify({
+        type: "llm_status",
+        data: { state: "ready", connected: true, model: "qwen3.5-9b-q3_k_m" },
+      }),
+    });
+
+    await waitFor(() => expect(screen.getByTestId("llm-status-badge").textContent).toContain("ONLINE: qwen3.5-9b-q3_k_m"));
+    await waitFor(() => expect(screen.getByTestId("queue-status-text").textContent).toContain("idle · 1 waiting"));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("allows queueing chat while LLM is loading and handles Mind Map annotate 503 gracefully", async () => {
+    const sockets: Array<{ close: ReturnType<typeof vi.fn>; onmessage: ((ev: { data: string }) => void) | null }> = [];
+    (globalThis as unknown as { WebSocket: unknown }).WebSocket = vi.fn(() => {
+      const ws = { close: vi.fn(), onmessage: null as ((ev: { data: string }) => void) | null };
+      sockets.push(ws);
+      return ws;
+    });
+
+    vi.mocked(api.health).mockResolvedValue({
+      status: "ok",
+      llm_connected: false,
+      llm_state: "loading",
+      model: "qwen3.5-9b-q3_k_m",
+    });
+    vi.mocked(api.annotateMindMapNode).mockRejectedValueOnce(
+      new Error(JSON.stringify({ detail: "LLM is still loading the model; please try again shortly." }))
+    );
+    vi.mocked(api.sendChat).mockResolvedValue({ status: "started" });
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("CODEBASE MIND MAP")).toBeTruthy());
+
+    fireEvent.click(screen.getByText("AI Annotate"));
+    await waitFor(() =>
+      expect(screen.getByTestId("mindmap-annotate-notice").textContent).toContain(
+        "LLM is still loading the model; please try again shortly."
+      )
+    );
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    fireEvent.click(screen.getByText("Kanban & Comms"));
+    const input = await waitFor(() => screen.getByPlaceholderText("Message the agent (queues until LLM is ready)..."));
+    fireEvent.change(input, { target: { value: "Hello while warming up" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(api.sendChat).toHaveBeenCalledWith(1, "Hello while warming up", null));
+
+    const activeWs = sockets[sockets.length - 1];
+    activeWs.onmessage?.({
+      data: JSON.stringify({ type: "agent_status", data: { busy: true, project_id: 1, card_id: null } }),
+    });
+
+    await waitFor(() => expect(screen.getByTestId("comms-waiting-llm").textContent).toContain("Model is still loading"));
+    expect(screen.getByText(/WAITING FOR LLM/)).toBeTruthy();
+  });
 });

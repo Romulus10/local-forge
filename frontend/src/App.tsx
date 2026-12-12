@@ -9,7 +9,7 @@ import { GitSettingsModal } from "./components/GitSettingsModal";
 import { InboxTab } from "./components/InboxTab";
 import { MindMapTab } from "./components/MindMapTab";
 import { ReviewModal } from "./components/ReviewModal";
-import { Card, CardStatus, InboxItem, Memory, Message, Project, Skill } from "./types";
+import { Card, CardStatus, InboxItem, LLMState, LLMStatus, Memory, Message, Project, Skill } from "./types";
 
 export default function App() {
   const [projects, setProjects] = useState<Project[]>([]);
@@ -38,7 +38,8 @@ export default function App() {
   const [tab, setTab] = useState<"mindmap" | "workspace" | "inbox" | "global_kanban" | "learning">("mindmap");
   const [lastProjectTab, setLastProjectTab] = useState<"mindmap" | "workspace" | "learning">("mindmap");
   const [mobileTab, setMobileTab] = useState<"projects" | "mindmap" | "kanban" | "chat" | "inbox" | "global_kanban" | "learning">("mindmap");
-  const [llmStatus, setLlmStatus] = useState<{ connected: boolean; model: string }>({
+  const [llmStatus, setLlmStatus] = useState<LLMStatus>({
+    state: "starting",
     connected: false,
     model: "qwen3.5-9b-q3_k_m",
   });
@@ -64,7 +65,13 @@ export default function App() {
   };
 
   useEffect(() => {
-    api.health().then((h) => setLlmStatus({ connected: h.llm_connected, model: h.model })).catch(() => {});
+    api.health().then((h) =>
+      setLlmStatus({
+        state: h.llm_state ?? (h.llm_connected ? "ready" : "starting"),
+        connected: h.llm_connected,
+        model: h.model,
+      })
+    ).catch(() => {});
     api.listProjects().then((list) => {
       setProjects(list);
       if (list.length > 0) {
@@ -120,6 +127,13 @@ export default function App() {
         api.listSkills().then(setSkills);
       } else if (event.type === "queue_updated") {
         setQueueKey((k) => k + 1);
+      } else if (event.type === "llm_status" && event.data) {
+        const state: LLMState = event.data.state ?? (event.data.connected ? "ready" : "starting");
+        setLlmStatus((prev) => ({
+          state,
+          connected: Boolean(event.data.connected ?? state === "ready"),
+          model: event.data.model ?? prev.model,
+        }));
       } else if (event.type === "agent_status") {
         const b = Boolean(event.data?.busy);
         setBusy(b);
@@ -232,13 +246,23 @@ export default function App() {
     await api.sendChat(activeProject.id, text, selectedCardId);
   };
 
+  const llmBadgeText =
+    llmStatus.state === "ready"
+      ? `ONLINE: ${llmStatus.model}`
+      : llmStatus.state === "loading"
+        ? `LOADING MODEL: ${llmStatus.model}`
+        : `STARTING LLM: ${llmStatus.model}`;
+
   const renderProjectList = () => (
     <>
       <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 700, fontSize: 15, letterSpacing: "0.04em" }}>
         <Bot size={18} color="var(--amber)" /> LOCAL FORGE
       </div>
-      <div style={{ fontSize: 11, color: llmStatus.connected ? "var(--green)" : "var(--amber)" }}>
-        ● {llmStatus.connected ? `ONLINE: ${llmStatus.model}` : `STANDBY: ${llmStatus.model}`}
+      <div
+        data-testid="llm-status-badge"
+        style={{ fontSize: 11, color: llmStatus.connected ? "var(--green)" : "var(--amber)" }}
+      >
+        <span className={llmStatus.connected ? "" : "pulse"}>●</span> {llmBadgeText}
       </div>
       <button
         onClick={() => {
@@ -438,7 +462,7 @@ export default function App() {
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             {busy && (
               <span style={{ fontSize: 11, color: "var(--amber)", background: "rgba(255,159,67,0.12)", padding: "4px 10px", borderRadius: 999, border: "1px solid var(--amber)" }}>
-                ● AGENT ACTIVE
+                ● {llmStatus.connected ? "AGENT ACTIVE" : "WAITING FOR LLM"}
               </span>
             )}
             <button onClick={() => setShowGitSettings(true)} title="Configure Git Author & HTTPS Push Token">
@@ -448,7 +472,7 @@ export default function App() {
           </div>
         </header>
 
-        <QueueBar refreshKey={queueKey} onJumpToCard={(pid, cid) => { const pr = projects.find((x) => x.id === pid); if (pr) setActiveProject(pr); setSelectedCardId(cid); selectProjectTab("workspace", "kanban"); }} />
+        <QueueBar refreshKey={queueKey} llmStatus={llmStatus} onJumpToCard={(pid, cid) => { const pr = projects.find((x) => x.id === pid); if (pr) setActiveProject(pr); setSelectedCardId(cid); selectProjectTab("workspace", "kanban"); }} />
 
         {workerError && (
           <div
@@ -534,6 +558,7 @@ export default function App() {
         {tab === "mindmap" && mobileTab !== "projects" && activeProject && (
           <MindMapTab
             projectId={activeProject.id}
+            llmStatus={llmStatus}
             onCardCreated={() => {
               api.listCards(activeProject.id).then(setCards);
               refreshAllCards();
@@ -571,6 +596,7 @@ export default function App() {
               onChatInputChange={setChatInput}
               onSendChat={handleSendChat}
               busy={busy}
+              llmStatus={llmStatus}
               chatCollapsed={chatCollapsed}
               onToggleCollapse={toggleChat}
               chatEndRef={chatEndRef}

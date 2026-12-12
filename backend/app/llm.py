@@ -1,11 +1,21 @@
 import asyncio
 import json
+import logging
+import time
 from dataclasses import dataclass, field
 from enum import IntEnum
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Literal
 import httpx
 
 from .config import settings
+
+logger = logging.getLogger(__name__)
+
+LLMState = Literal["starting", "loading", "ready"]
+
+
+class LLMNotReadyError(RuntimeError):
+    """Raised when a bounded wait_timeout expires before the LLM becomes ready."""
 
 
 class Priority(IntEnum):
@@ -21,6 +31,7 @@ class _QueuedRequest:
     payload: dict[str, Any] = field(compare=False)
     future: asyncio.Future[dict[str, Any]] = field(compare=False)
     on_token: Callable[[str], Awaitable[None]] | None = field(default=None, compare=False)
+    wait_timeout: float | None = field(default=None, compare=False)
 
 
 _queue: asyncio.PriorityQueue[_QueuedRequest] | None = None
@@ -28,6 +39,160 @@ _worker_task: asyncio.Task[None] | None = None
 _seq_counter = 0
 _in_flight = False
 _COOLDOWN_SEC = 1.5
+
+_llm_state: LLMState = "starting"
+_ready_event: asyncio.Event | None = None
+_ready_event_loop: asyncio.AbstractEventLoop | None = None
+
+
+def _get_ready_event() -> asyncio.Event:
+    global _ready_event, _ready_event_loop
+    loop = asyncio.get_running_loop()
+    if _ready_event is None or _ready_event_loop is not loop:
+        _ready_event = asyncio.Event()
+        _ready_event_loop = loop
+        if _llm_state == "ready":
+            _ready_event.set()
+    return _ready_event
+
+
+def is_llm_ready() -> bool:
+    return _llm_state == "ready"
+
+
+def get_llm_status() -> dict[str, Any]:
+    return {
+        "state": _llm_state,
+        "connected": _llm_state == "ready",
+        "model": settings.llm_model,
+    }
+
+
+def reset_llm_state(state: LLMState = "starting") -> None:
+    """Reset in-memory LLM readiness and queue state (primarily for tests)."""
+    global _llm_state, _ready_event, _ready_event_loop, _queue, _worker_task, _in_flight, _seq_counter
+    _llm_state = state
+    _ready_event = None
+    _ready_event_loop = None
+    _queue = None
+    if _worker_task is not None and not _worker_task.done():
+        _worker_task.cancel()
+    _worker_task = None
+    _in_flight = False
+    _seq_counter = 0
+
+
+async def _set_llm_state(new_state: LLMState) -> None:
+    global _llm_state
+    prev = _llm_state
+    _llm_state = new_state
+    try:
+        ev = _get_ready_event()
+        if new_state == "ready":
+            ev.set()
+        else:
+            ev.clear()
+    except RuntimeError:
+        pass
+    if prev != new_state:
+        logger.info("LLM readiness state changed: %s -> %s", prev, new_state)
+        from .agent import emit
+        await emit({"type": "llm_status", "data": get_llm_status()})
+        await emit({"type": "queue_updated", "data": {}})
+
+
+def is_llm_not_ready_error(exc: BaseException) -> LLMState | None:
+    """Return the non-ready LLMState if exc indicates llama-cpp is starting/loading, else None."""
+    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+        return "starting"
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 503:
+        return "loading"
+    return None
+
+
+async def probe_llm_status() -> LLMState:
+    """Probe llama-cpp /health (falling back to /v1/models on 404) and update readiness state."""
+    base = settings.llm_base_url.rstrip("/")
+    root = base[:-3] if base.endswith("/v1") else base
+    new_state: LLMState = "starting"
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            resp = await client.get(f"{root}/health")
+            if resp.status_code == 200:
+                new_state = "ready"
+            elif resp.status_code == 503:
+                new_state = "loading"
+            elif resp.status_code == 404:
+                models_resp = await client.get(f"{base}/models")
+                if models_resp.status_code == 200:
+                    new_state = "ready"
+                elif models_resp.status_code == 503:
+                    new_state = "loading"
+                else:
+                    new_state = "starting"
+            else:
+                new_state = "starting"
+    except Exception:
+        new_state = "starting"
+    await _set_llm_state(new_state)
+    return new_state
+
+
+async def wait_for_llm_ready(
+    timeout: float | None = None,
+    *,
+    probe_first: bool = False,
+    delay_first: bool = False,
+) -> bool:
+    """
+    Wait until the LLM state becomes 'ready'.
+    If timeout is None, waits indefinitely. Returns False only if timeout expires before ready.
+    """
+    if _llm_state == "ready" and not probe_first:
+        return True
+    deadline = (time.monotonic() + timeout) if timeout is not None else None
+    should_probe = not delay_first
+    while True:
+        if _llm_state == "ready" and not probe_first:
+            return True
+        probe_first = False
+        if should_probe:
+            state = await probe_llm_status()
+            if state == "ready":
+                return True
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            sleep_for = min(settings.llm_health_poll_interval, remaining)
+        else:
+            sleep_for = settings.llm_health_poll_interval
+        ev = _get_ready_event()
+        try:
+            await asyncio.wait_for(ev.wait(), timeout=sleep_for)
+            if _llm_state == "ready":
+                return True
+        except asyncio.TimeoutError:
+            should_probe = True
+
+
+async def llm_health_monitor_loop() -> None:
+    """Continuously monitor llama-cpp readiness and broadcast state changes over WebSocket."""
+    # Yield briefly so FastAPI/Uvicorn finishes lifespan startup immediately.
+    await asyncio.sleep(0.2)
+    while True:
+        try:
+            state = await probe_llm_status()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            state = _llm_state
+        interval = (
+            settings.llm_health_ready_poll_interval
+            if state == "ready"
+            else settings.llm_health_poll_interval
+        )
+        await asyncio.sleep(interval)
 
 
 async def _stream_chat(
@@ -82,27 +247,69 @@ async def _queue_worker() -> None:
     assert _queue is not None
     while True:
         item = await _queue.get()
-        _in_flight = True
+        if item.future.done():
+            _queue.task_done()
+            continue
+        deadline = (time.monotonic() + item.wait_timeout) if item.wait_timeout is not None else None
+        sent_request = False
         try:
-            async with httpx.AsyncClient(timeout=settings.llm_timeout) as client:
-                if item.on_token is not None:
-                    result = await _stream_chat(client, item.payload, item.on_token)
-                else:
-                    resp = await client.post(
-                        f"{settings.llm_base_url}/chat/completions",
-                        json=item.payload,
+            while True:
+                if not is_llm_ready():
+                    remaining = (deadline - time.monotonic()) if deadline is not None else None
+                    if remaining is not None and remaining <= 0:
+                        raise LLMNotReadyError(
+                            f"LLM is still {_llm_state}; timed out waiting for it to become ready."
+                        )
+                    ready = await wait_for_llm_ready(timeout=remaining)
+                    if not ready:
+                        raise LLMNotReadyError(
+                            f"LLM is still {_llm_state}; timed out waiting for it to become ready."
+                        )
+
+                _in_flight = True
+                try:
+                    async with httpx.AsyncClient(timeout=settings.llm_timeout) as client:
+                        if item.on_token is not None:
+                            result = await _stream_chat(client, item.payload, item.on_token)
+                        else:
+                            resp = await client.post(
+                                f"{settings.llm_base_url}/chat/completions",
+                                json=item.payload,
+                            )
+                            resp.raise_for_status()
+                            result = resp.json()
+                    sent_request = True
+                    if not item.future.done():
+                        item.future.set_result(result)
+                    break
+                except Exception as exc:
+                    _in_flight = False
+                    not_ready_state = is_llm_not_ready_error(exc)
+                    if not_ready_state is None:
+                        raise
+                    await _set_llm_state(not_ready_state)
+                    remaining = (deadline - time.monotonic()) if deadline is not None else None
+                    if remaining is not None and remaining <= 0:
+                        raise LLMNotReadyError(
+                            f"LLM is still {not_ready_state}; timed out waiting for it to become ready."
+                        ) from exc
+                    logger.info(
+                        "LLM not ready (%s) during request; waiting for LLM to become ready...",
+                        not_ready_state,
                     )
-                    resp.raise_for_status()
-                    result = resp.json()
-                if not item.future.done():
-                    item.future.set_result(result)
+                    ready = await wait_for_llm_ready(timeout=remaining, delay_first=True)
+                    if not ready:
+                        raise LLMNotReadyError(
+                            f"LLM is still {_llm_state}; timed out waiting for it to become ready."
+                        ) from exc
         except Exception as exc:
             if not item.future.done():
                 item.future.set_exception(exc)
         finally:
             _in_flight = False
             _queue.task_done()
-            await asyncio.sleep(_COOLDOWN_SEC)
+            if sent_request and _COOLDOWN_SEC > 0:
+                await asyncio.sleep(_COOLDOWN_SEC)
 
 
 def _ensure_worker() -> asyncio.PriorityQueue[_QueuedRequest]:
@@ -118,6 +325,8 @@ def get_queue_stats() -> dict[str, Any]:
     return {
         "queued": _queue.qsize() if _queue else 0,
         "in_flight": _in_flight,
+        "state": _llm_state,
+        "connected": _llm_state == "ready",
     }
 
 
@@ -181,8 +390,19 @@ async def chat_completion(
     tools: list[dict[str, Any]] | None = None,
     priority: Priority = Priority.NORMAL,
     on_token: Callable[[str], Awaitable[None]] | None = None,
+    wait_timeout: float | None = None,
 ) -> dict[str, Any]:
     global _seq_counter
+    remaining_wait = wait_timeout
+    if wait_timeout is not None and not is_llm_ready():
+        start_mono = time.monotonic()
+        ready = await wait_for_llm_ready(timeout=wait_timeout)
+        if not ready:
+            raise LLMNotReadyError(
+                f"LLM is still {_llm_state}; timed out waiting for it to become ready."
+            )
+        remaining_wait = max(0.0, wait_timeout - (time.monotonic() - start_mono))
+
     q = _ensure_worker()
     safe_messages = compact_messages_for_ctx(messages, max_tokens=max_tokens, has_tools=bool(tools))
     payload: dict[str, Any] = {
@@ -200,15 +420,18 @@ async def chat_completion(
     loop = asyncio.get_running_loop()
     fut: asyncio.Future[dict[str, Any]] = loop.create_future()
     _seq_counter += 1
-    await q.put(_QueuedRequest(priority=int(priority), seq=_seq_counter, payload=payload, future=fut, on_token=on_token))
+    await q.put(
+        _QueuedRequest(
+            priority=int(priority),
+            seq=_seq_counter,
+            payload=payload,
+            future=fut,
+            on_token=on_token,
+            wait_timeout=remaining_wait,
+        )
+    )
     return await fut
 
 
 async def llm_health() -> bool:
-    base = settings.llm_base_url.removesuffix("/v1")
-    try:
-        async with httpx.AsyncClient(timeout=3.0) as client:
-            resp = await client.get(f"{base}/health")
-            return resp.status_code == 200
-    except Exception:
-        return False
+    return (await probe_llm_status()) == "ready"

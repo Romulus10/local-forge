@@ -1,7 +1,7 @@
 from pathlib import Path
 import pytest
 
-from app import agent, worker
+from app import agent, llm, worker
 from app.config import settings
 from app.db import init_db
 
@@ -16,5 +16,6 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     worker.reset_retry_state()
     worker._current_job = None
     agent.reset_agent_busy_state()
+    llm.reset_llm_state("ready")
     init_db()
     return tmp_path
