@@ -16,7 +16,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libssl3 \
     zlib1g \
     libkrb5-3 \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && git config --system --add safe.directory '*'
 
 # Node.js 22 LTS, npm/npx, and global TypeScript compiler (tsc)
 COPY --from=node_base /usr/local/bin/node /usr/local/bin/node
