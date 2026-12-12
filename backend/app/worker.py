@@ -1,16 +1,25 @@
 """Single-file Kanban worker loop, work queue, and crash recovery."""
 import asyncio
+import logging
 from typing import Any
 
 from .db import get_conn, get_unmet_blockers, utc_now
 from .inbox import create_inbox_item
 from .planner import decompose_breakdown_card, run_triage_discovery
 
+logger = logging.getLogger(__name__)
+
 _STAGE_ORDER = [("triage", "Discovery & Planning"), ("breakdown", "Breakdown"), ("ready", "Execution"), ("in_progress", "In Progress")]
 _STAGE_LABELS = dict(_STAGE_ORDER)
 _QUEUED_STATUSES = tuple(_STAGE_LABELS.keys())
 _current_job: dict[str, Any] | None = None
-_failed_cards: set[tuple[int, str]] = set()  # skipped until restart so one bad ticket cannot block the queue
+_failed_cards: set[tuple[int, str]] = set()  # skipped until cleared or restarted so one bad ticket cannot block the queue
+
+
+def clear_failed_card(card_id: int) -> None:
+    """Clear any skip entries for a card so manual retries can run immediately."""
+    for entry in [e for e in _failed_cards if e[0] == card_id]:
+        _failed_cards.discard(entry)
 
 
 async def update_current_job_label(card_id: int, stage_label: str) -> None:
@@ -73,6 +82,12 @@ async def _next_job() -> dict[str, Any] | None:
     return await asyncio.to_thread(_next_job_sync)
 
 
+def _get_card_status_sync(card_id: int) -> str | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT status FROM cards WHERE id = ?", (card_id,)).fetchone()
+    return row["status"] if row else None
+
+
 async def _run_job(job: dict[str, Any]) -> None:
     from .agent import emit, execute_kanban_card
     card = job["card"]
@@ -89,6 +104,27 @@ async def _run_job(job: dict[str, Any]) -> None:
             await emit({"type": "inbox_updated", "data": {"card_id": card["id"]}})
     else:
         await execute_kanban_card(card)
+
+
+async def _fail_job_card(job_info: dict[str, Any], reason: str) -> None:
+    from .agent import emit
+    card_id = job_info["card_id"]
+    stage = job_info["stage"]
+    _failed_cards.add((card_id, stage))
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE cards SET status = 'on_deck', updated_at = ? WHERE id = ? AND status IN ('triage', 'breakdown', 'ready', 'in_progress')",
+            (utc_now(), card_id),
+        )
+    create_inbox_item(
+        job_info["project_id"],
+        card_id,
+        "blocker",
+        f"{job_info['stage_label']} failed: {job_info['title']}",
+        f"Moved back to On Deck. {reason}",
+    )
+    await emit({"type": "card_updated", "data": {"id": card_id, "status": "on_deck"}})
+    await emit({"type": "inbox_updated", "data": {"card_id": card_id}})
 
 
 MAX_RUN_ATTEMPTS = 3
@@ -125,54 +161,89 @@ def recover_interrupted_work() -> list[dict[str, Any]]:
     return recovered
 
 
+async def _run_worker_iteration() -> bool:
+    """Pick and run at most one queued job. Returns True if a job was picked up."""
+    from .agent import acquire_agent_busy, emit, release_agent_busy
+    global _current_job
+
+    job = await _next_job()
+    if not job:
+        return False
+
+    card = job["card"]
+    job_info: dict[str, Any] = {
+        "card_id": card["id"],
+        "project_id": card["project_id"],
+        "title": card["title"],
+        "stage": job["stage"],
+        "stage_label": job["stage_label"],
+        "started_at": utc_now(),
+    }
+    _current_job = job_info
+    logger.info(
+        "Starting worker job: card #%s (%s) stage=%s",
+        job_info["card_id"],
+        job_info["title"],
+        job_info["stage"],
+    )
+    await acquire_agent_busy(card["project_id"], card["id"])
+    await emit({"type": "queue_updated", "data": {}})
+    try:
+        await _run_job(job)
+        after_status = await asyncio.to_thread(_get_card_status_sync, card["id"])
+        if after_status == job_info["stage"]:
+            reason = (
+                f"Worker completed stage '{job_info['stage']}' without advancing card #{card['id']} "
+                f"(status remained '{after_status}')."
+            )
+            logger.warning("%s Moving card to on_deck to prevent spin-loop.", reason)
+            await _fail_job_card(job_info, reason)
+            await emit({"type": "error", "data": reason})
+        else:
+            logger.info(
+                "Completed worker job: card #%s (%s) %s -> %s",
+                job_info["card_id"],
+                job_info["title"],
+                job_info["stage"],
+                after_status,
+            )
+    except Exception as exc:
+        logger.exception(
+            "Worker job failed: card #%s (%s) stage=%s",
+            job_info["card_id"],
+            job_info["title"],
+            job_info["stage"],
+        )
+        await _fail_job_card(job_info, f"Error: {exc}")
+        await emit({"type": "error", "data": f"Card #{card['id']} ({job_info['stage_label']}) failed: {exc}"})
+    finally:
+        _current_job = None
+        await release_agent_busy(card["project_id"], card["id"])
+        await emit({"type": "queue_updated", "data": {}})
+
+    return True
+
+
 async def kanban_worker_loop() -> None:
     """Process exactly ONE ticket at a time, in queue order (triage -> breakdown -> ready)."""
     from .agent import emit
-    global _current_job
     _kanban_running = True
     # Yield so FastAPI/Uvicorn finishes lifespan startup and binds its HTTP socket immediately.
     await asyncio.sleep(0.5)
     try:
-        await asyncio.to_thread(recover_interrupted_work)
+        recovered = await asyncio.to_thread(recover_interrupted_work)
+        if recovered:
+            logger.info("Recovered %d interrupted in_progress card(s) on startup", len(recovered))
     except Exception as exc:
+        logger.exception("Startup recovery failed")
         await emit({"type": "error", "data": f"recovery failed: {exc}"})
     while _kanban_running:
         worked = False
         try:
-            job = await _next_job()
-            if job:
-                worked = True
-                card = job["card"]
-                _current_job = {
-                    "card_id": card["id"], "project_id": card["project_id"], "title": card["title"],
-                    "stage": job["stage"], "stage_label": job["stage_label"], "started_at": utc_now(),
-                }
-                await emit({"type": "agent_status", "data": {"busy": True, "project_id": card["project_id"], "card_id": card["id"]}})
-                await emit({"type": "queue_updated", "data": {}})
-                try:
-                    await _run_job(job)
-                finally:
-                    _current_job = None
-                    await emit({"type": "agent_status", "data": {"busy": False, "project_id": card["project_id"], "card_id": card["id"]}})
-                    await emit({"type": "queue_updated", "data": {}})
+            worked = await _run_worker_iteration()
         except Exception as exc:
-            if _current_job:
-                _failed_cards.add((_current_job["card_id"], _current_job["stage"]))
-                with get_conn() as conn:
-                    conn.execute(
-                        "UPDATE cards SET status = 'on_deck', updated_at = ? WHERE id = ? AND status IN ('triage', 'breakdown', 'ready', 'in_progress')",
-                        (utc_now(), _current_job["card_id"]),
-                    )
-                create_inbox_item(
-                    _current_job["project_id"],
-                    _current_job["card_id"],
-                    "blocker",
-                    f"{_current_job['stage_label']} failed: {_current_job['title']}",
-                    f"Moved back to On Deck. Error: {exc}",
-                )
-                await emit({"type": "card_updated", "data": {"id": _current_job["card_id"], "status": "on_deck"}})
-            _current_job = None
-            await emit({"type": "error", "data": str(exc)})
+            logger.exception("Worker loop error outside job execution")
+            await emit({"type": "error", "data": f"Worker loop error: {exc}"})
             await emit({"type": "queue_updated", "data": {}})
 
         await asyncio.sleep(1.0 if worked else 3.0)
