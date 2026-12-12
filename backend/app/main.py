@@ -183,25 +183,28 @@ def create_project(body: ProjectCreate) -> dict[str, Any]:
 
 
 @app.get("/api/cards")
-def list_all_cards(project_id: int | None = None) -> list[dict[str, Any]]:
+def list_all_cards(project_id: int | None = None, include_archived: bool = False) -> list[dict[str, Any]]:
     with get_conn() as conn:
+        archive_clause = "" if include_archived else "AND c.archived = 0"
         if project_id is not None:
             rows = conn.execute(
-                """
+                f"""
                 SELECT c.*, p.name AS project_name
                 FROM cards c
                 JOIN projects p ON p.id = c.project_id
-                WHERE c.project_id = ?
+                WHERE c.project_id = ? {archive_clause}
                 ORDER BY c.priority DESC, c.id ASC
                 """,
                 (project_id,),
             ).fetchall()
         else:
+            where_clause = "" if include_archived else "WHERE c.archived = 0"
             rows = conn.execute(
-                """
+                f"""
                 SELECT c.*, p.name AS project_name
                 FROM cards c
                 JOIN projects p ON p.id = c.project_id
+                {where_clause}
                 ORDER BY c.priority DESC, c.id ASC
                 """
             ).fetchall()
@@ -209,10 +212,11 @@ def list_all_cards(project_id: int | None = None) -> list[dict[str, Any]]:
 
 
 @app.get("/api/projects/{project_id}/cards")
-def list_cards(project_id: int) -> list[dict[str, Any]]:
+def list_cards(project_id: int, include_archived: bool = False) -> list[dict[str, Any]]:
     with get_conn() as conn:
+        archive_clause = "" if include_archived else "AND archived = 0"
         rows = conn.execute(
-            "SELECT * FROM cards WHERE project_id = ? ORDER BY priority DESC, id ASC",
+            f"SELECT * FROM cards WHERE project_id = ? {archive_clause} ORDER BY priority DESC, id ASC",
             (project_id,),
         ).fetchall()
         return [enrich_card_dependencies(conn, dict(r)) for r in rows]
@@ -405,6 +409,114 @@ async def delete_card(card_id: int) -> dict[str, bool]:
     await emit({"type": "card_updated", "data": {"id": card_id, "deleted": True}})
     await emit({"type": "queue_updated", "data": {}})
     return {"ok": True}
+
+
+@app.post("/api/cards/{card_id}/archive")
+async def archive_card(card_id: int) -> dict[str, Any]:
+    now = utc_now()
+    with get_conn() as conn:
+        existing = conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Card not found")
+        if existing["status"] == "in_progress":
+            raise HTTPException(status_code=409, detail=f"Card #{card_id} cannot be archived while in_progress")
+        active_child = conn.execute(
+            "SELECT id FROM cards WHERE parent_card_id = ? AND status = 'in_progress' LIMIT 1",
+            (card_id,),
+        ).fetchone()
+        if active_child:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Card #{card_id} cannot be archived while subtask #{active_child['id']} is in_progress",
+            )
+        target_rows = conn.execute(
+            "SELECT id FROM cards WHERE (id = ? OR parent_card_id = ?) AND archived = 0",
+            (card_id, card_id),
+        ).fetchall()
+        archived_ids = [r["id"] for r in target_rows]
+        conn.execute(
+            "UPDATE cards SET archived = 1, updated_at = ? WHERE id = ? OR parent_card_id = ?",
+            (now, card_id, card_id),
+        )
+        updated_rows = conn.execute(
+            "SELECT * FROM cards WHERE id = ? OR parent_card_id = ?",
+            (card_id, card_id),
+        ).fetchall()
+        updated_cards = [enrich_card_dependencies(conn, dict(r)) for r in updated_rows]
+    for card in updated_cards:
+        await emit({"type": "card_updated", "data": card})
+    await emit({"type": "queue_updated", "data": {}})
+    return {"ok": True, "archived_ids": archived_ids}
+
+
+@app.post("/api/cards/{card_id}/unarchive")
+async def unarchive_card(card_id: int) -> dict[str, Any]:
+    now = utc_now()
+    with get_conn() as conn:
+        existing = conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Card not found")
+        target_rows = conn.execute(
+            "SELECT id FROM cards WHERE (id = ? OR parent_card_id = ?) AND archived = 1",
+            (card_id, card_id),
+        ).fetchall()
+        unarchived_ids = [r["id"] for r in target_rows]
+        conn.execute(
+            "UPDATE cards SET archived = 0, updated_at = ? WHERE id = ? OR parent_card_id = ?",
+            (now, card_id, card_id),
+        )
+        updated_rows = conn.execute(
+            "SELECT * FROM cards WHERE id = ? OR parent_card_id = ?",
+            (card_id, card_id),
+        ).fetchall()
+        updated_cards = [enrich_card_dependencies(conn, dict(r)) for r in updated_rows]
+    for card in updated_cards:
+        await emit({"type": "card_updated", "data": card})
+    await emit({"type": "queue_updated", "data": {}})
+    return {"ok": True, "unarchived_ids": unarchived_ids}
+
+
+@app.post("/api/cards/archive-done")
+async def archive_done_cards(project_id: int | None = None) -> dict[str, Any]:
+    now = utc_now()
+    with get_conn() as conn:
+        if project_id is not None:
+            done_rows = conn.execute(
+                "SELECT id FROM cards WHERE project_id = ? AND status = 'done' AND archived = 0",
+                (project_id,),
+            ).fetchall()
+        else:
+            done_rows = conn.execute(
+                "SELECT id FROM cards WHERE status = 'done' AND archived = 0"
+            ).fetchall()
+        archived_ids: list[int] = []
+        updated_cards: list[dict[str, Any]] = []
+        for row in done_rows:
+            cid = row["id"]
+            active_child = conn.execute(
+                "SELECT id FROM cards WHERE parent_card_id = ? AND status = 'in_progress' LIMIT 1",
+                (cid,),
+            ).fetchone()
+            if active_child:
+                continue
+            sub_rows = conn.execute(
+                "SELECT id FROM cards WHERE (id = ? OR parent_card_id = ?) AND archived = 0",
+                (cid, cid),
+            ).fetchall()
+            archived_ids.extend(r["id"] for r in sub_rows)
+            conn.execute(
+                "UPDATE cards SET archived = 1, updated_at = ? WHERE id = ? OR parent_card_id = ?",
+                (now, cid, cid),
+            )
+            for urow in conn.execute(
+                "SELECT * FROM cards WHERE id = ? OR parent_card_id = ?",
+                (cid, cid),
+            ).fetchall():
+                updated_cards.append(enrich_card_dependencies(conn, dict(urow)))
+    for card in updated_cards:
+        await emit({"type": "card_updated", "data": card})
+    await emit({"type": "queue_updated", "data": {}})
+    return {"ok": True, "archived_ids": archived_ids}
 
 
 @app.post("/api/projects/{project_id}/plan")

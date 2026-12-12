@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ArrowUpRight, Eye, FolderGit2, GitBranch, Trash2 } from "lucide-react";
+import { Archive, ArchiveRestore, ArrowUpRight, Eye, FolderGit2, GitBranch, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { Card, CardStatus, Project } from "../types";
 import { PRIORITY_OPTIONS, getPriorityMeta } from "../priority";
@@ -117,16 +117,20 @@ export default function KanbanBoard({
 }: Props) {
   const [draggingCardId, setDraggingCardId] = useState<number | null>(null);
   const [dragOverCol, setDragOverCol] = useState<CardStatus | null>(null);
+  const [showArchived, setShowArchived] = useState(false);
 
   const projectNamesById = new Map(projects.map((p) => [p.id, p.name]));
   const visibleColumns =
     globalMode && inFlightOnly
       ? COLUMNS.filter((col) => IN_FLIGHT_STATUSES.includes(col.key))
       : COLUMNS;
-  const filteredCards =
+  const projectFilteredCards =
     globalMode && projectFilterId !== null
       ? cards.filter((c) => c.project_id === projectFilterId)
       : cards;
+  const filteredCards = showArchived
+    ? projectFilteredCards
+    : projectFilteredCards.filter((c) => !c.archived);
   const inFlightCount = filteredCards.filter((c) => IN_FLIGHT_STATUSES.includes(c.status)).length;
 
   return (
@@ -209,6 +213,28 @@ export default function KanbanBoard({
             </button>
           </div>
         )}
+        <button
+          type="button"
+          className={showArchived ? "accent-cyan" : ""}
+          aria-pressed={showArchived}
+          onClick={async () => {
+            const next = !showArchived;
+            setShowArchived(next);
+            if (next) {
+              try {
+                const all = await api.listAllCards(globalMode ? projectFilterId : null, true);
+                setCards(all);
+              } catch (err) {
+                onError?.(extractErrorMessage(err));
+              }
+            }
+          }}
+          title="Show archived tasks"
+          style={{ fontSize: 12, padding: "5px 10px" }}
+        >
+          <Archive size={12} style={{ verticalAlign: "middle", marginRight: 4 }} />
+          {showArchived ? "Hide archived" : "Show archived"}
+        </button>
       </div>
 
       <div
@@ -280,7 +306,29 @@ export default function KanbanBoard({
                   {colCards.length}
                 </span>
               </span>
-              <span style={{ fontSize: 9, color: "var(--muted)", letterSpacing: "0.05em" }}>{col.badge}</span>
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                {col.key === "done" && colCards.some((c) => !c.archived) && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        const res = await api.archiveDoneCards(globalMode ? projectFilterId : null);
+                        const archivedSet = new Set(res.archived_ids);
+                        setCards((prev) =>
+                          prev.map((x) => (archivedSet.has(x.id) ? { ...x, archived: 1 } : x))
+                        );
+                      } catch (err) {
+                        onError?.(extractErrorMessage(err));
+                      }
+                    }}
+                    title="Archive all done tasks"
+                    style={{ fontSize: 10, padding: "2px 6px" }}
+                  >
+                    Archive all
+                  </button>
+                )}
+                <span style={{ fontSize: 9, color: "var(--muted)", letterSpacing: "0.05em" }}>{col.badge}</span>
+              </span>
             </div>
             {colCards
               .map((c) => {
@@ -463,6 +511,50 @@ export default function KanbanBoard({
                         >
                           Promote {onDeckChildren.length} Subtasks to Ready
                         </button>
+                      )}
+                      {c.archived ? (
+                        <button
+                          type="button"
+                          title="Unarchive task"
+                          onClick={async (e) => {
+                            e.stopPropagation();
+                            try {
+                              const res = await api.unarchiveCard(c.id);
+                              const unarchivedSet = new Set(res.unarchived_ids);
+                              setCards((prev) =>
+                                prev.map((x) => (unarchivedSet.has(x.id) ? { ...x, archived: 0 } : x))
+                              );
+                            } catch (err) {
+                              onError?.(extractErrorMessage(err));
+                            }
+                          }}
+                          style={{ fontSize: 11, padding: "2px 6px" }}
+                        >
+                          <ArchiveRestore size={11} />
+                        </button>
+                      ) : (
+                        c.status !== "in_progress" &&
+                        !children.some((ch) => ch.status === "in_progress") && (
+                          <button
+                            type="button"
+                            title="Archive task"
+                            onClick={async (e) => {
+                              e.stopPropagation();
+                              try {
+                                const res = await api.archiveCard(c.id);
+                                const archivedSet = new Set(res.archived_ids);
+                                setCards((prev) =>
+                                  prev.map((x) => (archivedSet.has(x.id) ? { ...x, archived: 1 } : x))
+                                );
+                              } catch (err) {
+                                onError?.(extractErrorMessage(err));
+                              }
+                            }}
+                            style={{ fontSize: 11, padding: "2px 6px" }}
+                          >
+                            <Archive size={11} />
+                          </button>
+                        )
                       )}
                       <button
                         onClick={(e) => {
