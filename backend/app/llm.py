@@ -198,7 +198,7 @@ async def llm_health_monitor_loop() -> None:
 async def _stream_chat(
     client: httpx.AsyncClient,
     payload: dict[str, Any],
-    on_token: Callable[[str], Awaitable[None]],
+    on_token: Callable[[str], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:
     content_parts: list[str] = []
     tool_calls_map: dict[int, dict[str, Any]] = {}
@@ -222,7 +222,8 @@ async def _stream_chat(
             tok = delta.get("content")
             if tok:
                 content_parts.append(tok)
-                await on_token(tok)
+                if on_token is not None:
+                    await on_token(tok)
             for tc in delta.get("tool_calls") or []:
                 idx = int(tc.get("index", 0))
                 entry = tool_calls_map.setdefault(
@@ -269,15 +270,7 @@ async def _queue_worker() -> None:
                 _in_flight = True
                 try:
                     async with httpx.AsyncClient(timeout=settings.llm_timeout) as client:
-                        if item.on_token is not None:
-                            result = await _stream_chat(client, item.payload, item.on_token)
-                        else:
-                            resp = await client.post(
-                                f"{settings.llm_base_url}/chat/completions",
-                                json=item.payload,
-                            )
-                            resp.raise_for_status()
-                            result = resp.json()
+                        result = await _stream_chat(client, item.payload, item.on_token)
                     sent_request = True
                     if not item.future.done():
                         item.future.set_result(result)
@@ -414,8 +407,7 @@ async def chat_completion(
     if tools:
         payload["tools"] = tools
         payload["tool_choice"] = "auto"
-    if on_token is not None:
-        payload["stream"] = True
+    payload["stream"] = True
 
     loop = asyncio.get_running_loop()
     fut: asyncio.Future[dict[str, Any]] = loop.create_future()
