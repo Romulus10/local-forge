@@ -399,9 +399,12 @@ async def delete_card(card_id: int) -> dict[str, bool]:
             proj = conn.execute("SELECT path FROM projects WHERE id = ?", (row["project_id"],)).fetchone()
             wt = Path(row["worktree_path"])
             if proj and wt.exists():
+                from .git_ops import _git_env
+
                 subprocess.run(
                     ["git", "worktree", "remove", "--force", str(wt)],
                     cwd=Path(proj["path"]),
+                    env=_git_env(),
                     capture_output=True,
                 )
         conn.execute("DELETE FROM cards WHERE id = ?", (card_id,))

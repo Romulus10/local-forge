@@ -81,6 +81,11 @@ def _git_env(cfg: dict[str, str] | None = None, extra: dict[str, str] | None = N
     env["GIT_COMMITTER_NAME"] = c["author_name"]
     env["GIT_COMMITTER_EMAIL"] = c["author_email"]
     env["GIT_TERMINAL_PROMPT"] = "0"
+    # Trust mounted repositories regardless of host/container UID mismatch
+    count = int(env.get("GIT_CONFIG_COUNT", "0"))
+    env[f"GIT_CONFIG_KEY_{count}"] = "safe.directory"
+    env[f"GIT_CONFIG_VALUE_{count}"] = "*"
+    env["GIT_CONFIG_COUNT"] = str(count + 1)
     if extra:
         env.update(extra)
     return env

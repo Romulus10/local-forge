@@ -355,17 +355,20 @@ async def execute_kanban_card(card: Any) -> None:
 
         def _get_worktree_diff(path: str) -> tuple[str, str]:
             import subprocess
+            from .git_ops import _git_env
+
+            env = _git_env()
             st = subprocess.run(
-                ["git", "status", "--porcelain"], cwd=path, capture_output=True, text=True, timeout=15
+                ["git", "status", "--porcelain"], cwd=path, env=env, capture_output=True, text=True, timeout=15
             )
             df = subprocess.run(
-                ["git", "diff", "HEAD"], cwd=path, capture_output=True, text=True, timeout=15
+                ["git", "diff", "HEAD"], cwd=path, env=env, capture_output=True, text=True, timeout=15
             )
             status_out = st.stdout.strip()
             diff_out = df.stdout.strip()
             if not diff_out:
                 diff_out = subprocess.run(
-                    ["git", "diff"], cwd=path, capture_output=True, text=True, timeout=15
+                    ["git", "diff"], cwd=path, env=env, capture_output=True, text=True, timeout=15
                 ).stdout.strip()
             return status_out, diff_out
 
