@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Check, Edit3, FileCode, GitBranch, GitCommit, MessageSquarePlus, Rocket, Save, Trash2, X } from "lucide-react";
+import { Check, Edit3, FileCode, GitBranch, GitCommit, MessageSquarePlus, Save, Trash2, X } from "lucide-react";
 import { api } from "../api";
 import { Card, CardDiffResponse, DiffFile, ReviewComment } from "../types";
 
@@ -19,15 +19,6 @@ export function ReviewModal({ card, onClose, onSubmitted }: Props) {
   const [comments, setComments] = useState<ReviewComment[]>([]);
   const [lineInput, setLineInput] = useState("");
   const [commentInput, setCommentInput] = useState("");
-
-  // Flexible Git Worktree Ship controls
-  const [commitMsg, setCommitMsg] = useState(`feat: ${card.title} (#${card.id})`);
-  const [mergeToBase, setMergeToBase] = useState(true);
-  const [squash, setSquash] = useState(false);
-  const [pushToOrigin, setPushToOrigin] = useState(false);
-  const [cleanupWorktree, setCleanupWorktree] = useState(true);
-  const [shipping, setShipping] = useState(false);
-  const [shipError, setShipError] = useState("");
 
   const loadDiff = async () => {
     const res = await api.getCardDiff(card.id);
@@ -79,7 +70,6 @@ export function ReviewModal({ card, onClose, onSubmitted }: Props) {
     onClose();
   };
 
-  const isRootCard = diffMeta?.is_root_card ?? card.parent_card_id === null;
   const branchName = diffMeta?.branch_name ?? card.branch_name;
   const baseBranch = diffMeta?.base_branch ?? card.base_branch ?? "main";
 
