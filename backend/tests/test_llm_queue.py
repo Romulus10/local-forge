@@ -299,3 +299,143 @@ async def test_bounded_wait_timeout_raises_llm_not_ready_and_mindmap_returns_503
     resp = client.post("/api/projects/1/mindmap/annotate", json={"path": ".", "symbols": []})
     assert resp.status_code == 503
     assert "loading the model" in resp.json()["detail"].lower()
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_split_utf8_and_malformed_json_chunks() -> None:
+    import json as _json
+
+    seen_tokens: list[str] = []
+
+    async def on_token(tok: str) -> None:
+        seen_tokens.append(tok)
+
+    class FaultyResp:
+        def raise_for_status(self) -> None:
+            pass
+
+        async def aiter_lines(self):
+            yield ": keep-alive"
+            yield ""
+            yield "event: ping"
+            # Malformed/truncated JSON line should be skipped without crashing
+            yield 'data: {"choices": [{"delta": {"content": "trunc'
+            # Multi-byte UTF-8 content
+            yield f"data: {_json.dumps({'choices': [{'delta': {'content': 'Hello 世界 🚀'}}]})}"
+            # Tool call split across chunks
+            yield f"data: {_json.dumps({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'call_1', 'function': {'name': 'read_'}}]}}]})}"
+            yield f"data: {_json.dumps({'choices': [{'delta': {'tool_calls': [{'index': 0, 'function': {'name': 'file', 'arguments': '{\"path\":'}}]}}]})}"
+            yield f"data: {_json.dumps({'choices': [{'delta': {'tool_calls': [{'index': 0, 'function': {'arguments': '\"a.py\"}'}}]}}]})}"
+            yield "data: [DONE]"
+
+    class FakeStreamCtx:
+        async def __aenter__(self):
+            return FaultyResp()
+
+        async def __aexit__(self, *args):
+            pass
+
+    class FakeClient:
+        def stream(self, method: str, url: str, json: dict):
+            return FakeStreamCtx()
+
+    res = await llm._stream_chat(FakeClient(), {"messages": []}, on_token=on_token)
+    msg = res["choices"][0]["message"]
+    assert msg["content"] == "Hello 世界 🚀"
+    assert seen_tokens == ["Hello 世界 🚀"]
+    assert msg["tool_calls"][0]["function"]["name"] == "read_file"
+    assert msg["tool_calls"][0]["function"]["arguments"] == '{"path":"a.py"}'
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_mid_stream_remote_protocol_error() -> None:
+    import json as _json
+    import httpx
+
+    class MidErrorResp:
+        def raise_for_status(self) -> None:
+            pass
+
+        async def aiter_lines(self):
+            yield f"data: {_json.dumps({'choices': [{'delta': {'content': 'partial'}}]})}"
+            raise httpx.RemoteProtocolError("peer closed connection without sending complete message body")
+
+    class FakeStreamCtx:
+        async def __aenter__(self):
+            return MidErrorResp()
+
+        async def __aexit__(self, *args):
+            pass
+
+    class FakeClient:
+        def stream(self, method: str, url: str, json: dict):
+            return FakeStreamCtx()
+
+    with pytest.raises(httpx.RemoteProtocolError):
+        await llm._stream_chat(FakeClient(), {"messages": []})
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_missing_done_marker() -> None:
+    import json as _json
+
+    class NoDoneResp:
+        def raise_for_status(self) -> None:
+            pass
+
+        async def aiter_lines(self):
+            yield f"data: {_json.dumps({'choices': [{'delta': {'content': 'alpha '}}]})}"
+            yield f"data: {_json.dumps({'choices': [{'delta': {'content': 'beta'}}]})}"
+
+    class FakeStreamCtx:
+        async def __aenter__(self):
+            return NoDoneResp()
+
+        async def __aexit__(self, *args):
+            pass
+
+    class FakeClient:
+        def stream(self, method: str, url: str, json: dict):
+            return FakeStreamCtx()
+
+    res = await llm._stream_chat(FakeClient(), {"messages": []})
+    assert res["choices"][0]["message"]["content"] == "alpha beta"
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_caller_task_cancel_mid_stream() -> None:
+    import json as _json
+
+    first_token_seen = asyncio.Event()
+    ctx_exited = False
+
+    class SlowResp:
+        def raise_for_status(self) -> None:
+            pass
+
+        async def aiter_lines(self):
+            yield f"data: {_json.dumps({'choices': [{'delta': {'content': 'first'}}]})}"
+            await asyncio.sleep(10)
+
+    class FakeStreamCtx:
+        async def __aenter__(self):
+            return SlowResp()
+
+        async def __aexit__(self, *args):
+            nonlocal ctx_exited
+            ctx_exited = True
+
+    class FakeClient:
+        def stream(self, method: str, url: str, json: dict):
+            return FakeStreamCtx()
+
+    async def on_token(tok: str) -> None:
+        first_token_seen.set()
+
+    task = asyncio.create_task(llm._stream_chat(FakeClient(), {"messages": []}, on_token=on_token))
+    await first_token_seen.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert ctx_exited is True
+

@@ -67,3 +67,43 @@ def test_run_command_uses_configured_timeout(tmp_path: Path, monkeypatch) -> Non
     res = execute_tool(proj, "run_command", {"command": "sleep 3"})
     assert "Tool error (run_command)" in res
     assert "timed out" in res
+
+
+def test_resolve_safe_blocks_symlink_escape(tmp_path: Path) -> None:
+    proj = tmp_path / "projects" / "demo"
+    proj.mkdir(parents=True, exist_ok=True)
+    outside = tmp_path / "secret.txt"
+    outside.write_text("TOP_SECRET", encoding="utf-8")
+
+    symlink_path = proj / "leak.txt"
+    symlink_path.symlink_to(outside)
+
+    read_res = execute_tool(proj, "read_file", {"path": "leak.txt"})
+    assert "escapes project workspace" in read_res
+
+    write_res = execute_tool(proj, "write_file", {"path": "leak.txt", "content": "overwrite"})
+    assert "escapes project workspace" in write_res
+    assert outside.read_text(encoding="utf-8") == "TOP_SECRET"
+
+
+def test_write_skill_markdown_and_put_skill_block_path_traversal(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+    from app.config import settings
+    from app.main import app
+    from app.memory import _write_skill_markdown
+
+    _write_skill_markdown("../../etc/passwd", "desc", "trig", "instr")
+    # Sanitized name stays inside settings.skills_dir
+    assert not (settings.skills_dir.parent.parent / "etc" / "passwd").exists()
+    sanitized = settings.skills_dir / "etc-passwd" / "SKILL.md"
+    assert sanitized.exists()
+
+    client = TestClient(app)
+    res = client.put(
+        "/api/skills/..%2F..%2Fevil",
+        json={"description": "d", "triggers": "t", "instructions": "i"},
+    )
+    # Either 404 (path rejected by router) or 200 (sanitized inside skills_dir), never escaping skills_dir
+    assert res.status_code in (200, 404)
+    assert not (settings.skills_dir.parent.parent / "evil").exists()
+

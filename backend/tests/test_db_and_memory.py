@@ -70,3 +70,66 @@ def test_schema_columns_present() -> None:
         skill_cols = [r["name"] for r in conn.execute("PRAGMA table_info(skills)").fetchall()]
     assert "parent_card_id" in card_cols
     assert "fail_count" in skill_cols
+
+
+def test_get_conn_enables_foreign_keys_and_busy_timeout() -> None:
+    with get_conn() as conn:
+        fk = conn.execute("PRAGMA foreign_keys").fetchone()[0]
+        bt = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+    assert fk == 1
+    assert bt == 5000
+
+
+def test_delete_card_cascades_to_dependencies_and_messages() -> None:
+    from app.db import add_card_dependency, utc_now
+
+    now = utc_now()
+    with get_conn() as conn:
+        c1 = conn.execute(
+            "INSERT INTO cards (project_id, title, status, created_at, updated_at) VALUES (1, 'Card 1', 'backlog', ?, ?)",
+            (now, now),
+        ).lastrowid
+        c2 = conn.execute(
+            "INSERT INTO cards (project_id, title, status, created_at, updated_at) VALUES (1, 'Card 2', 'backlog', ?, ?)",
+            (now, now),
+        ).lastrowid
+        add_card_dependency(conn, c1, c2)
+        conn.execute(
+            "INSERT INTO messages (project_id, card_id, role, content, created_at) VALUES (1, ?, 'user', 'hello', ?)",
+            (c1, now),
+        )
+
+    with get_conn() as conn:
+        conn.execute("DELETE FROM cards WHERE id = ?", (c1,))
+
+    with get_conn() as conn:
+        deps = conn.execute("SELECT * FROM card_dependencies WHERE card_id = ? OR blocker_card_id = ?", (c1, c1)).fetchall()
+        msgs = conn.execute("SELECT * FROM messages WHERE card_id = ?", (c1,)).fetchall()
+    assert deps == []
+    assert msgs == []
+
+
+def test_concurrent_writes_with_get_conn() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from app.db import utc_now
+
+    num_threads = 8
+    writes_per_thread = 20
+
+    def worker_fn(tid: int) -> None:
+        for i in range(writes_per_thread):
+            with get_conn() as conn:
+                conn.execute(
+                    "INSERT INTO memories (project_id, content, tags, created_at) VALUES (1, ?, 'stress', ?)",
+                    (f"thread-{tid}-item-{i}", utc_now()),
+                )
+
+    with ThreadPoolExecutor(max_workers=num_threads) as pool:
+        futures = [pool.submit(worker_fn, tid) for tid in range(num_threads)]
+        for fut in futures:
+            fut.result()
+
+    with get_conn() as conn:
+        count = conn.execute("SELECT COUNT(*) FROM memories WHERE tags = 'stress'").fetchone()[0]
+    assert count == num_threads * writes_per_thread
+

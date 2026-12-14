@@ -560,3 +560,51 @@ def test_health_and_ws_initial_sync_report_llm_state(monkeypatch: pytest.MonkeyP
         assert second["type"] == "llm_status"
         assert second["data"]["state"] == "loading"
         assert second["data"]["connected"] is False
+
+
+@pytest.mark.asyncio
+async def test_worker_vs_rest_race_does_not_overwrite_user_move(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import asyncio
+
+    proj = tmp_path / "projects" / "demo"
+    (proj / "race.py").write_text("X = 1\n", encoding="utf-8")
+
+    now = utc_now()
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at)
+            VALUES (1, 'Race task', 'Target files: race.py', 'ready', 5, ?, ?)
+            """,
+            (now, now),
+        )
+        card_id = cur.lastrowid
+
+    entered_job = asyncio.Event()
+    resume_job = asyncio.Event()
+
+    async def fake_chat(messages, **kwargs):
+        entered_job.set()
+        await resume_job.wait()
+        return {"choices": [{"message": {"content": "Done"}}]}
+
+    monkeypatch.setattr("app.agent.chat_completion", fake_chat)
+
+    worker_task = asyncio.create_task(worker._run_worker_iteration())
+    await entered_job.wait()
+
+    client = TestClient(app)
+    resp = client.patch(f"/api/cards/{card_id}", json={"status": "done"})
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "done"
+
+    resume_job.set()
+    worked = await worker_task
+    assert worked is True
+
+    with get_conn() as conn:
+        row = conn.execute("SELECT status FROM cards WHERE id = ?", (card_id,)).fetchone()
+    assert row["status"] == "done"
+
