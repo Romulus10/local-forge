@@ -206,13 +206,22 @@ async def run_agent_turn(
     await acquire_agent_busy(project_id, card_id)
 
     prio = Priority.HIGH if card_id is None else Priority.NORMAL
-    max_steps = 8 if card_id is not None else settings.max_agent_steps
+    max_steps = settings.max_agent_steps
 
     async def _on_token(delta: str) -> None:
         await emit({"type": "token", "data": {"project_id": project_id, "card_id": card_id, "delta": delta}})
 
     try:
-        for _ in range(max_steps):
+        for step_idx in range(max_steps):
+            remaining = max_steps - step_idx
+            if remaining == 3 and max_steps >= 6:
+                llm_messages.append({
+                    "role": "user",
+                    "content": (
+                        "[Budget Warning] You have 3 tool-call steps remaining in this turn. "
+                        "Prioritize applying your file edits now or wrapping up."
+                    ),
+                })
             resp = await chat_completion(llm_messages, tools=TOOL_DEFINITIONS, priority=prio, on_token=_on_token)
             choice = resp["choices"][0]["message"]
             content = choice.get("content") or ""
@@ -456,9 +465,15 @@ async def execute_kanban_card(card: Any) -> None:
             )
             moved = cur.rowcount > 0
         if moved:
+            hit_limit = "Reached maximum agent steps for this turn." in transcript
+            reason = (
+                "Execution hit the step budget limit without modifying any files"
+                if hit_limit
+                else "Execution finished without modifying any files"
+            )
             noop_msg = _save_message(
                 project_id, card_id, "tool",
-                "[no changes] Execution finished without modifying any files; returning ticket to Ready.",
+                f"[no changes] {reason}; returning ticket to On Deck.",
             )
             await emit({"type": "message", "data": noop_msg})
             await emit({"type": "card_updated", "data": {"id": card_id, "status": "on_deck"}})
