@@ -263,12 +263,19 @@ async def run_agent_turn(
             for tc in tool_calls:
                 fn_name = tc["function"]["name"]
                 raw_args = tc["function"].get("arguments", "{}")
+                args_error: str | None = None
                 try:
                     args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-                except Exception:
+                    if not isinstance(args, dict):
+                        args_error = f"Error: malformed JSON arguments for {fn_name} (expected JSON object, got {type(args).__name__}). Please retry with valid JSON."
+                except Exception as exc:
+                    args_error = f"Error: malformed JSON arguments for {fn_name}: {exc}. Please retry with valid JSON."
                     args = {}
 
-                result = await asyncio.to_thread(execute_tool, workspace_path, fn_name, args, project_id, card_id)
+                if args_error is not None:
+                    result = args_error
+                else:
+                    result = await asyncio.to_thread(execute_tool, workspace_path, fn_name, args, project_id, card_id)
                 tool_msg = _save_message(project_id, card_id, "tool", f"[{fn_name}] {result[:1500]}")
                 await emit({"type": "message", "data": tool_msg})
                 if fn_name == "send_inbox_report":

@@ -196,6 +196,25 @@ def execute_tool(
                 return "Error: 'search' string cannot be empty."
             count = original.count(search)
             if count == 0:
+                orig_lines = original.splitlines(keepends=True)
+                search_lines = search.splitlines()
+                if search_lines and len(search_lines) <= len(orig_lines):
+                    trimmed_search = [ln.strip() for ln in search_lines]
+                    matches: list[int] = []
+                    n = len(search_lines)
+                    for i in range(len(orig_lines) - n + 1):
+                        if [orig_lines[i + j].strip() for j in range(n)] == trimmed_search:
+                            matches.append(i)
+                    if len(matches) == 1:
+                        idx = matches[0]
+                        repl_text = replace
+                        if orig_lines[idx + n - 1].endswith("\n") and not repl_text.endswith("\n"):
+                            repl_text += "\n"
+                        updated = "".join(orig_lines[:idx]) + repl_text + "".join(orig_lines[idx + n :])
+                        target.write_text(updated, encoding="utf-8")
+                        return f"Replaced 1 block in {args['path']} (whitespace-normalized match)"
+                    if len(matches) > 1:
+                        return f"Error: whitespace-normalized search block matched {len(matches)} locations in {args['path']}; include more surrounding context lines."
                 return f"Error: exact search block not found in {args['path']}. Use read_file to inspect exact lines."
             if count > 1:
                 return f"Error: search block matched {count} locations in {args['path']}; include more surrounding context lines."
