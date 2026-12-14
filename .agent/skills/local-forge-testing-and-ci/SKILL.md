@@ -20,3 +20,7 @@ description: Project-specific testing, CI, and architectural invariants for Romu
    - `req()` already extracts `{"detail": "..."}` into `Error.message`. Components should display `err.message` directly rather than calling `JSON.parse(err.message)` again.
 5. **Nginx & Docker Compose (`frontend/nginx.conf`, `compose.yaml`)**:
    - `/api/` and `/ws` require `proxy_read_timeout 300s;` and `proxy_buffering off;` to avoid 60s 504 timeouts on long-running LLM/ship requests or idle WebSockets.
+
+6. **Branch-Only Workflow & Code Review Snapshots (`backend/app/git_ops.py`)**:
+   - Tasks run on branches directly in the main project repo (`ensure_parent_branch`) rather than Git worktrees, and always branch off `main`/`master` (failing fast if the repo has uncommitted changes).
+   - `auto_commit_subtask` captures `diff_snapshot` in SQLite before committing so `inspect_card_diff` can serve read-only diffs (`editable: false`) without touching the live working tree.
