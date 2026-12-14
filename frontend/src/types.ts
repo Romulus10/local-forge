@@ -31,7 +31,6 @@ export interface Card {
   description: string;
   status: CardStatus;
   priority: number;
-  worktree_path?: string | null;
   branch_name?: string | null;
   base_branch?: string | null;
   commit_sha?: string | null;
@@ -52,24 +51,15 @@ export interface DiffFile {
 
 export interface CardDiffResponse {
   is_git: boolean;
+  editable?: boolean;
   is_root_card?: boolean;
   root_card_id?: number;
-  worktree_active?: boolean;
-  worktree_path?: string | null;
   branch_name?: string | null;
   base_branch?: string | null;
   commit_sha?: string | null;
   has_origin?: boolean;
   commits?: string[];
   files: DiffFile[];
-}
-
-export interface ShipOptions {
-  commit_message: string;
-  merge_to_base: boolean;
-  squash: boolean;
-  push_to_origin: boolean;
-  cleanup_worktree: boolean;
 }
 
 export interface GitSettings {

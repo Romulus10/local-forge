@@ -17,6 +17,10 @@ async def test_worker_executes_in_progress_card_without_flickering(
 ) -> None:
     proj = tmp_path / "projects" / "demo"
     (proj / "hello.py").write_text("VALUE = 1\n", encoding="utf-8")
+    if (proj / ".git").exists():
+        import subprocess
+        subprocess.run(["git", "add", "-A"], cwd=proj, check=True)
+        subprocess.run(["git", "commit", "-m", "add hello"], cwd=proj, check=True)
 
     now = utc_now()
     with get_conn() as conn:

@@ -37,7 +37,6 @@ from .git_ops import (
     inspect_card_diff,
     resolve_card_workspace,
     save_git_settings,
-    ship_card_worktree,
 )
 from .inbox import create_inbox_item, get_inbox_item, list_inbox_items
 from .llm import (
@@ -626,29 +625,6 @@ def save_project_file(project_id: int, body: FileWriteRequest) -> dict[str, Any]
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(body.content, encoding="utf-8")
     return {"ok": True, "path": body.path}
-
-
-@app.post("/api/cards/{card_id}/ship")
-async def ship_card(card_id: int, body: ShipCardRequest) -> dict[str, Any]:
-    try:
-        res = await asyncio.to_thread(
-            ship_card_worktree,
-            card_id,
-            body.commit_message,
-            body.merge_to_base,
-            body.squash,
-            body.push_to_origin,
-            body.cleanup_worktree,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
-    except RuntimeError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-
-    await emit({"type": "card_updated", "data": {"id": card_id, "status": "done"}})
-    await emit({"type": "inbox_updated", "data": {"card_id": card_id}})
-    await emit({"type": "queue_updated", "data": {}})
-    return res
 
 
 @app.get("/api/git/settings")

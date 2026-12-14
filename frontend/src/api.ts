@@ -10,7 +10,6 @@ import { WorkQueue,
   MindMapNode,
   Project,
   ReviewComment,
-  ShipOptions,
   Skill,
 } from "./types";
 
@@ -116,14 +115,6 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ comments, approve }),
     }),
-  shipCard: (cardId: number, opts: ShipOptions) =>
-    req<{ ok: boolean; merged: boolean; pushed_ref: string | null; worktree_cleaned: boolean }>(
-      `/api/cards/${cardId}/ship`,
-      {
-        method: "POST",
-        body: JSON.stringify(opts),
-      }
-    ),
 
   getGitSettings: () => req<GitSettings>("/api/git/settings"),
   saveGitSettings: (body: { author_name?: string; author_email?: string; https_token?: string }) =>

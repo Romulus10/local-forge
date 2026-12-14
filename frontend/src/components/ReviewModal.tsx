@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Check, Edit3, FileCode, GitBranch, GitCommit, MessageSquarePlus, Rocket, Save, Trash2, X } from "lucide-react";
+import { Check, Edit3, FileCode, GitBranch, GitCommit, MessageSquarePlus, Save, Trash2, X } from "lucide-react";
 import { api } from "../api";
 import { Card, CardDiffResponse, DiffFile, ReviewComment } from "../types";
 
@@ -19,15 +19,6 @@ export function ReviewModal({ card, onClose, onSubmitted }: Props) {
   const [comments, setComments] = useState<ReviewComment[]>([]);
   const [lineInput, setLineInput] = useState("");
   const [commentInput, setCommentInput] = useState("");
-
-  // Flexible Git Worktree Ship controls
-  const [commitMsg, setCommitMsg] = useState(`feat: ${card.title} (#${card.id})`);
-  const [mergeToBase, setMergeToBase] = useState(true);
-  const [squash, setSquash] = useState(false);
-  const [pushToOrigin, setPushToOrigin] = useState(false);
-  const [cleanupWorktree, setCleanupWorktree] = useState(true);
-  const [shipping, setShipping] = useState(false);
-  const [shipError, setShipError] = useState("");
 
   const loadDiff = async () => {
     const res = await api.getCardDiff(card.id);
@@ -79,27 +70,6 @@ export function ReviewModal({ card, onClose, onSubmitted }: Props) {
     onClose();
   };
 
-  const handleShip = async () => {
-    setShipping(true);
-    setShipError("");
-    try {
-      await api.shipCard(card.id, {
-        commit_message: commitMsg,
-        merge_to_base: mergeToBase,
-        squash: mergeToBase && squash,
-        push_to_origin: pushToOrigin,
-        cleanup_worktree: cleanupWorktree,
-      });
-      onSubmitted();
-      onClose();
-    } catch (err) {
-      setShipError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setShipping(false);
-    }
-  };
-
-  const isRootCard = diffMeta?.is_root_card ?? card.parent_card_id === null;
   const branchName = diffMeta?.branch_name ?? card.branch_name;
   const baseBranch = diffMeta?.base_branch ?? card.base_branch ?? "main";
 
@@ -126,7 +96,7 @@ export function ReviewModal({ card, onClose, onSubmitted }: Props) {
 
           <div style={{ display: "flex", gap: 8 }}>
             {comments.length === 0 ? (
-              <button className={isRootCard && diffMeta?.worktree_active ? "" : "primary"} onClick={() => handleSubmit(true)}>
+              <button className="primary" onClick={() => handleSubmit(true)}>
                 <Check size={14} style={{ verticalAlign: "middle", marginRight: 4 }} />
                 Approve & Mark Done
               </button>
@@ -187,9 +157,11 @@ export function ReviewModal({ card, onClose, onSubmitted }: Props) {
               <span style={{ fontSize: 12, fontFamily: "monospace" }}>{activeFile?.path ?? "No file selected"}</span>
               <div style={{ display: "flex", gap: 6 }}>
                 <button className={mode === "diff" ? "primary" : ""} onClick={() => setMode("diff")}>Diff</button>
-                <button className={mode === "edit" ? "primary" : ""} onClick={() => setMode("edit")}>
-                  <Edit3 size={12} style={{ verticalAlign: "middle", marginRight: 4 }} /> Edit
-                </button>
+                {diffMeta?.editable !== false && (
+                  <button className={mode === "edit" ? "primary" : ""} onClick={() => setMode("edit")}>
+                    <Edit3 size={12} style={{ verticalAlign: "middle", marginRight: 4 }} /> Edit
+                  </button>
+                )}
                 {mode === "edit" && activeFile && (
                   <button className="primary" onClick={handleSaveFile} disabled={saving}>
                     <Save size={12} style={{ verticalAlign: "middle", marginRight: 4 }} />
@@ -245,58 +217,6 @@ export function ReviewModal({ card, onClose, onSubmitted }: Props) {
                 </div>
               ))}
             </div>
-
-            {/* Flexible Parent Worktree Commit / Merge / Push Panel */}
-            {isRootCard && comments.length === 0 && diffMeta?.is_git && (
-              <div style={{ borderTop: "1px solid var(--border)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
-                <div style={{ fontSize: 11, fontWeight: 700, color: "var(--amber)", textTransform: "uppercase", letterSpacing: "0.05em" }}>
-                  Commit & Ship Worktree
-                </div>
-                <input
-                  value={commitMsg}
-                  onChange={(e) => setCommitMsg(e.target.value)}
-                  placeholder="Commit / merge message..."
-                />
-
-                {diffMeta.worktree_active && (
-                  <>
-                    <label style={{ fontSize: 12, display: "flex", alignItems: "center", gap: 6 }}>
-                      <input type="checkbox" checked={mergeToBase} onChange={(e) => setMergeToBase(e.target.checked)} />
-                      Merge into <code>{baseBranch}</code>
-                    </label>
-                    {mergeToBase && (
-                      <label style={{ fontSize: 12, display: "flex", alignItems: "center", gap: 6, paddingLeft: 16 }}>
-                        <input type="checkbox" checked={squash} onChange={(e) => setSquash(e.target.checked)} />
-                        Squash subtask commits
-                      </label>
-                    )}
-                  </>
-                )}
-
-                <label style={{ fontSize: 12, display: "flex", alignItems: "center", gap: 6 }}>
-                  <input type="checkbox" checked={pushToOrigin} onChange={(e) => setPushToOrigin(e.target.checked)} />
-                  Push to <code>origin</code> {!diffMeta.has_origin && <span style={{ fontSize: 10, color: "var(--muted)" }}>(no origin remote)</span>}
-                </label>
-
-                {diffMeta.worktree_active && (
-                  <label style={{ fontSize: 12, display: "flex", alignItems: "center", gap: 6 }}>
-                    <input type="checkbox" checked={cleanupWorktree} onChange={(e) => setCleanupWorktree(e.target.checked)} />
-                    Remove worktree & mark Done
-                  </label>
-                )}
-
-                {shipError && (
-                  <div style={{ fontSize: 11, color: "var(--red)", background: "rgba(255,107,107,0.12)", border: "1px solid var(--red)", borderRadius: 6, padding: 8 }}>
-                    {shipError}
-                  </div>
-                )}
-
-                <button className="primary" onClick={handleShip} disabled={shipping}>
-                  <Rocket size={13} style={{ verticalAlign: "middle", marginRight: 5 }} />
-                  {shipping ? "Shipping..." : "Commit & Ship"}
-                </button>
-              </div>
-            )}
           </div>
         </div>
       </div>
