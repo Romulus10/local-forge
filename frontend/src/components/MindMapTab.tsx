@@ -79,19 +79,10 @@ export function MindMapTab({ projectId, llmStatus, onCardCreated }: Props) {
       const res = await api.annotateMindMapNode(projectId, selected.id, selected.symbols);
       setAnnotations((prev) => ({ ...prev, [selected.id]: res.summary }));
     } catch (err) {
-      let msg = "LLM is still warming up; please try again shortly.";
-      if (err instanceof Error && err.message) {
-        try {
-          const parsed = JSON.parse(err.message);
-          if (typeof parsed?.detail === "string" && parsed.detail.trim()) {
-            msg = parsed.detail.trim();
-          } else {
-            msg = err.message;
-          }
-        } catch {
-          msg = err.message;
-        }
-      }
+      const msg =
+        err instanceof Error && err.message.trim()
+          ? err.message.trim()
+          : "LLM is still warming up; please try again shortly.";
       setAnnotateNotice(msg);
     } finally {
       setAnnotating(false);

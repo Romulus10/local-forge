@@ -102,48 +102,80 @@ export default function App() {
 
   useEffect(() => {
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
-    ws.onmessage = (ev) => {
-      const event = JSON.parse(ev.data);
-      if (event.type === "message") {
-        const msg: Message = event.data;
-        if (activeProject && msg.project_id === activeProject.id && msg.card_id === selectedCardId) {
-          setMessages((prev) => [...prev, msg]);
-          setStreamingContent("");
+    let cancelled = false;
+    let ws: WebSocket | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let attempt = 0;
+
+    const connect = () => {
+      if (cancelled) return;
+      ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+      ws.onopen = () => {
+        attempt = 0;
+      };
+      ws.onmessage = (ev) => {
+        let event: { type: string; data?: any };
+        try {
+          event = JSON.parse(ev.data);
+        } catch {
+          return;
         }
-      } else if (event.type === "token") {
-        const d = event.data;
-        if (activeProject && d?.project_id === activeProject.id && (d?.card_id ?? null) === selectedCardId && d?.delta) {
-          setStreamingContent((prev) => prev + d.delta);
+        if (event.type === "message") {
+          const msg: Message = event.data;
+          if (activeProject && msg.project_id === activeProject.id && msg.card_id === selectedCardId) {
+            setMessages((prev) => [...prev, msg]);
+            setStreamingContent("");
+          }
+        } else if (event.type === "token") {
+          const d = event.data;
+          if (activeProject && d?.project_id === activeProject.id && (d?.card_id ?? null) === selectedCardId && d?.delta) {
+            setStreamingContent((prev) => prev + d.delta);
+          }
+        } else if (event.type === "card_updated") {
+          if (activeProject) api.listCards(activeProject.id).then(setCards);
+          refreshAllCards();
+          refreshInbox();
+        } else if (event.type === "inbox_updated") {
+          refreshInbox();
+        } else if (event.type === "learning_saved" && activeProject) {
+          api.listMemories(activeProject.id).then(setMemories);
+          api.listSkills().then(setSkills);
+        } else if (event.type === "queue_updated") {
+          setQueueKey((k) => k + 1);
+        } else if (event.type === "llm_status" && event.data) {
+          const state: LLMState = event.data.state ?? (event.data.connected ? "ready" : "starting");
+          setLlmStatus((prev) => ({
+            state,
+            connected: Boolean(event.data.connected ?? state === "ready"),
+            model: event.data.model ?? prev.model,
+          }));
+        } else if (event.type === "agent_status") {
+          const b = Boolean(event.data?.busy);
+          setBusy(b);
+          if (!b) setStreamingContent("");
+        } else if (event.type === "error") {
+          const msg = typeof event.data === "string" ? event.data : JSON.stringify(event.data ?? "Unknown worker error");
+          setWorkerError(msg);
         }
-      } else if (event.type === "card_updated") {
-        if (activeProject) api.listCards(activeProject.id).then(setCards);
-        refreshAllCards();
-        refreshInbox();
-      } else if (event.type === "inbox_updated") {
-        refreshInbox();
-      } else if (event.type === "learning_saved" && activeProject) {
-        api.listMemories(activeProject.id).then(setMemories);
-        api.listSkills().then(setSkills);
-      } else if (event.type === "queue_updated") {
-        setQueueKey((k) => k + 1);
-      } else if (event.type === "llm_status" && event.data) {
-        const state: LLMState = event.data.state ?? (event.data.connected ? "ready" : "starting");
-        setLlmStatus((prev) => ({
-          state,
-          connected: Boolean(event.data.connected ?? state === "ready"),
-          model: event.data.model ?? prev.model,
-        }));
-      } else if (event.type === "agent_status") {
-        const b = Boolean(event.data?.busy);
-        setBusy(b);
-        if (!b) setStreamingContent("");
-      } else if (event.type === "error") {
-        const msg = typeof event.data === "string" ? event.data : JSON.stringify(event.data ?? "Unknown worker error");
-        setWorkerError(msg);
-      }
+      };
+      ws.onerror = () => {
+        ws?.close();
+      };
+      ws.onclose = () => {
+        if (cancelled) return;
+        const delay = Math.min(1000 * 2 ** attempt, 30000);
+        attempt += 1;
+        reconnectTimer = setTimeout(connect, delay);
+      };
     };
-    return () => ws.close();
+
+    connect();
+
+    return () => {
+      cancelled = true;
+      if (reconnectTimer !== null) clearTimeout(reconnectTimer);
+      ws?.close();
+    };
   }, [activeProject, selectedCardId]);
 
   const unreadInboxCount = inboxItems.filter((i) => !i.is_read).length;
@@ -242,8 +274,12 @@ export default function App() {
   const handleSendChat = async () => {
     if (!activeProject || !chatInput.trim()) return;
     const text = chatInput.trim();
-    setChatInput("");
-    await api.sendChat(activeProject.id, text, selectedCardId);
+    try {
+      await api.sendChat(activeProject.id, text, selectedCardId);
+      setChatInput("");
+    } catch {
+      // Preserve chatInput on failure
+    }
   };
 
   const llmBadgeText =

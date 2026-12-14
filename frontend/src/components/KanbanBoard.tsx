@@ -41,14 +41,11 @@ export function projectTagColor(projectId: number): string {
 }
 
 function extractErrorMessage(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err ?? "Failed to update card status");
-  try {
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed.detail === "string") return parsed.detail;
-  } catch {
-    // Plain error string
+  if (err instanceof Error && err.message.trim()) {
+    return err.message;
   }
-  return raw || "Failed to update card status";
+  const raw = typeof err === "string" ? err : "";
+  return raw.trim() || "Failed to update card status";
 }
 
 function isStatusOptionDisabled(card: Card, target: CardStatus, children: Card[]): boolean {

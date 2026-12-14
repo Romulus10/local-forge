@@ -118,3 +118,73 @@ def test_isolated_parent_worktrees_subtask_commits_and_squash_ship_push(tmp_path
 
     # Parent2's isolated worktree is completely unaffected and still intact
     assert wt2.exists()
+
+
+def test_ship_card_worktree_non_fast_forward_push_failure(tmp_path: Path) -> None:
+    import pytest
+    from app.git_ops import ship_card_worktree
+
+    proj = tmp_path / "projects" / "demo"
+    (proj / "core.py").write_text("VALUE = 0\n", encoding="utf-8")
+
+    client = TestClient(app)
+    card = client.post("/api/projects/1/cards", json={"title": "NFF Card", "status": "on_deck"}).json()
+    wt = ensure_parent_worktree(card["id"])
+
+    bare_origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "--bare", str(bare_origin)], check=True, capture_output=True)
+    subprocess.run(["git", "remote", "add", "origin", str(bare_origin)], cwd=proj, check=True, capture_output=True)
+    subprocess.run(["git", "push", "-u", "origin", "main"], cwd=proj, check=True, capture_output=True)
+
+    # Advance origin/main from another clone so proj's push is non-fast-forward
+    other = tmp_path / "other_clone"
+    subprocess.run(["git", "clone", "-b", "main", str(bare_origin), str(other)], check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Other"], cwd=other, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "other@example.com"], cwd=other, check=True, capture_output=True)
+    (other / "remote_only.txt").write_text("ahead\n", encoding="utf-8")
+    subprocess.run(["git", "add", "remote_only.txt"], cwd=other, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "remote ahead"], cwd=other, check=True, capture_output=True)
+    subprocess.run(["git", "push", "origin", "HEAD:main"], cwd=other, check=True, capture_output=True)
+
+    (wt / "feature.py").write_text("X = 1\n", encoding="utf-8")
+    auto_commit_subtask(card["id"], "Add feature.py")
+
+    with pytest.raises(RuntimeError, match="push|rejected|failed"):
+        ship_card_worktree(
+            card["id"],
+            commit_message="feat: nff",
+            merge_to_base=True,
+            squash=True,
+            push_to_origin=True,
+            cleanup_worktree=False,
+        )
+
+
+def test_ship_card_worktree_merge_conflict(tmp_path: Path) -> None:
+    import pytest
+    from app.git_ops import ship_card_worktree
+
+    proj = tmp_path / "projects" / "demo"
+    (proj / "conflict.py").write_text("LINE = 0\n", encoding="utf-8")
+
+    client = TestClient(app)
+    card = client.post("/api/projects/1/cards", json={"title": "Conflict Card", "status": "on_deck"}).json()
+    wt = ensure_parent_worktree(card["id"])
+    (wt / "conflict.py").write_text("LINE = 1\n", encoding="utf-8")
+    auto_commit_subtask(card["id"], "Worktree change")
+
+    # Conflicting commit on main
+    (proj / "conflict.py").write_text("LINE = 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "conflict.py"], cwd=proj, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "main conflicting change"], cwd=proj, check=True, capture_output=True)
+
+    with pytest.raises(RuntimeError, match="conflict"):
+        ship_card_worktree(
+            card["id"],
+            commit_message="feat: conflict",
+            merge_to_base=True,
+            squash=True,
+            push_to_origin=False,
+            cleanup_worktree=False,
+        )
+

@@ -450,16 +450,18 @@ async def execute_kanban_card(card: Any) -> None:
     if not made_changes:
         requeue_now = utc_now()
         with get_conn() as conn:
-            conn.execute(
-                "UPDATE cards SET status = 'on_deck', updated_at = ? WHERE id = ?",
+            cur = conn.execute(
+                "UPDATE cards SET status = 'on_deck', updated_at = ? WHERE id = ? AND status = 'in_progress'",
                 (requeue_now, card_id),
             )
-        noop_msg = _save_message(
-            project_id, card_id, "tool",
-            "[no changes] Execution finished without modifying any files; returning ticket to Ready.",
-        )
-        await emit({"type": "message", "data": noop_msg})
-        await emit({"type": "card_updated", "data": {"id": card_id, "status": "on_deck"}})
+            moved = cur.rowcount > 0
+        if moved:
+            noop_msg = _save_message(
+                project_id, card_id, "tool",
+                "[no changes] Execution finished without modifying any files; returning ticket to Ready.",
+            )
+            await emit({"type": "message", "data": noop_msg})
+            await emit({"type": "card_updated", "data": {"id": card_id, "status": "on_deck"}})
         return
 
     disabled = record_skill_outcome(used_skills, passed=verify_passed)
