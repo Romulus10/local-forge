@@ -157,9 +157,11 @@ export function ReviewModal({ card, onClose, onSubmitted }: Props) {
               <span style={{ fontSize: 12, fontFamily: "monospace" }}>{activeFile?.path ?? "No file selected"}</span>
               <div style={{ display: "flex", gap: 6 }}>
                 <button className={mode === "diff" ? "primary" : ""} onClick={() => setMode("diff")}>Diff</button>
-                <button className={mode === "edit" ? "primary" : ""} onClick={() => setMode("edit")}>
-                  <Edit3 size={12} style={{ verticalAlign: "middle", marginRight: 4 }} /> Edit
-                </button>
+                {diffMeta?.editable !== false && (
+                  <button className={mode === "edit" ? "primary" : ""} onClick={() => setMode("edit")}>
+                    <Edit3 size={12} style={{ verticalAlign: "middle", marginRight: 4 }} /> Edit
+                  </button>
+                )}
                 {mode === "edit" && activeFile && (
                   <button className="primary" onClick={handleSaveFile} disabled={saving}>
                     <Save size={12} style={{ verticalAlign: "middle", marginRight: 4 }} />

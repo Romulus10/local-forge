@@ -214,6 +214,24 @@ def auto_commit_subtask(card_id: int, title: str) -> str | None:
         return None
 
     _run_git(repo_root, ["add", "-A"], env=env)
+
+    # Capture diff snapshot before committing so code review never needs to touch the live working tree
+    snapshot_files: list[dict[str, Any]] = []
+    ns = _run_git(repo_root, ["diff", "--cached", "--name-status"], env=env)
+    for line in ns.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 2:
+            st, rel = parts[0].strip(), parts[-1].strip()
+            d_proc = _run_git(repo_root, ["diff", "--cached", "--", rel], env=env)
+            target = repo_root / rel
+            content = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
+            snapshot_files.append({
+                "path": rel,
+                "status": st,
+                "diff": d_proc.stdout or "(binary or empty)",
+                "content": content,
+            })
+
     msg = f"task(#{card_id}): {title}"
     commit = _run_git(repo_root, ["commit", "-m", msg], env=env)
     if commit.returncode != 0:
@@ -222,8 +240,13 @@ def auto_commit_subtask(card_id: int, title: str) -> str | None:
     sha_proc = _run_git(repo_root, ["rev-parse", "--short", "HEAD"], env=env)
     sha = sha_proc.stdout.strip() if sha_proc.returncode == 0 else None
     if sha:
+        import json
+        snapshot_json = json.dumps({"files": snapshot_files}) if snapshot_files else None
         with get_conn() as conn:
-            conn.execute("UPDATE cards SET commit_sha = ?, updated_at = ? WHERE id = ?", (sha, utc_now(), card_id))
+            conn.execute(
+                "UPDATE cards SET commit_sha = ?, diff_snapshot = ?, updated_at = ? WHERE id = ?",
+                (sha, snapshot_json, utc_now(), card_id),
+            )
     return sha
 
 
@@ -246,24 +269,29 @@ def inspect_card_diff(card_id: int) -> dict[str, Any]:
     commits: list[str] = []
     files: list[dict[str, Any]] = []
 
+    editable = True
     if is_git:
         remotes = _run_git(repo_root, ["remote"], env=env).stdout.splitlines()
         has_origin = "origin" in [r.strip() for r in remotes]
         base_ref = root.get("base_branch") or "HEAD"
         branch_name = root.get("branch_name")
+        cur_proc = _run_git(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"], env=env)
+        current_branch = cur_proc.stdout.strip() if cur_proc.returncode == 0 else ""
+        editable = (not branch_name) or (current_branch == branch_name)
 
         if branch_name and base_ref != "HEAD":
             log_proc = _run_git(repo_root, ["log", "--oneline", f"{base_ref}..{branch_name}"], env=env)
             if log_proc.returncode == 0 and log_proc.stdout.strip():
                 commits = [line.strip() for line in log_proc.stdout.splitlines()]
 
-        # Subtask with its own commit_sha and clean tree -> show that subtask's commit diff;
-        # Parent card (or dirty tree / no commit_sha) -> show full cumulative diff against base_ref!
+        # Serve stored diff_snapshot if present and either we're on another branch or it's a committed subtask
         is_child_with_sha = card["parent_card_id"] is not None and bool(card["commit_sha"])
         dirty_lines = _run_git(repo_root, ["status", "--porcelain"], env=env).stdout.splitlines()
-
-        changed_paths: dict[str, str] = {}
-        if is_child_with_sha and not dirty_lines:
+        if card.get("diff_snapshot") and (not editable or (is_child_with_sha and not dirty_lines)):
+            import json
+            snap = json.loads(card["diff_snapshot"])
+            files = snap.get("files", [])
+        elif is_child_with_sha and not dirty_lines:
             sha = card["commit_sha"]
             ns = _run_git(repo_root, ["show", "--name-status", "--format=", sha], env=env)
             for line in ns.stdout.splitlines():
@@ -323,6 +351,7 @@ def inspect_card_diff(card_id: int) -> dict[str, Any]:
 
     return {
         "is_git": is_git,
+        "editable": editable,
         "is_root_card": card["parent_card_id"] is None,
         "root_card_id": root["id"],
         "branch_name": root.get("branch_name"),

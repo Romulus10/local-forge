@@ -51,6 +51,7 @@ export interface DiffFile {
 
 export interface CardDiffResponse {
   is_git: boolean;
+  editable?: boolean;
   is_root_card?: boolean;
   root_card_id?: number;
   branch_name?: string | null;
