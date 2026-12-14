@@ -7,7 +7,7 @@ from typing import Any, Callable, Coroutine
 
 from .config import settings
 from .db import get_conn, utc_now
-from .git_ops import auto_commit_subtask, ensure_parent_worktree, get_root_card, resolve_card_workspace
+from .git_ops import auto_commit_subtask, ensure_parent_branch, get_root_card, resolve_card_workspace
 from .inbox import create_inbox_item
 from .llm import Priority, chat_completion
 from .memory import add_memory, extract_existing_paths, record_skill_outcome, reflect_and_learn, retrieve_context
@@ -347,9 +347,9 @@ async def execute_kanban_card(card: Any) -> None:
         except Exception:
             return None
 
-    # Provision (or reuse) the top-level parent's isolated Git worktree
-    wt_path = await asyncio.to_thread(ensure_parent_worktree, card_id)
-    before_head = await asyncio.to_thread(_get_head_sha, wt_path)
+    # Provision (or reuse) the top-level parent's Git branch
+    repo_path = await asyncio.to_thread(ensure_parent_branch, card_id)
+    before_head = await asyncio.to_thread(_get_head_sha, repo_path)
     await emit({"type": "card_updated", "data": {"id": card_id, "status": "in_progress"}})
 
     desc = card["description"] or "No extra details."

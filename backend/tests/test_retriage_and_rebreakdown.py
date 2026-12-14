@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 
 from app import worker
 from app.db import get_conn, utc_now
-from app.git_ops import ensure_parent_worktree
+from app.git_ops import ensure_parent_branch
 from app.main import app
 from app.planner import decompose_breakdown_card, run_triage_discovery
 from app.repomap import get_repo_map
@@ -415,7 +415,7 @@ async def test_retriage_inspects_active_parent_worktree_without_polluting_main_r
             (parent_id, now, now),
         ).lastrowid
 
-    wt_path = ensure_parent_worktree(parent_id)
+    wt_path = ensure_parent_branch(parent_id)
     (wt_path / "worktree_only.py").write_text("def from_worktree():\n    return 42\n", encoding="utf-8")
     assert not (proj / "worktree_only.py").exists()
 
