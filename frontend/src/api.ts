@@ -10,7 +10,6 @@ import { WorkQueue,
   MindMapNode,
   Project,
   ReviewComment,
-  ShipOptions,
   Skill,
 } from "./types";
 
