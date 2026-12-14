@@ -320,8 +320,20 @@ async def execute_kanban_card(card: Any) -> None:
             (card_id,),
         ).fetchall() if attempts > 1 else []
 
+    def _get_head_sha(path: str) -> str | None:
+        import subprocess
+        try:
+            res = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=path, capture_output=True, text=True, timeout=10,
+            )
+            return res.stdout.strip() if res.returncode == 0 else None
+        except Exception:
+            return None
+
     # Provision (or reuse) the top-level parent's isolated Git worktree
     wt_path = await asyncio.to_thread(ensure_parent_worktree, card_id)
+    before_head = await asyncio.to_thread(_get_head_sha, wt_path)
     await emit({"type": "card_updated", "data": {"id": card_id, "status": "in_progress"}})
 
     desc = card["description"] or "No extra details."
@@ -430,6 +442,25 @@ async def execute_kanban_card(card: Any) -> None:
     if commit_sha:
         c_msg = _save_message(project_id, card_id, "tool", f"[git worktree commit] {commit_sha} — task(#{card_id}): {card['title']}")
         await emit({"type": "message", "data": c_msg})
+
+    after_head = await asyncio.to_thread(_get_head_sha, wt_path)
+    made_changes = bool(commit_sha) or (
+        before_head is not None and after_head is not None and after_head != before_head
+    )
+    if not made_changes:
+        requeue_now = utc_now()
+        with get_conn() as conn:
+            conn.execute(
+                "UPDATE cards SET status = 'on_deck', updated_at = ? WHERE id = ?",
+                (requeue_now, card_id),
+            )
+        noop_msg = _save_message(
+            project_id, card_id, "tool",
+            "[no changes] Execution finished without modifying any files; returning ticket to Ready.",
+        )
+        await emit({"type": "message", "data": noop_msg})
+        await emit({"type": "card_updated", "data": {"id": card_id, "status": "on_deck"}})
+        return
 
     disabled = record_skill_outcome(used_skills, passed=verify_passed)
     if disabled:

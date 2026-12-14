@@ -31,11 +31,36 @@ async def test_worker_executes_in_progress_card_without_flickering(
 
     monkeypatch.setattr(settings, "execution_review_passes", 1)
 
+    turn_count = 0
+
     async def fake_chat(messages, **kwargs):
+        nonlocal turn_count
+        if turn_count == 0:
+            turn_count += 1
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "function": {
+                                        "name": "replace_in_file",
+                                        "arguments": '{"path": "hello.py", "old_text": "VALUE = 1", "new_text": "VALUE = 2"}',
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+        turn_count += 1
         return {"choices": [{"message": {"content": "LGTM"}}]}
 
     monkeypatch.setattr("app.agent.chat_completion", fake_chat)
     monkeypatch.setattr("app.memory.chat_completion", fake_chat)
+    monkeypatch.setattr("app.agent.auto_commit_subtask", lambda cid, title: "deadbeef")
 
     events: list[dict[str, Any]] = []
 

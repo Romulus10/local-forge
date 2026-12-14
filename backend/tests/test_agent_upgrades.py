@@ -128,3 +128,46 @@ async def test_kanban_ready_only_execution_retry_worktree_and_parent_auto_advanc
     assert any("[deterministic verify: PASS]" in m for m in msgs)
     assert updated_child["status"] == "reviewing"
     assert updated_parent["status"] == "reviewing"
+
+
+@pytest.mark.asyncio
+async def test_zero_change_execution_loops_back_to_ready(tmp_path, monkeypatch):
+    import subprocess
+    from app.agent import execute_kanban_card
+    from app.db import get_conn
+
+    repo = tmp_path / "repo_noop"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@local.dev"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    (repo / "mod.py").write_text("def val():\n    return 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    with get_conn() as conn:
+        pid = conn.execute(
+            "INSERT INTO projects (name, path, created_at) VALUES (?, ?, ?)",
+            ("NoopProj", str(repo), "2026-01-01T00:00:00Z"),
+        ).lastrowid
+        cid = conn.execute(
+            "INSERT INTO cards (project_id, title, description, status, created_at, updated_at) "
+            "VALUES (?, ?, ?, 'on_deck', ?, ?)",
+            (pid, "No-op task", "Do something", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z"),
+        ).lastrowid
+        card = dict(conn.execute("SELECT * FROM cards WHERE id = ?", (cid,)).fetchone())
+
+    async def fake_chat(messages, tools=None):
+        return {"choices": [{"message": {"content": "I did nothing."}}]}
+
+    monkeypatch.setattr("app.agent.chat_completion", fake_chat)
+    monkeypatch.setattr("app.memory.chat_completion", fake_chat)
+
+    await execute_kanban_card(card)
+
+    with get_conn() as conn:
+        updated = conn.execute("SELECT status, commit_sha FROM cards WHERE id = ?", (cid,)).fetchone()
+
+    assert updated["status"] == "on_deck"
+    assert updated["commit_sha"] is None
+
