@@ -60,6 +60,7 @@ async def test_worker_executes_in_progress_card_without_flickering(
 
     monkeypatch.setattr("app.agent.chat_completion", fake_chat)
     monkeypatch.setattr("app.memory.chat_completion", fake_chat)
+    monkeypatch.setattr("app.agent.auto_commit_subtask", lambda cid, title: "deadbeef")
 
     events: list[dict[str, Any]] = []
 
