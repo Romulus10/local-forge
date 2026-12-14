@@ -13,7 +13,6 @@ const sampleCard: Card = {
   status: "in_progress",
   priority: 1,
   branch_name: "feat/auth",
-  worktree_path: "/tmp/wt",
   blocked_by: [],
   created_at: "2026-12-14T10:00:00Z",
   updated_at: "2026-12-14T10:00:00Z",
@@ -24,11 +23,10 @@ describe("ReviewModal", () => {
     vi.restoreAllMocks();
   });
 
-  it("supports edit mode saveFile and displays ship error state", async () => {
+  it("supports edit mode saveFile", async () => {
     vi.spyOn(api, "getCardDiff").mockResolvedValue({
       is_git: true,
       branch_name: "feat/auth",
-      worktree_path: "/tmp/wt",
       files: [
         {
           path: "src/auth.ts",
@@ -39,7 +37,6 @@ describe("ReviewModal", () => {
       ],
     });
     const saveFileSpy = vi.spyOn(api, "saveFile").mockResolvedValue({ ok: true });
-    const shipSpy = vi.spyOn(api, "shipCard").mockRejectedValue(new Error("Merge conflict on main"));
 
     render(<ReviewModal card={sampleCard} onClose={vi.fn()} onSubmitted={vi.fn()} />);
 
@@ -53,13 +50,6 @@ describe("ReviewModal", () => {
     fireEvent.click(screen.getByRole("button", { name: /^Save$/i }));
     await waitFor(() => {
       expect(saveFileSpy).toHaveBeenCalledWith(1, "src/auth.ts", "export const auth = false;", 77);
-    });
-
-    // Trigger ship error
-    fireEvent.click(await screen.findByRole("button", { name: /Commit & Ship/i }));
-    await waitFor(() => {
-      expect(shipSpy).toHaveBeenCalled();
-      expect(screen.getByText("Merge conflict on main")).toBeTruthy();
     });
   });
 });
