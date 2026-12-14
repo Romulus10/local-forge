@@ -147,7 +147,7 @@ async def test_zero_change_execution_loops_back_to_ready(tmp_path, monkeypatch):
 
     with get_conn() as conn:
         pid = conn.execute(
-            "INSERT INTO projects (name, repo_path, created_at) VALUES (?, ?, ?)",
+            "INSERT INTO projects (name, path, created_at) VALUES (?, ?, ?)",
             ("NoopProj", str(repo), "2026-01-01T00:00:00Z"),
         ).lastrowid
         cid = conn.execute(
