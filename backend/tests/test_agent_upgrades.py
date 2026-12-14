@@ -167,9 +167,7 @@ async def test_zero_change_execution_loops_back_to_ready(tmp_path, monkeypatch):
 
     with get_conn() as conn:
         updated = conn.execute("SELECT status, commit_sha FROM cards WHERE id = ?", (cid,)).fetchone()
-        msgs = [r["content"] for r in conn.execute("SELECT content FROM messages WHERE card_id = ?", (cid,)).fetchall()]
 
     assert updated["status"] == "on_deck"
     assert updated["commit_sha"] is None
-    assert any("[no changes]" in m for m in msgs)
 

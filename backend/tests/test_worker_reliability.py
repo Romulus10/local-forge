@@ -47,7 +47,7 @@ async def test_worker_executes_in_progress_card_without_flickering(
                                     "id": "call_1",
                                     "function": {
                                         "name": "replace_in_file",
-                                        "arguments": '{"path": "hello.py", "old_str": "VALUE = 1", "new_str": "VALUE = 2"}',
+                                        "arguments": '{"path": "hello.py", "old_text": "VALUE = 1", "new_text": "VALUE = 2"}',
                                     },
                                 }
                             ],
