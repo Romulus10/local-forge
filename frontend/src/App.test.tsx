@@ -26,7 +26,6 @@ vi.mock("./api", () => ({
     getCardDiff: vi.fn(),
     saveFile: vi.fn(),
     submitReview: vi.fn(),
-    shipCard: vi.fn(),
     getGitSettings: vi.fn(),
     saveGitSettings: vi.fn(),
     getMindMap: vi.fn(),
