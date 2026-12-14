@@ -30,6 +30,7 @@ services:
       - "--parallel"
       - "1"
       - "--cont-batching"
+      - "--jinja"
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
       interval: 15s

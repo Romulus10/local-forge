@@ -107,3 +107,64 @@ def test_write_skill_markdown_and_put_skill_block_path_traversal(tmp_path: Path)
     assert res.status_code in (200, 404)
     assert not (settings.skills_dir.parent.parent / "evil").exists()
 
+
+def test_replace_in_file_whitespace_normalized_fallback(tmp_path: Path) -> None:
+    proj = tmp_path / "projects" / "demo"
+    execute_tool(
+        proj,
+        "write_file",
+        {"path": "app.py", "content": "def foo():\n    x = 1   \n    return x\n"},
+    )
+    # Missing trailing spaces on 'x = 1' should still match via whitespace-normalized fallback
+    res = execute_tool(
+        proj,
+        "replace_in_file",
+        {
+            "path": "app.py",
+            "search": "def foo():\n    x = 1\n    return x",
+            "replace": "def foo():\n    x = 2\n    return x",
+        },
+    )
+    assert "whitespace-normalized match" in res
+    assert "x = 2" in (proj / "app.py").read_text(encoding="utf-8")
+
+
+def test_run_agent_turn_malformed_tool_json_returns_error_to_model(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    from app import agent, db
+
+    proj = tmp_path / "projects" / "demo"
+    proj.mkdir(parents=True, exist_ok=True)
+    with db.get_conn() as conn:
+        cur = conn.execute("INSERT INTO projects (name, path, created_at) VALUES (?, ?, ?)", ("demo_malformed_json", str(proj), "2026-01-01T00:00:00Z"))
+        project_id = cur.lastrowid
+
+    calls = 0
+    captured_messages = []
+
+    async def fake_chat_completion(messages, tools=None, priority=None, on_token=None):
+        nonlocal calls
+        calls += 1
+        captured_messages.append(list(messages))
+        if calls == 1:
+            return {
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "call_bad",
+                            "function": {"name": "replace_in_file", "arguments": "{bad json"},
+                        }],
+                    }
+                }]
+            }
+        return {"choices": [{"message": {"role": "assistant", "content": "Fixed it."}}]}
+
+    monkeypatch.setattr(agent, "chat_completion", fake_chat_completion)
+    asyncio.run(agent.run_agent_turn(project_id, None, "Edit something"))
+    assert calls == 2
+    tool_reply = next(m for m in captured_messages[1] if m.get("role") == "tool")
+    assert "malformed JSON arguments for replace_in_file" in tool_reply["content"]
+
+
