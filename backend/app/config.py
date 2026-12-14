@@ -12,7 +12,7 @@ class Settings(BaseSettings):
     llm_health_ready_poll_interval: float = 15.0
     data_dir: Path = Path("/app/data")
     projects_dir: Path = Path("/app/projects")
-    max_agent_steps: int = 15
+    max_agent_steps: int = 25
     execution_review_passes: int = 2
     triage_discovery_steps: int = 4
     triage_followup_steps: int = 3
