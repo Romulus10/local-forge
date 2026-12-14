@@ -176,7 +176,12 @@ def test_ship_card_worktree_merge_conflict(tmp_path: Path) -> None:
     # Conflicting commit on main
     (proj / "conflict.py").write_text("LINE = 2\n", encoding="utf-8")
     subprocess.run(["git", "add", "conflict.py"], cwd=proj, check=True, capture_output=True)
-    subprocess.run(["git", "commit", "-m", "main conflicting change"], cwd=proj, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "main conflicting change"],
+        cwd=proj,
+        check=True,
+        capture_output=True,
+    )
 
     with pytest.raises(RuntimeError, match="conflict"):
         ship_card_worktree(
