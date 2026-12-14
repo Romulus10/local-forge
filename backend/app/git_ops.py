@@ -153,10 +153,17 @@ def ensure_parent_branch(card_id: int) -> Path:
             raise ValueError(f"Project {root['project_id']} not found")
 
     repo_root = Path(proj["path"]).resolve()
-    base_branch = root.get("base_branch") or ensure_repo_initialized(repo_root)
-    branch_name = root.get("branch_name") or f"forge/task-{root['id']}-{_slugify(root['title'])}"
-
     env = _git_env()
+    base_branch = root.get("base_branch")
+    if not base_branch:
+        init_branch = ensure_repo_initialized(repo_root)
+        for candidate in ("main", "master"):
+            if _run_git(repo_root, ["show-ref", "--verify", f"refs/heads/{candidate}"], env=env).returncode == 0:
+                base_branch = candidate
+                break
+        if not base_branch:
+            base_branch = init_branch
+    branch_name = root.get("branch_name") or f"forge/task-{root['id']}-{_slugify(root['title'])}"
     cur_proc = _run_git(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"], env=env)
     current_branch = cur_proc.stdout.strip() if cur_proc.returncode == 0 else ""
 
@@ -287,7 +294,8 @@ def inspect_card_diff(card_id: int) -> dict[str, Any]:
         # Serve stored diff_snapshot if present and either we're on another branch or it's a committed subtask
         is_child_with_sha = card["parent_card_id"] is not None and bool(card["commit_sha"])
         dirty_lines = _run_git(repo_root, ["status", "--porcelain"], env=env).stdout.splitlines()
-        if card.get("diff_snapshot") and (not editable or (is_child_with_sha and not dirty_lines)):
+        changed_paths: dict[str, str] = {}
+        if card["diff_snapshot"] and (not editable or (is_child_with_sha and not dirty_lines)):
             import json
             snap = json.loads(card["diff_snapshot"])
             files = snap.get("files", [])

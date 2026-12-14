@@ -359,7 +359,7 @@ async def execute_kanban_card(card: Any) -> None:
         snippets = []
         for rel in [x.strip() for x in m_files.group(1).split(",") if x.strip()][:3]:
             file_content = await asyncio.to_thread(
-                execute_tool, wt_path, "read_file", {"path": rel, "start_line": 1, "end_line": 180}
+                execute_tool, repo_path, "read_file", {"path": rel, "start_line": 1, "end_line": 180}
             )
             snippets.append(f"--- {rel} ---\n{file_content}")
         if snippets:
@@ -401,7 +401,7 @@ async def execute_kanban_card(card: Any) -> None:
             return status_out, diff_out
 
         for pass_idx in range(1, max_review_passes + 1):
-            before_status, before_diff = await asyncio.to_thread(_get_worktree_diff, wt_path)
+            before_status, before_diff = await asyncio.to_thread(_get_worktree_diff, repo_path)
             await update_current_job_label(card_id, f"Execution (Review {pass_idx}/{max_review_passes})")
             r_msg = _save_message(
                 project_id, card_id, "tool",
@@ -427,7 +427,7 @@ async def execute_kanban_card(card: Any) -> None:
             review_transcript = await run_agent_turn(project_id, card_id, review_prompt, used_skill_ids=used_skills)
             transcript += "\n" + review_transcript
 
-            after_status, after_diff = await asyncio.to_thread(_get_worktree_diff, wt_path)
+            after_status, after_diff = await asyncio.to_thread(_get_worktree_diff, repo_path)
             if (after_status, after_diff) == (before_status, before_diff):
                 break
 
@@ -446,10 +446,10 @@ async def execute_kanban_card(card: Any) -> None:
             transcript += "\n" + retry_transcript
             verify_passed, v_res2 = await _run_deterministic_verify(project_id, card_id, verify_cmd)
             try:  # learn from the failure (zero LLM): what broke, and whether the retry fixed it
-                paths = extract_existing_paths(first_fail or "", wt_path)
+                paths = extract_existing_paths(first_fail or "", repo_path)
                 outcome = "then fixed on retry" if verify_passed else "and was NOT fixed on retry"
                 add_memory(project_id, f"Verify `{verify_cmd}` failed ({outcome}) while doing '{card['title']}'. "
-                           f"Output tail: {(first_fail or '')[-300:]}", "verify,failure,gotcha", card_id, paths, wt_path)
+                           f"Output tail: {(first_fail or '')[-300:]}", "verify,failure,gotcha", card_id, paths, repo_path)
             except Exception:
                 pass
 
@@ -459,7 +459,7 @@ async def execute_kanban_card(card: Any) -> None:
         c_msg = _save_message(project_id, card_id, "tool", f"[git worktree commit] {commit_sha} — task(#{card_id}): {card['title']}")
         await emit({"type": "message", "data": c_msg})
 
-    after_head = await asyncio.to_thread(_get_head_sha, wt_path)
+    after_head = await asyncio.to_thread(_get_head_sha, repo_path)
     made_changes = bool(commit_sha) or (
         before_head is not None and after_head is not None and after_head != before_head
     )

@@ -4,7 +4,7 @@ import subprocess
 import pytest
 from fastapi.testclient import TestClient
 
-from app.git_ops import auto_commit_subtask, ensure_parent_branch
+from app.git_ops import auto_commit_subtask, ensure_parent_branch, ensure_repo_initialized
 from app.main import app
 
 
@@ -13,36 +13,34 @@ def _git(cwd: Path, *args: str) -> str:
     return proc.stdout.strip()
 
 
-def test_branch_only_workflow_subtask_commits_and_diff(tmp_path: Path) -> None:
-    proj = tmp_path / "demo-repo"
-    proj.mkdir()
-    _git(proj, "init", "-b", "main")
-    _git(proj, "config", "user.name", "Test User")
-    _git(proj, "config", "user.email", "test@example.com")
-    (proj / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
-    _git(proj, "add", "-A")
-    _git(proj, "commit", "-m", "initial commit")
-
+def test_branch_only_workflow_subtask_commits_and_diff() -> None:
     client = TestClient(app)
-    p_res = client.post("/api/projects", json={"name": "demo", "path": str(proj)})
+    p_res = client.post("/api/projects", json={"name": "demo-branch"})
     assert p_res.status_code == 200
+    proj = Path(p_res.json()["path"]).resolve()
     project_id = p_res.json()["id"]
 
-    parent1 = client.post("/api/cards", json={"project_id": project_id, "title": "Epic Feature", "description": "Parent 1"}).json()
-    sub1 = client.post(
-        "/api/cards",
+    (proj / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    base_branch = ensure_repo_initialized(proj)
+
+    parent1_res = client.post(f"/api/projects/{project_id}/cards", json={"project_id": project_id, "title": "Epic Feature", "description": "Parent 1"}).json()
+    parent1 = parent1_res.get("card", parent1_res)
+    sub1_res = client.post(
+        f"/api/projects/{project_id}/cards",
         json={"project_id": project_id, "parent_card_id": parent1["id"], "title": "Step 1", "description": "Part 1"},
     ).json()
-    parent2 = client.post("/api/cards", json={"project_id": project_id, "title": "Second Task", "description": "Parent 2"}).json()
+    sub1 = sub1_res.get("card", sub1_res)
+    parent2_res = client.post(f"/api/projects/{project_id}/cards", json={"project_id": project_id, "title": "Second Task", "description": "Parent 2"}).json()
+    parent2 = parent2_res.get("card", parent2_res)
 
     # Provision branch for parent1
-    repo_p1 = ensure_parent_branch(sub1["id"])
-    assert repo_p1 == proj.resolve()
+    repo_p1 = ensure_parent_branch(parent1["id"])
+    assert repo_p1 == proj
     assert _git(proj, "rev-parse", "--abbrev-ref", "HEAD") == f"forge/task-{parent1['id']}-epic-feature"
 
-    # Modify file and auto-commit subtask
+    # Modify file and auto-commit
     (proj / "app.py").write_text("VALUE = 42\n", encoding="utf-8")
-    sha1 = auto_commit_subtask(sub1["id"], sub1["title"])
+    sha1 = auto_commit_subtask(parent1["id"], "Step 1")
     assert sha1 is not None
 
     # Inspect diff shows the commit and changed file
@@ -50,29 +48,33 @@ def test_branch_only_workflow_subtask_commits_and_diff(tmp_path: Path) -> None:
     assert diff_res.status_code == 200
     diff_data = diff_res.json()
     assert diff_data["branch_name"] == f"forge/task-{parent1['id']}-epic-feature"
-    assert diff_data["base_branch"] == "main"
+    assert diff_data["base_branch"] == base_branch
     assert len(diff_data["commits"]) == 1
     assert any(f["path"] == "app.py" for f in diff_data["files"])
 
-    # Starting parent2 switches back to base_branch ('main') and creates parent2's branch
+    # Starting parent2 switches back to base_branch and creates parent2's branch
     ensure_parent_branch(parent2["id"])
     assert _git(proj, "rev-parse", "--abbrev-ref", "HEAD") == f"forge/task-{parent2['id']}-second-task"
     assert (proj / "app.py").read_text(encoding="utf-8") == "VALUE = 1\n"
 
+    # Reviewing parent1 while parent2 is checked out serves diff_snapshot as read-only
+    p1_diff = client.get(f"/api/cards/{parent1['id']}/diff").json()
+    assert p1_diff["editable"] is False
+    assert any(f["path"] == "app.py" for f in p1_diff["files"])
 
-def test_ensure_parent_branch_fails_fast_on_dirty_repo(tmp_path: Path) -> None:
-    proj = tmp_path / "dirty-repo"
-    proj.mkdir()
-    _git(proj, "init", "-b", "main")
-    _git(proj, "config", "user.name", "Test User")
-    _git(proj, "config", "user.email", "test@example.com")
-    (proj / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
-    _git(proj, "add", "-A")
-    _git(proj, "commit", "-m", "initial")
 
+def test_ensure_parent_branch_fails_fast_on_dirty_repo() -> None:
     client = TestClient(app)
-    project_id = client.post("/api/projects", json={"name": "dirty", "path": str(proj)}).json()["id"]
-    card = client.post("/api/cards", json={"project_id": project_id, "title": "Task", "description": ""}).json()
+    p_res = client.post("/api/projects", json={"name": "dirty-branch"})
+    assert p_res.status_code == 200
+    proj = Path(p_res.json()["path"]).resolve()
+    project_id = p_res.json()["id"]
+
+    (proj / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    ensure_repo_initialized(proj)
+
+    card_res = client.post(f"/api/projects/{project_id}/cards", json={"project_id": project_id, "title": "Task", "description": ""}).json()
+    card = card_res.get("card", card_res)
 
     (proj / "app.py").write_text("VALUE = 999\n", encoding="utf-8")
     with pytest.raises(RuntimeError, match="uncommitted changes"):
