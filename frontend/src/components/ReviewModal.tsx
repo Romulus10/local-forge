@@ -152,7 +152,7 @@ export function ReviewModal({ card, onClose, onSubmitted }: Props) {
           </div>
 
           {/* Diff / Editor */}
-          <div style={{ display: "flex", flexDirection: "column", minWidth: 0, borderRight: "1px solid var(--border)" }}>
+          <div className="review-diff-pane" style={{ display: "flex", flexDirection: "column", minWidth: 0, borderRight: "1px solid var(--border)" }}>
             <div style={{ padding: "6px 12px", borderBottom: "1px solid var(--border)", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
               <span style={{ fontSize: 12, fontFamily: "monospace" }}>{activeFile?.path ?? "No file selected"}</span>
               <div style={{ display: "flex", gap: 6 }}>
@@ -172,11 +172,12 @@ export function ReviewModal({ card, onClose, onSubmitted }: Props) {
             </div>
 
             {mode === "diff" ? (
-              <pre style={{ flex: 1, margin: 0, padding: 12, overflow: "auto", fontSize: 12, background: "var(--bg)", lineHeight: 1.45 }}>
+              <pre className="review-diff-content" style={{ margin: 0, padding: 12, fontSize: 12, background: "var(--bg)", lineHeight: 1.45 }}>
                 {activeFile?.diff || "Select a file to inspect its diff."}
               </pre>
             ) : (
               <textarea
+                className="review-diff-content"
                 value={editContent}
                 onChange={(e) => setEditContent(e.target.value)}
                 style={{ flex: 1, border: "none", borderRadius: 0, fontFamily: "monospace", fontSize: 12, resize: "none", padding: 12 }}
