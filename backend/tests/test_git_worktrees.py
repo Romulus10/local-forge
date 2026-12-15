@@ -79,3 +79,29 @@ def test_ensure_parent_branch_fails_fast_on_dirty_repo() -> None:
     (proj / "app.py").write_text("VALUE = 999\n", encoding="utf-8")
     with pytest.raises(RuntimeError, match="uncommitted changes"):
         ensure_parent_branch(card["id"])
+
+
+def test_ensure_parent_branch_removes_stale_worktree(tmp_path: Path) -> None:
+    client = TestClient(app)
+    p_res = client.post("/api/projects", json={"name": "stale-wt-branch"})
+    assert p_res.status_code == 200
+    proj = Path(p_res.json()["path"]).resolve()
+    project_id = p_res.json()["id"]
+
+    (proj / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    ensure_repo_initialized(proj)
+
+    card_res = client.post(f"/api/projects/{project_id}/cards", json={"project_id": project_id, "title": "Stale WT Task", "description": ""}).json()
+    card = card_res.get("card", card_res)
+    branch_name = f"forge/task-{card['id']}-stale-wt-task"
+
+    # Simulate a leftover worktree holding the branch (even with uncommitted changes)
+    wt_dir = tmp_path / "leftover-wt"
+    _git(proj, "worktree", "add", "-b", branch_name, str(wt_dir))
+    (wt_dir / "dirty.txt").write_text("leftover\n", encoding="utf-8")
+
+    repo_root = ensure_parent_branch(card["id"])
+    assert repo_root == proj
+    assert _git(proj, "rev-parse", "--abbrev-ref", "HEAD") == branch_name
+    assert not wt_dir.exists()
+

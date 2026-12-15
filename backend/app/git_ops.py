@@ -138,6 +138,27 @@ def ensure_repo_initialized(repo_root: Path) -> str:
     return base_branch or "HEAD"
 
 
+def _remove_branch_worktree(repo_root: Path, branch_name: str, env: dict[str, str] | None = None) -> None:
+    """Force-remove any leftover worktree (other than repo_root) that has branch_name checked out."""
+    wt_list = _run_git(repo_root, ["worktree", "list", "--porcelain"], env=env)
+    if wt_list.returncode != 0:
+        return
+
+    target_ref = f"refs/heads/{branch_name}"
+    current_wt: Path | None = None
+    for line in wt_list.stdout.splitlines():
+        if line.startswith("worktree "):
+            current_wt = Path(line[len("worktree "):].strip()).resolve()
+        elif line.startswith("branch ") and current_wt is not None:
+            ref = line[len("branch "):].strip()
+            if ref == target_ref and current_wt != repo_root:
+                _run_git(repo_root, ["worktree", "remove", "--force", str(current_wt)], env=env)
+        elif line == "":
+            current_wt = None
+
+    _run_git(repo_root, ["worktree", "prune"], env=env)
+
+
 def ensure_parent_branch(card_id: int) -> Path:
     """
     Provision (or reuse) a Git branch for the top-level parent of card_id in the main repo.
@@ -177,6 +198,7 @@ def ensure_parent_branch(card_id: int) -> Path:
 
         branch_exists = _run_git(repo_root, ["show-ref", "--verify", f"refs/heads/{branch_name}"], env=env).returncode == 0
         if branch_exists:
+            _remove_branch_worktree(repo_root, branch_name, env=env)
             co = _run_git(repo_root, ["checkout", branch_name], env=env)
         else:
             co = _run_git(repo_root, ["checkout", "-b", branch_name, base_branch], env=env)
@@ -185,7 +207,7 @@ def ensure_parent_branch(card_id: int) -> Path:
 
     with get_conn() as conn:
         conn.execute(
-            "UPDATE cards SET branch_name = ?, base_branch = ?, updated_at = ? WHERE id = ?",
+            "UPDATE cards SET branch_name = ?, base_branch = ?, worktree_path = NULL, updated_at = ? WHERE id = ?",
             (branch_name, base_branch, utc_now(), root["id"]),
         )
 
