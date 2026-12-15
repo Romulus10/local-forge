@@ -145,6 +145,7 @@ def _remove_branch_worktree(repo_root: Path, branch_name: str, env: dict[str, st
         return
 
     target_ref = f"refs/heads/{branch_name}"
+    target_worktrees: list[Path] = []
     current_wt: Path | None = None
     for line in wt_list.stdout.splitlines():
         if line.startswith("worktree "):
@@ -152,11 +153,30 @@ def _remove_branch_worktree(repo_root: Path, branch_name: str, env: dict[str, st
         elif line.startswith("branch ") and current_wt is not None:
             ref = line[len("branch "):].strip()
             if ref == target_ref and current_wt != repo_root:
-                _run_git(repo_root, ["worktree", "remove", "--force", str(current_wt)], env=env)
+                target_worktrees.append(current_wt)
         elif line == "":
             current_wt = None
 
-    _run_git(repo_root, ["worktree", "prune"], env=env)
+    for worktree_path in target_worktrees:
+        removed = _run_git(repo_root, ["worktree", "remove", "--force", str(worktree_path)], env=env)
+        if removed.returncode != 0:
+            # A deleted/moved worktree can leave only its administrative entry behind.
+            _run_git(repo_root, ["worktree", "prune"], env=env)
+
+    remaining = _run_git(repo_root, ["worktree", "list", "--porcelain"], env=env)
+    if remaining.returncode == 0:
+        current_wt = None
+        for line in remaining.stdout.splitlines():
+            if line.startswith("worktree "):
+                current_wt = Path(line[len("worktree "):].strip()).resolve()
+            elif line.startswith("branch ") and current_wt is not None:
+                if line[len("branch "):].strip() == target_ref and current_wt != repo_root:
+                    raise RuntimeError(
+                        f"Branch '{branch_name}' is still checked out in worktree '{current_wt}'. "
+                        "Close that worktree or remove it before retrying."
+                    )
+            elif line == "":
+                current_wt = None
 
 
 def ensure_parent_branch(card_id: int) -> Path:
@@ -203,7 +223,15 @@ def ensure_parent_branch(card_id: int) -> Path:
         else:
             co = _run_git(repo_root, ["checkout", "-b", branch_name, base_branch], env=env)
         if co.returncode != 0:
-            raise RuntimeError(f"Failed to checkout branch '{branch_name}': {co.stderr.strip() or co.stdout.strip()}")
+            # Recheck after checkout fails to catch worktrees created by another process
+            # between our initial scan and the checkout operation.
+            try:
+                _remove_branch_worktree(repo_root, branch_name, env=env)
+            except RuntimeError as exc:
+                raise RuntimeError(f"Failed to checkout branch '{branch_name}': {exc}") from exc
+            co = _run_git(repo_root, ["checkout", branch_name], env=env)
+            if co.returncode != 0:
+                raise RuntimeError(f"Failed to checkout branch '{branch_name}': {co.stderr.strip() or co.stdout.strip()}")
 
     with get_conn() as conn:
         conn.execute(
