@@ -2,8 +2,18 @@ import json
 from pathlib import Path
 import pytest
 
-from app.agent import execute_kanban_card, run_agent_turn
+from app.agent import _build_static_system_prompt, execute_kanban_card, run_agent_turn
 from app.db import get_conn, utc_now
+
+
+def test_static_system_prompt_discovers_project_directories() -> None:
+    prompt = _build_static_system_prompt("demo", "/workspace/demo")
+
+    assert ".sln/.slnx or .csproj" in prompt
+    assert "package.json" in prompt
+    assert "select the directory relevant to the task" in prompt
+    assert "cd <project-directory> && <command>" in prompt
+    assert "Do not assume the repository root is a project" in prompt
 
 
 @pytest.mark.asyncio
