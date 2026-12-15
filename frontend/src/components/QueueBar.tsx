@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ChevronDown, ChevronUp, Cpu } from "lucide-react";
+import { ChevronDown, ChevronUp, Cpu, GripVertical } from "lucide-react";
 import { api } from "../api";
 import { LLMState, LLMStatus, WorkQueue } from "../types";
 import { getPriorityMeta } from "../priority";
@@ -24,6 +24,7 @@ export default function QueueBar({
   const [loadedAt, setLoadedAt] = useState<number>(() => Date.now());
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [open, setOpen] = useState(true);
+  const [draggingId, setDraggingId] = useState<number | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -56,6 +57,24 @@ export default function QueueBar({
     q.llm.state ?? llmStatus?.state ?? (q.llm.connected === false ? "starting" : "ready");
   const llmReady = effectiveState === "ready";
   const waitingLabel = effectiveState === "loading" ? "loading model" : "starting";
+
+  const movePending = async (targetId: number) => {
+    if (draggingId === null || draggingId === targetId) return;
+    if (q.pending.find((item) => item.card_id === draggingId)?.priority !== q.pending.find((item) => item.card_id === targetId)?.priority) return;
+    const ids = q.pending.map((item) => item.card_id);
+    const from = ids.indexOf(draggingId);
+    const to = ids.indexOf(targetId);
+    if (from < 0 || to < 0) return;
+    ids.splice(to, 0, ...ids.splice(from, 1));
+    const oldQueue = q;
+    setQ({ ...q, pending: ids.map((id, index) => ({ ...q.pending.find((p) => p.card_id === id)!, position: index + 1 })) });
+    setDraggingId(null);
+    try {
+      await api.reorderQueue(ids);
+    } catch {
+      setQ(oldQueue);
+    }
+  };
 
   return (
     <div className="queue-bar" data-testid="queue-bar">
@@ -97,9 +116,16 @@ export default function QueueBar({
                 key={`${p.card_id}-${p.stage}`}
                 className={`queue-chip${retryCount > 0 ? " retry" : ""}`}
                 title={p.last_error ?? undefined}
+                draggable
+                onDragStart={(event) => { event.dataTransfer.effectAllowed = "move"; setDraggingId(p.card_id); }}
+                onDragOver={(event) => event.preventDefault()}
+                onDrop={(event) => { event.preventDefault(); void movePending(p.card_id); }}
+                onDragEnd={() => setDraggingId(null)}
+                style={{ opacity: draggingId === p.card_id ? 0.5 : 1 }}
                 onClick={() => onJumpToCard(p.project_id, p.card_id)}
               >
                 <div style={{ fontSize: 10, color: stageColor[p.stage], display: "flex", alignItems: "center", gap: 6 }}>
+                  <GripVertical size={11} aria-label="Drag to reorder" />
                   <span>{p.position}. {p.stage_label}</span>
                   {prio && (
                     <span className={`px-1.5 py-0.5 rounded border text-[9px] font-medium ${prio.badgeClass}`}>

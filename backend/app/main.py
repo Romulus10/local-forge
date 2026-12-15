@@ -26,6 +26,7 @@ from .db import (
     enrich_card_dependencies,
     get_conn,
     get_unmet_blockers,
+    has_replanning_parent,
     init_db,
     is_replaceable_subtask,
     remove_card_dependency,
@@ -876,6 +877,10 @@ class InboxUpdateRequest(BaseModel):
     archived: bool | None = None
 
 
+class QueueReorderRequest(BaseModel):
+    card_ids: list[int]
+
+
 @app.get("/api/projects/{project_id}/repomap")
 def get_project_repomap(project_id: int) -> dict[str, Any]:
     from .repomap import get_repo_map
@@ -889,6 +894,30 @@ def get_project_repomap(project_id: int) -> dict[str, Any]:
 @app.get("/api/queue")
 def get_queue() -> dict[str, Any]:
     return get_work_queue()
+
+
+@app.put("/api/queue/order")
+async def reorder_queue(body: QueueReorderRequest) -> dict[str, bool]:
+    queued_statuses = ("triage", "breakdown", "ready", "in_progress", "shipping")
+    with get_conn() as conn:
+        rows = conn.execute(
+            f"SELECT id, parent_card_id FROM cards WHERE status IN ({','.join('?' for _ in queued_statuses)})",
+            queued_statuses,
+        ).fetchall()
+        from .worker import _current_job
+        pending_rows = [
+            row for row in rows
+            if not (_current_job and _current_job.get("card_id") == row["id"])
+            and not has_replanning_parent(conn, row["parent_card_id"])
+            and not get_unmet_blockers(conn, row["id"])
+        ]
+        queued_ids = {row["id"] for row in pending_rows}
+        if len(body.card_ids) != len(set(body.card_ids)) or set(body.card_ids) != queued_ids:
+            raise HTTPException(status_code=400, detail="card_ids must contain every pending card exactly once")
+        for rank, card_id in enumerate(body.card_ids):
+            conn.execute("UPDATE cards SET queue_order = ? WHERE id = ?", (rank, card_id))
+    await emit({"type": "queue_updated", "data": {}})
+    return {"ok": True}
 
 
 @app.get("/api/inbox")
