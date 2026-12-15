@@ -77,7 +77,7 @@ def get_work_queue() -> dict[str, Any]:
     placeholders = ",".join("?" for _ in _QUEUED_STATUSES)
     with get_conn() as conn:
         rows = conn.execute(
-            f"SELECT id, project_id, parent_card_id, title, status, priority FROM cards WHERE status IN ({placeholders}) ORDER BY priority DESC, id ASC",
+            f"SELECT id, project_id, parent_card_id, title, status, priority, queue_order FROM cards WHERE status IN ({placeholders}) ORDER BY priority DESC, id ASC",
             _QUEUED_STATUSES,
         ).fetchall()
         for r in rows:
@@ -94,9 +94,9 @@ def get_work_queue() -> dict[str, Any]:
             remaining = max(0.0, retry["retry_after_mono"] - now_mono) if retry else 0.0
             is_cooling_down = remaining > 0.0
             if is_cooling_down:
-                sort_key: tuple[Any, ...] = (1, retry["retry_after_mono"], -r["priority"], retry_order, r["id"])
+                sort_key: tuple[Any, ...] = (1, retry["retry_after_mono"], -r["priority"], r["queue_order"], retry_order, r["id"])
             else:
-                sort_key = (0, -r["priority"], retry_order, r["id"])
+                sort_key = (0, -r["priority"], r["queue_order"], retry_order, r["id"])
             candidates.append((
                 sort_key,
                 {
@@ -106,6 +106,7 @@ def get_work_queue() -> dict[str, Any]:
                     "stage": status,
                     "stage_label": _STAGE_LABELS[status],
                     "priority": r["priority"],
+                    "queue_order": r["queue_order"],
                     "retry_count": retry_count,
                     "retry_after": retry["retry_after"] if (retry and is_cooling_down) else None,
                     "retry_in_seconds": math.ceil(remaining) if is_cooling_down else 0,
@@ -125,7 +126,7 @@ def _next_job_sync() -> dict[str, Any] | None:
     eligible: list[tuple[tuple[int, int, int], Any, str]] = []
     with get_conn() as conn:
         rows = conn.execute(
-            f"SELECT * FROM cards WHERE status IN ({placeholders}) ORDER BY priority DESC, id ASC",
+            f"SELECT * FROM cards WHERE status IN ({placeholders}) ORDER BY priority DESC, queue_order ASC, id ASC",
             _QUEUED_STATUSES,
         ).fetchall()
         for row in rows:
@@ -138,7 +139,7 @@ def _next_job_sync() -> dict[str, Any] | None:
             if retry and retry["retry_after_mono"] > now_mono:
                 continue
             retry_order = retry["retry_order"] if retry else 0
-            eligible.append(((-row["priority"], retry_order, row["id"]), row, status))
+            eligible.append(((-row["priority"], row["queue_order"], retry_order, row["id"]), row, status))
     if not eligible:
         return None
     eligible.sort(key=lambda item: item[0])

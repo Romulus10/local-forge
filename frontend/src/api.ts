@@ -164,5 +164,9 @@ export const api = {
     });
   },
   getQueue: () => req<WorkQueue>("/api/queue"),
+  reorderQueue: (cardIds: number[]) => req<{ ok: boolean }>("/api/queue/order", {
+    method: "PUT",
+    body: JSON.stringify({ card_ids: cardIds }),
+  }),
   deleteInboxItem: (itemId: number) => req<{ ok: boolean }>(`/api/inbox/${itemId}`, { method: "DELETE" }),
 };
