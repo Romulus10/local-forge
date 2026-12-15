@@ -426,7 +426,10 @@ def fetch_and_detect_upstream(repo_root: Path, base_branch: str | None = None) -
     env = _git_env()
     remote_proc = _run_git(repo_root, ["remote", "get-url", "origin"], env=env)
     if remote_proc.returncode != 0:
-        raise RuntimeError("No 'origin' remote configured; cannot ship.")
+        err = remote_proc.stderr.strip() or remote_proc.stdout.strip()
+        if "No such remote" in err:
+            raise RuntimeError("No 'origin' remote configured; cannot ship.")
+        raise RuntimeError(f"git remote get-url origin failed: {err}" if err else "No 'origin' remote configured; cannot ship.")
 
     fetch_proc = _run_git(repo_root, ["fetch", "origin"], env=env)
     if fetch_proc.returncode != 0:
