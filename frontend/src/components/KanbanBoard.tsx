@@ -12,6 +12,7 @@ export const COLUMNS: { key: CardStatus; label: string; accent: string; badge: s
   { key: "ready", label: "Ready", accent: "var(--lavender)", badge: "AUTO RUN" },
   { key: "in_progress", label: "In Progress", accent: "var(--amber)", badge: "RUNNING" },
   { key: "reviewing", label: "Reviewing", accent: "var(--lavender)", badge: "HUMAN" },
+  { key: "shipping", label: "Shipping", accent: "var(--green)", badge: "AUTO SHIP" },
   { key: "done", label: "Done", accent: "var(--cyan)", badge: "DONE" },
 ];
 
@@ -22,6 +23,7 @@ export const IN_FLIGHT_STATUSES: CardStatus[] = [
   "ready",
   "in_progress",
   "reviewing",
+  "shipping",
 ];
 
 const PROJECT_TAG_COLORS = [
@@ -495,6 +497,27 @@ export default function KanbanBoard({
                         >
                           <Eye size={11} style={{ verticalAlign: "middle", marginRight: 3 }} />
                           Code Review
+                        </button>
+                      )}
+                      {c.status === "reviewing" && (
+                        <button
+                          className="primary"
+                          onClick={async (e) => {
+                            e.stopPropagation();
+                            const prevStatus = c.status;
+                            setCards((prev) => prev.map((x) => (x.id === c.id ? { ...x, status: "shipping" } : x)));
+                            try {
+                              await api.updateCard(c.id, { status: "shipping" });
+                              onCardStatusUpdated?.(c.id, "shipping");
+                            } catch (err) {
+                              setCards((prev) => prev.map((x) => (x.id === c.id ? { ...x, status: prevStatus } : x)));
+                              onError?.(extractErrorMessage(err));
+                            }
+                          }}
+                          style={{ fontSize: 11, padding: "2px 8px" }}
+                        >
+                          <ArrowUpRight size={11} style={{ verticalAlign: "middle", marginRight: 3 }} />
+                          Ship
                         </button>
                       )}
                       {c.status === "on_deck" && onDeckChildren.length > 0 && (

@@ -12,7 +12,7 @@ from .planner import decompose_breakdown_card, run_triage_discovery
 
 logger = logging.getLogger(__name__)
 
-_STAGE_ORDER = [("triage", "Discovery & Planning"), ("breakdown", "Breakdown"), ("ready", "Execution"), ("in_progress", "In Progress")]
+_STAGE_ORDER = [("triage", "Discovery & Planning"), ("breakdown", "Breakdown"), ("ready", "Execution"), ("in_progress", "In Progress"), ("shipping", "Shipping")]
 _STAGE_LABELS = dict(_STAGE_ORDER)
 _QUEUED_STATUSES = tuple(_STAGE_LABELS.keys())
 _FAILURE_STAGE_TARGET = {
@@ -20,12 +20,14 @@ _FAILURE_STAGE_TARGET = {
     "breakdown": "breakdown",
     "ready": "ready",
     "in_progress": "ready",
+    "shipping": "reviewing",
 }
 _STAGE_DISPLAY_NAMES = {
     "triage": "Triage",
     "breakdown": "Breakdown",
     "ready": "Ready",
     "in_progress": "In Progress",
+    "shipping": "Shipping",
 }
 
 RETRY_BACKOFF_BASE_SECONDS = 30.0
@@ -155,7 +157,7 @@ def _get_card_status_sync(card_id: int) -> str | None:
 
 
 async def _run_job(job: dict[str, Any]) -> None:
-    from .agent import emit, execute_kanban_card
+    from .agent import emit, execute_kanban_card, ship_kanban_card
     card = job["card"]
     stage = job["stage"]
     if stage == "triage":
@@ -169,6 +171,8 @@ async def _run_job(job: dict[str, Any]) -> None:
         await emit({"type": "card_updated", "data": {"id": card["id"], "status": new_status}})
         if created or new_status != "breakdown":
             await emit({"type": "inbox_updated", "data": {"card_id": card["id"]}})
+    elif stage == "shipping":
+        await ship_kanban_card(card)
     else:
         await execute_kanban_card(card)
 

@@ -57,6 +57,7 @@ VALID_CARD_STATUSES = {
     "ready",
     "in_progress",
     "reviewing",
+    "shipping",
     "done",
 }
 

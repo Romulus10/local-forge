@@ -7,7 +7,16 @@ from typing import Any, Callable, Coroutine
 
 from .config import settings
 from .db import get_conn, utc_now
-from .git_ops import auto_commit_subtask, ensure_parent_branch, get_root_card, resolve_card_workspace
+from .git_ops import (
+    auto_commit_subtask,
+    ensure_parent_branch,
+    fetch_and_detect_upstream,
+    get_conflicted_files,
+    get_root_card,
+    merge_upstream_branch,
+    push_branch_to_origin,
+    resolve_card_workspace,
+)
 from .inbox import create_inbox_item
 from .llm import Priority, chat_completion
 from .memory import add_memory, extract_existing_paths, record_skill_outcome, reflect_and_learn, retrieve_context
@@ -559,6 +568,141 @@ async def execute_kanban_card(card: Any) -> None:
         )
         await emit({"type": "card_updated", "data": {"id": parent_card_id, "status": "reviewing"}})
         await emit({"type": "inbox_updated", "data": epic_item})
+
+
+async def _resolve_merge_conflicts_with_agent(
+    repo_path: Path,
+    card_id: int,
+    branch_name: str,
+    upstream_ref: str,
+    conflicts: list[str],
+) -> None:
+    """Use the LLM agent with workspace tools to resolve git merge conflicts and commit."""
+    messages: list[dict[str, Any]] = [
+        {
+            "role": "system",
+            "content": (
+                "You are a senior software engineer resolving git merge conflicts. "
+                "Inspect the conflicted files, resolve all conflict markers (<<<<<<<, =======, >>>>>>>) cleanly, "
+                "stage the resolved files with `git add`, and complete the merge commit with `git commit --no-edit`."
+            ),
+        },
+        {
+            "role": "user",
+            "content": (
+                f"Branch '{branch_name}' is merging '{upstream_ref}' and hit merge conflicts in:\n"
+                + "\n".join(f"- {f}" for f in conflicts)
+                + "\n\nPlease resolve all conflicts, stage the files, and commit the merge."
+            ),
+        },
+    ]
+
+    for _ in range(12):
+        resp = await chat_completion(
+            messages=messages,
+            tools=TOOL_DEFINITIONS,
+            priority=Priority.CODING,
+        )
+        msg = resp["choices"][0]["message"]
+        messages.append(msg)
+        tool_calls = msg.get("tool_calls") or []
+        if not tool_calls:
+            break
+        for tc in tool_calls:
+            fn_name = tc["function"]["name"]
+            try:
+                fn_args = json.loads(tc["function"].get("arguments") or "{}")
+            except json.JSONDecodeError:
+                fn_args = {}
+            result = await asyncio.to_thread(execute_tool, repo_path, fn_name, fn_args)
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tc["id"],
+                    "content": result if isinstance(result, str) else json.dumps(result),
+                }
+            )
+        await emit({"type": "agent_step", "data": {"card_id": card_id, "message": f"Resolving merge conflicts ({len(conflicts)} file(s))"}})
+
+
+async def ship_kanban_card(card: dict[str, Any]) -> None:
+    """Checkout card branch, merge upstream (main/master), resolve conflicts, push to origin, and mark done."""
+    card_id = card["id"]
+    project_id = card["project_id"]
+
+    try:
+        root_info = await asyncio.to_thread(get_root_card, card_id)
+        repo_path = await asyncio.to_thread(ensure_parent_branch, card_id)
+        root_info = await asyncio.to_thread(get_root_card, card_id)
+        branch_name = root_info.get("branch_name")
+        if not branch_name:
+            raise RuntimeError("Card has no associated git branch to ship.")
+        base_branch = root_info.get("base_branch")
+
+        await emit({"type": "agent_step", "data": {"card_id": card_id, "message": f"Fetching origin and merging upstream into {branch_name}"}})
+        upstream_ref = await asyncio.to_thread(fetch_and_detect_upstream, repo_path, base_branch)
+        conflicts = await asyncio.to_thread(merge_upstream_branch, repo_path, upstream_ref)
+
+        if conflicts:
+            await emit({"type": "agent_step", "data": {"card_id": card_id, "message": f"Resolving {len(conflicts)} merge conflict(s)"}})
+            await _resolve_merge_conflicts_with_agent(repo_path, card_id, branch_name, upstream_ref, conflicts)
+            remaining = await asyncio.to_thread(get_conflicted_files, repo_path)
+            if remaining:
+                raise RuntimeError(f"Unresolved merge conflicts remain in: {', '.join(remaining)}")
+
+        await emit({"type": "agent_step", "data": {"card_id": card_id, "message": f"Pushing {branch_name} to origin"}})
+        await asyncio.to_thread(push_branch_to_origin, repo_path, branch_name)
+
+        now = utc_now()
+        shipped_children: list[int] = []
+        ship_comment = f"[Ship] Merged {upstream_ref} into '{branch_name}' and pushed to origin."
+        with get_conn() as conn:
+            conn.execute(
+                "UPDATE cards SET status = 'done', updated_at = ? WHERE id = ? AND status = 'shipping'",
+                (now, card_id),
+            )
+            child_rows = conn.execute(
+                "SELECT id FROM cards WHERE parent_card_id = ? AND status = 'reviewing'",
+                (card_id,),
+            ).fetchall()
+            shipped_children = [r["id"] for r in child_rows]
+            if shipped_children:
+                conn.execute(
+                    "UPDATE cards SET status = 'done', updated_at = ? WHERE parent_card_id = ? AND status = 'reviewing'",
+                    (now, card_id),
+                )
+            comment_id = conn.execute(
+                "INSERT INTO card_comments (card_id, author, body, created_at) VALUES (?, 'agent', ?, ?)",
+                (card_id, ship_comment, now),
+            ).lastrowid
+
+        inbox_item = create_inbox_item(
+            project_id,
+            card_id,
+            "report",
+            f"Shipped: {card['title']}",
+            ship_comment,
+        )
+        await emit({"type": "card_updated", "data": {"id": card_id, "status": "done"}})
+        for child_id in shipped_children:
+            await emit({"type": "card_updated", "data": {"id": child_id, "status": "done"}})
+        await emit({"type": "comment_added", "data": {"id": comment_id, "card_id": card_id, "author": "agent", "body": ship_comment, "created_at": now}})
+        await emit({"type": "inbox_updated", "data": inbox_item})
+    except Exception as exc:
+        now = utc_now()
+        err_comment = f"[Ship Error] {exc}"
+        with get_conn() as conn:
+            conn.execute(
+                "UPDATE cards SET status = 'reviewing', updated_at = ? WHERE id = ? AND status = 'shipping'",
+                (now, card_id),
+            )
+            comment_id = conn.execute(
+                "INSERT INTO card_comments (card_id, author, body, created_at) VALUES (?, 'agent', ?, ?)",
+                (card_id, err_comment, now),
+            ).lastrowid
+        await emit({"type": "card_updated", "data": {"id": card_id, "status": "reviewing"}})
+        await emit({"type": "comment_added", "data": {"id": comment_id, "card_id": card_id, "author": "agent", "body": err_comment, "created_at": now}})
+        raise
 
 
 from .worker import _current_job, _next_job, _retry_state, _run_job, _run_worker_iteration, _STAGE_ORDER, clear_failed_card, get_work_queue, kanban_worker_loop, recover_interrupted_work, reset_retry_state  # noqa: E402,F401
