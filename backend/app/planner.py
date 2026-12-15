@@ -485,7 +485,7 @@ async def _run_synthesis_pass(
     user_msg: str,
     on_token: Callable[[str], Awaitable[None]],
     max_tokens: int | None = None,
-) -> str:
+) -> tuple[str, str | None]:
     """Run a clean, tool-free Markdown synthesis or refinement pass."""
     resp = await chat_completion(
         [
@@ -498,7 +498,53 @@ async def _run_synthesis_pass(
         priority=Priority.NORMAL,
         on_token=on_token,
     )
-    return _extract_synthesis_text(resp["choices"][0]["message"])
+    message = resp["choices"][0]["message"]
+    return _extract_synthesis_text(message), message.get("finish_reason")
+
+
+async def _continue_synthesis(
+    *,
+    system_msg: str,
+    partial_text: str,
+    on_token: Callable[[str], Awaitable[None]],
+    max_continuations: int = 2,
+) -> str:
+    """Continue a token-capped plan in bounded, independent synthesis calls."""
+    complete_text = partial_text.rstrip()
+    continuation_prompt = (
+        "Continue the Markdown plan from the exact point where it ends. Do not repeat or rewrite any earlier text. "
+        "Finish the current section and include any remaining required sections. Return only the continuation.\n\n"
+        f"Plan completed so far (for continuity; do not repeat):\n{complete_text}"
+    )
+    for _ in range(max_continuations):
+        try:
+            continuation, finish_reason = await _run_synthesis_pass(
+                system_msg=system_msg,
+                user_msg=continuation_prompt,
+                on_token=on_token,
+                max_tokens=4096,
+            )
+        except Exception:
+            break
+        continuation = continuation.strip()
+        if not continuation:
+            break
+        # Avoid repeating an overlap when the model ignores the continuation instruction.
+        overlap = min(len(complete_text), len(continuation), 1200)
+        while overlap > 0 and complete_text[-overlap:] != continuation[:overlap]:
+            overlap -= 1
+        if overlap:
+            continuation = continuation[overlap:].lstrip()
+        if not continuation:
+            break
+        complete_text = f"{complete_text}\n\n{continuation}".strip()
+        if finish_reason != "length":
+            break
+        continuation_prompt = (
+            "Continue this Markdown plan from its exact ending, without repeating prior content. Return only the continuation.\n\n"
+            f"Plan completed so far (for continuity; do not repeat):\n{complete_text}"
+        )
+    return complete_text
 
 
 def _build_evidence_fallback(
@@ -780,7 +826,7 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
     )
     draft_plan = ""
     try:
-        draft_plan = await _run_synthesis_pass(
+        draft_plan, _ = await _run_synthesis_pass(
             system_msg=pass2_system,
             user_msg=pass2_user,
             on_token=_on_token,
@@ -904,11 +950,18 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
     )
     final_plan = ""
     try:
-        final_plan = await _run_synthesis_pass(
+        final_plan, finish_reason = await _run_synthesis_pass(
             system_msg=pass4_system,
             user_msg=pass4_user,
             on_token=_on_token,
+            max_tokens=6144,
         )
+        if finish_reason == "length" and final_plan:
+            final_plan = await _continue_synthesis(
+                system_msg=pass4_system,
+                partial_text=final_plan,
+                on_token=_on_token,
+            )
     except Exception as exc:
         await _emit_card_message(project_id, card_id, "assistant", f"[Triage Pass 4/4 warning] Refinement pass failed: {exc}")
 

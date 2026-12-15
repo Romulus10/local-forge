@@ -132,13 +132,24 @@ async def test_triage_discovery_to_breakdown_to_on_deck_and_promote(monkeypatch:
         # Pass 4: Final Refined Plan (tool-free, fresh context)
         if "Triage Pass 4 of 4" in sys_prompt:
             assert tools is None
+            if "Continue the Markdown plan" in user_prompt:
+                assert kwargs["max_tokens"] == 4096
+                observed_passes.append("pass4_continue")
+                return {
+                    "choices": [{"message": {
+                        "content": "### Additional Verification\n- Confirm both named and blank inputs preserve the public function behavior.",
+                        "finish_reason": "stop",
+                    }}]
+                }
             assert "test_app.py" in user_prompt
             assert "test_greet_with_name" in user_prompt
+            assert kwargs["max_tokens"] == 6144
             observed_passes.append("pass4_final")
             return {
                 "choices": [
                     {
                         "message": {
+                            "finish_reason": "length",
                             "content": (
                                 "### Overview & Goals\nExtend `greet` in `app.py` to accept an optional `name` parameter while preserving existing no-arg behavior.\n\n"
                                 "### Relevant Files & Current Behavior\n"
@@ -208,7 +219,9 @@ async def test_triage_discovery_to_breakdown_to_on_deck_and_promote(monkeypatch:
         "pass3_followup_read",
         "pass3_finish",
         "pass4_final",
+        "pass4_continue",
     ]
+    assert "### Additional Verification" in enriched["description"]
 
     # Breakdown splits the fleshed-out plan into atomic subtasks and moves parent + subtasks to 'on_deck'
     children = await decompose_breakdown_card(triage_card["id"])
