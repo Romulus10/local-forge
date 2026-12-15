@@ -369,3 +369,59 @@ def inspect_card_diff(card_id: int) -> dict[str, Any]:
         "commits": commits,
         "files": files,
     }
+
+
+def fetch_and_detect_upstream(repo_root: Path, base_branch: str | None = None) -> str:
+    """Fetch origin and return the upstream ref (e.g. 'origin/main' or 'origin/master')."""
+    env = _git_env()
+    remote_proc = _run_git(repo_root, ["remote", "get-url", "origin"], env=env)
+    if remote_proc.returncode != 0:
+        raise RuntimeError("No 'origin' remote configured; cannot ship.")
+
+    fetch_proc = _run_git(repo_root, ["fetch", "origin"], env=env)
+    if fetch_proc.returncode != 0:
+        raise RuntimeError(f"git fetch origin failed: {fetch_proc.stderr.strip() or fetch_proc.stdout.strip()}")
+
+    candidates: list[str] = []
+    if base_branch and base_branch not in ("main", "master"):
+        candidates.append(base_branch)
+    candidates.extend(["main", "master"])
+    if base_branch and base_branch in ("main", "master") and candidates[0] != base_branch:
+        candidates.insert(0, base_branch)
+
+    for candidate in candidates:
+        ref = f"refs/remotes/origin/{candidate}"
+        if _run_git(repo_root, ["show-ref", "--verify", ref], env=env).returncode == 0:
+            return f"origin/{candidate}"
+
+    raise RuntimeError("Could not find upstream branch (origin/main or origin/master).")
+
+
+def get_conflicted_files(repo_root: Path) -> list[str]:
+    """Return list of files currently in an unmerged/conflicted state."""
+    env = _git_env()
+    proc = _run_git(repo_root, ["diff", "--name-only", "--diff-filter=U"], env=env)
+    if proc.returncode != 0:
+        return []
+    return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+
+def merge_upstream_branch(repo_root: Path, upstream_ref: str) -> list[str]:
+    """Merge upstream_ref into current branch. Returns list of conflicted files (empty if clean)."""
+    env = _git_env()
+    proc = _run_git(repo_root, ["merge", "--no-edit", upstream_ref], env=env)
+    if proc.returncode == 0:
+        return []
+    conflicts = get_conflicted_files(repo_root)
+    if conflicts:
+        return conflicts
+    raise RuntimeError(f"git merge {upstream_ref} failed: {proc.stderr.strip() or proc.stdout.strip()}")
+
+
+def push_branch_to_origin(repo_root: Path, branch_name: str) -> None:
+    """Push branch_name to origin."""
+    env = _git_env()
+    proc = _run_git(repo_root, ["push", "-u", "origin", branch_name], env=env)
+    if proc.returncode != 0:
+        raise RuntimeError(f"git push -u origin {branch_name} failed: {proc.stderr.strip() or proc.stdout.strip()}")
+

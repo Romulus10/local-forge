@@ -14,6 +14,7 @@ export type CardStatus =
   | "ready"
   | "in_progress"
   | "reviewing"
+  | "shipping"
   | "done";
 
 export interface CardDependencyRef {
