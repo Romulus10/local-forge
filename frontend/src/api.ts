@@ -39,6 +39,8 @@ export const api = {
   listProjects: () => req<Project[]>("/api/projects"),
   createProject: (name: string, description = "", path?: string) =>
     req<Project>("/api/projects", { method: "POST", body: JSON.stringify({ name, description, path }) }),
+  deleteProject: (projectId: number) =>
+    req<{ ok: boolean }>(`/api/projects/${projectId}`, { method: "DELETE" }),
   updateProjectPath: (projectId: number, path: string) =>
     req<Project>(`/api/projects/${projectId}/path`, { method: "PUT", body: JSON.stringify({ name: "", path }) }),
 

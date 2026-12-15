@@ -203,6 +203,24 @@ export default function App() {
     setNewProjPath("");
   };
 
+  const handleDeleteProject = async (project: Project) => {
+    if (!window.confirm(`Delete project “${project.name}” and all of its Forge data? The project folder on disk will be kept.`)) return;
+    await api.deleteProject(project.id);
+    const remaining = projects.filter((p) => p.id !== project.id);
+    setProjects(remaining);
+    if (activeProject?.id === project.id) {
+      setActiveProject(remaining[0] ?? null);
+      setCards([]);
+      setMessages([]);
+      setMemories([]);
+      setSelectedCardId(null);
+    }
+    if (globalProjectFilter === project.id) setGlobalProjectFilter(null);
+    if (globalCreateProjectId === project.id) setGlobalCreateProjectId(remaining[0]?.id ?? null);
+    setAllCards((prev) => prev.filter((card) => card.project_id !== project.id));
+    setInboxItems((prev) => prev.filter((item) => item.project_id !== project.id));
+  };
+
   const handleCreateCard = async () => {
     if (!activeProject || !newCardTitle.trim()) return;
     await api.createCard(activeProject.id, newCardTitle.trim(), newCardDesc.trim(), "backlog", newCardPriority);
@@ -396,23 +414,23 @@ export default function App() {
             <div key={p.id} style={{ display: "flex", gap: 4 }}>
               <button
                 onClick={() => {
-                if (activeProject?.id === p.id) {
-                  api.listCards(p.id).then(setCards);
-                } else {
-                  setActiveProject(p);
-                }
-                setSelectedCardId(null);
-                const targetTab = isGlobalTab ? lastProjectTab : tab;
-                selectProjectTab(targetTab);
-              }}
+                  if (activeProject?.id === p.id) {
+                    api.listCards(p.id).then(setCards);
+                  } else {
+                    setActiveProject(p);
+                  }
+                  setSelectedCardId(null);
+                  const targetTab = isGlobalTab ? lastProjectTab : tab;
+                  selectProjectTab(targetTab);
+                }}
                 style={{
                   flex: 1,
-                display: "flex",
-                alignItems: "center",
-                gap: 8,
-                textAlign: "left",
-                borderColor: isProjectActive ? "var(--cyan)" : "transparent",
-                background: isProjectActive ? "rgba(84,160,255,0.12)" : "transparent",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  textAlign: "left",
+                  borderColor: isProjectActive ? "var(--cyan)" : "transparent",
+                  background: isProjectActive ? "rgba(84,160,255,0.12)" : "transparent",
                 }}
               >
                 <FolderGit2 size={14} color={isProjectActive ? "var(--cyan)" : "var(--muted)"} /> {p.name}
@@ -433,6 +451,12 @@ export default function App() {
                   }
                 }}
               ><Pencil size={13} /></button>
+              <button
+                aria-label={`Delete project ${p.name}`}
+                title={`Delete project ${p.name}`}
+                onClick={() => void handleDeleteProject(p)}
+                style={{ padding: "5px 7px", color: "var(--muted)", borderColor: "transparent", background: "transparent" }}
+              ><Trash2 size={14} /></button>
             </div>
           );
         })}

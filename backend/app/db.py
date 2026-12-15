@@ -30,6 +30,10 @@ def init_db() -> None:
                 created_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS deleted_project_paths (
+                path TEXT PRIMARY KEY
+            );
+
             CREATE TABLE IF NOT EXISTS cards (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -178,8 +182,9 @@ def sync_projects_from_disk(conn: sqlite3.Connection) -> None:
     if (settings.projects_dir / ".git").exists():
         return
     now = utc_now()
+    deleted_paths = {row["path"] for row in conn.execute("SELECT path FROM deleted_project_paths").fetchall()}
     for entry in sorted(settings.projects_dir.iterdir()):
-        if entry.is_dir() and not entry.name.startswith("."):
+        if entry.is_dir() and not entry.name.startswith(".") and str(entry) not in deleted_paths:
             conn.execute(
                 """
                 INSERT OR IGNORE INTO projects (name, path, description, created_at)
