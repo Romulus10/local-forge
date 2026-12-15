@@ -174,6 +174,7 @@ def create_project(body: ProjectCreate) -> dict[str, Any]:
     proj_dir.mkdir(parents=True, exist_ok=True)
     now = utc_now()
     with get_conn() as conn:
+        conn.execute("DELETE FROM deleted_project_paths WHERE path = ?", (str(proj_dir),))
         cur = conn.execute(
             "INSERT INTO projects (name, path, description, created_at) VALUES (?, ?, ?, ?)",
             (body.name, str(proj_dir), body.description, now),
@@ -185,9 +186,10 @@ def create_project(body: ProjectCreate) -> dict[str, Any]:
 @app.delete("/api/projects/{project_id}")
 async def delete_project(project_id: int) -> dict[str, bool]:
     with get_conn() as conn:
-        project = conn.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone()
+        project = conn.execute("SELECT id, path FROM projects WHERE id = ?", (project_id,)).fetchone()
         if not project:
             raise HTTPException(status_code=404, detail="Project not found")
+        conn.execute("INSERT OR IGNORE INTO deleted_project_paths (path) VALUES (?)", (project["path"],))
         conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
     await emit({"type": "project_deleted", "data": {"id": project_id}})
     await emit({"type": "queue_updated", "data": {}})
