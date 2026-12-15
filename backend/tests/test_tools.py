@@ -58,6 +58,18 @@ def test_run_command(tmp_path: Path) -> None:
     assert "ok_test" in res
 
 
+def test_run_command_can_run_from_nested_project_directory(tmp_path: Path) -> None:
+    proj = tmp_path / "projects" / "demo"
+    client = proj / "client"
+    client.mkdir(parents=True)
+    (client / "package.json").write_text('{"scripts": {"build": "echo built"}}', encoding="utf-8")
+
+    res = execute_tool(proj, "run_command", {"command": "cd client && npm run build"})
+
+    assert "exit=0" in res
+    assert "built" in res
+
+
 def test_run_command_uses_configured_timeout(tmp_path: Path, monkeypatch) -> None:
     from app.config import settings
 
