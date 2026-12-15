@@ -39,6 +39,8 @@ export const api = {
   listProjects: () => req<Project[]>("/api/projects"),
   createProject: (name: string, description = "") =>
     req<Project>("/api/projects", { method: "POST", body: JSON.stringify({ name, description }) }),
+  deleteProject: (projectId: number) =>
+    req<{ ok: boolean }>(`/api/projects/${projectId}`, { method: "DELETE" }),
 
   listAllCards: (projectId?: number | null, includeArchived: boolean = false) => {
     const params = new URLSearchParams();

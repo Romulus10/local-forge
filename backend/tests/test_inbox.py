@@ -55,6 +55,28 @@ def test_send_inbox_report_tool_and_rest_lifecycle(tmp_path: Path) -> None:
     assert client.get("/api/inbox").json() == []
 
 
+def test_delete_project_removes_forge_data_and_keeps_project_folder(tmp_path: Path) -> None:
+    client = TestClient(app)
+    project = client.post("/api/projects", json={"name": "delete-me"}).json()
+    client.post(f"/api/projects/{project['id']}/cards", json={"title": "Task"})
+    client.post(
+        "/api/inbox",
+        json={"project_id": project["id"], "category": "report", "title": "Note", "body": "Details"},
+    ).json()
+    project_folder = tmp_path / "projects" / "delete-me"
+    (project_folder / "keep.txt").write_text("workspace content", encoding="utf-8")
+
+    response = client.delete(f"/api/projects/{project['id']}")
+
+    assert response.status_code == 200
+    assert response.json() == {"ok": True}
+    assert [p["id"] for p in client.get("/api/projects").json()] == [1]
+    assert client.get(f"/api/cards?project_id={project['id']}").json() == []
+    assert client.get(f"/api/inbox?project_id={project['id']}").json() == []
+    assert project_folder.joinpath("keep.txt").read_text(encoding="utf-8") == "workspace content"
+    assert client.delete(f"/api/projects/{project['id']}").status_code == 404
+
+
 @pytest.mark.asyncio
 async def test_triage_breakdown_and_execution_emit_inbox_reports(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     (tmp_path / "projects" / "demo" / "app.py").write_text("x = 1\n", encoding="utf-8")

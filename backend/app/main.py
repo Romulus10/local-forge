@@ -182,6 +182,18 @@ def create_project(body: ProjectCreate) -> dict[str, Any]:
         return dict(row)
 
 
+@app.delete("/api/projects/{project_id}")
+async def delete_project(project_id: int) -> dict[str, bool]:
+    with get_conn() as conn:
+        project = conn.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not project:
+            raise HTTPException(status_code=404, detail="Project not found")
+        conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+    await emit({"type": "project_deleted", "data": {"id": project_id}})
+    await emit({"type": "queue_updated", "data": {}})
+    return {"ok": True}
+
+
 @app.get("/api/cards")
 def list_all_cards(project_id: int | None = None, include_archived: bool = False) -> list[dict[str, Any]]:
     with get_conn() as conn:

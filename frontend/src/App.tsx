@@ -201,6 +201,24 @@ export default function App() {
     setNewProjName("");
   };
 
+  const handleDeleteProject = async (project: Project) => {
+    if (!window.confirm(`Delete project “${project.name}” and all of its Forge data? The project folder on disk will be kept.`)) return;
+    await api.deleteProject(project.id);
+    const remaining = projects.filter((p) => p.id !== project.id);
+    setProjects(remaining);
+    if (activeProject?.id === project.id) {
+      setActiveProject(remaining[0] ?? null);
+      setCards([]);
+      setMessages([]);
+      setMemories([]);
+      setSelectedCardId(null);
+    }
+    if (globalProjectFilter === project.id) setGlobalProjectFilter(null);
+    if (globalCreateProjectId === project.id) setGlobalCreateProjectId(remaining[0]?.id ?? null);
+    setAllCards((prev) => prev.filter((card) => card.project_id !== project.id));
+    setInboxItems((prev) => prev.filter((item) => item.project_id !== project.id));
+  };
+
   const handleCreateCard = async () => {
     if (!activeProject || !newCardTitle.trim()) return;
     await api.createCard(activeProject.id, newCardTitle.trim(), newCardDesc.trim(), "backlog", newCardPriority);
@@ -391,8 +409,8 @@ export default function App() {
         {projects.map((p) => {
           const isProjectActive = !isGlobalTab && activeProject?.id === p.id;
           return (
+            <div key={p.id} style={{ display: "flex", gap: 2 }}>
             <button
-              key={p.id}
               onClick={() => {
                 if (activeProject?.id === p.id) {
                   api.listCards(p.id).then(setCards);
@@ -404,6 +422,7 @@ export default function App() {
                 selectProjectTab(targetTab);
               }}
               style={{
+                flex: 1,
                 display: "flex",
                 alignItems: "center",
                 gap: 8,
@@ -414,6 +433,13 @@ export default function App() {
             >
               <FolderGit2 size={14} color={isProjectActive ? "var(--cyan)" : "var(--muted)"} /> {p.name}
             </button>
+            <button
+              aria-label={`Delete project ${p.name}`}
+              title={`Delete project ${p.name}`}
+              onClick={() => void handleDeleteProject(p)}
+              style={{ padding: "5px 7px", color: "var(--muted)", borderColor: "transparent", background: "transparent" }}
+            ><Trash2 size={14} /></button>
+            </div>
           );
         })}
       </div>
