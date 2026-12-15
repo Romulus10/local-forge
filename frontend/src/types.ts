@@ -2,6 +2,7 @@ export interface Project {
   id: number;
   name: string;
   path: string;
+  relative_path?: string;
   description: string;
   created_at: string;
 }
