@@ -67,8 +67,10 @@ async def test_reflect_dedupes_and_fts_only_retrieval_with_auto_disable(monkeypa
 def test_schema_columns_present() -> None:
     with get_conn() as conn:
         card_cols = [r["name"] for r in conn.execute("PRAGMA table_info(cards)").fetchall()]
+        comment_cols = [r["name"] for r in conn.execute("PRAGMA table_info(card_comments)").fetchall()]
         skill_cols = [r["name"] for r in conn.execute("PRAGMA table_info(skills)").fetchall()]
     assert "parent_card_id" in card_cols
+    assert {"card_id", "author", "body", "created_at"}.issubset(comment_cols)
     assert "fail_count" in skill_cols
 
 
