@@ -9,6 +9,7 @@ import { WorkQueue,
   Message,
   MindMapNode,
   Project,
+  ProjectDirectoryListing,
   ReviewComment,
   Skill,
 } from "./types";
@@ -37,6 +38,10 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   health: () => req<{ status: string; llm_connected: boolean; llm_state?: LLMState; model: string }>("/api/health"),
   listProjects: () => req<Project[]>("/api/projects"),
+  listProjectDirectories: (path = "") => {
+    const query = path ? `?path=${encodeURIComponent(path)}` : "";
+    return req<ProjectDirectoryListing>(`/api/project-directories${query}`);
+  },
   createProject: (name: string, description = "", path?: string) =>
     req<Project>("/api/projects", { method: "POST", body: JSON.stringify({ name, description, path }) }),
   deleteProject: (projectId: number) =>

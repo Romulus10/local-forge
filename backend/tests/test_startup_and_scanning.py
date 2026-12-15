@@ -75,6 +75,18 @@ def test_projects_can_target_and_update_nested_directories(tmp_path: Path) -> No
         # A repository mount should not turn each top-level directory into a project.
         assert client.get("/api/projects").json() == []
 
+        root_dirs = client.get("/api/project-directories").json()
+        assert root_dirs["current_path"] == ""
+        assert root_dirs["parent_path"] is None
+        assert root_dirs["directories"] == [
+            {"name": "demo", "path": "demo"},
+            {"name": "services", "path": "services"},
+        ]
+        nested_dirs = client.get("/api/project-directories", params={"path": "services"}).json()
+        assert [item["path"] for item in nested_dirs["directories"]] == ["services/api"]
+        assert nested_dirs["parent_path"] == ""
+        assert client.get("/api/project-directories", params={"path": "../outside"}).status_code == 400
+
         created = client.post("/api/projects", json={"name": "api", "path": "services/api"})
         assert created.status_code == 200
         project = created.json()

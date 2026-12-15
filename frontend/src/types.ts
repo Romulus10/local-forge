@@ -7,6 +7,17 @@ export interface Project {
   created_at: string;
 }
 
+export interface ProjectDirectory {
+  name: string;
+  path: string;
+}
+
+export interface ProjectDirectoryListing {
+  current_path: string;
+  parent_path: string | null;
+  directories: ProjectDirectory[];
+}
+
 export type CardStatus =
   | "backlog"
   | "triage"

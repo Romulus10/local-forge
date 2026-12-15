@@ -178,6 +178,31 @@ def list_projects() -> list[dict[str, Any]]:
         return result
 
 
+@app.get("/api/project-directories")
+def list_project_directories(path: str = "") -> dict[str, Any]:
+    """List immediate directories inside the mounted projects root for the picker."""
+    root = settings.projects_dir.resolve()
+    requested = Path(path) if path else Path(".")
+    if requested.is_absolute():
+        raise HTTPException(status_code=400, detail="Directory path must be relative to the mounted repository")
+    current = (root / requested).resolve()
+    if not current.is_relative_to(root):
+        raise HTTPException(status_code=400, detail="Directory path must stay inside the mounted repository")
+    if not current.is_dir():
+        raise HTTPException(status_code=400, detail="Directory does not exist")
+
+    current_relative = current.relative_to(root)
+    directories = []
+    for entry in sorted(current.iterdir(), key=lambda item: item.name.lower()):
+        if entry.name.startswith(".") or entry.is_symlink() or not entry.is_dir():
+            continue
+        directories.append({"name": entry.name, "path": str(entry.relative_to(root))})
+
+    parent = current_relative.parent
+    parent_path = None if current_relative == Path(".") else ("" if parent == Path(".") else str(parent))
+    return {"current_path": "" if current_relative == Path(".") else str(current_relative), "parent_path": parent_path, "directories": directories}
+
+
 @app.post("/api/projects")
 def create_project(body: ProjectCreate) -> dict[str, Any]:
     mount_root = settings.projects_dir.resolve()
