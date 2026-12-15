@@ -98,7 +98,7 @@ export function ReviewModal({ card, onClose, onSubmitted }: Props) {
             {comments.length === 0 ? (
               <button className="primary" onClick={() => handleSubmit(true)}>
                 <Check size={14} style={{ verticalAlign: "middle", marginRight: 4 }} />
-                Approve & Mark Done
+                Approve & Ship
               </button>
             ) : (
               <button className="primary" onClick={() => handleSubmit(false)}>

@@ -267,7 +267,7 @@ def test_mindmap_file_edit_diff_and_review(tmp_path: Path) -> None:
     assert approve.status_code == 200
     cards = client.get("/api/projects/1/cards").json()
     parent_after = next(c for c in cards if c["id"] == card["id"])
-    assert parent_after["status"] == "done"
+    assert parent_after["status"] == "shipping"
 
 
 def test_work_queue_orders_single_file(tmp_path, monkeypatch):

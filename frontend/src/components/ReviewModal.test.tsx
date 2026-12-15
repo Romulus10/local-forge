@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api } from "../api";
 import { Card } from "../types";
@@ -20,6 +20,7 @@ const sampleCard: Card = {
 
 describe("ReviewModal", () => {
   afterEach(() => {
+    cleanup();
     vi.restoreAllMocks();
   });
 
@@ -50,6 +51,20 @@ describe("ReviewModal", () => {
     fireEvent.click(screen.getByRole("button", { name: /^Save$/i }));
     await waitFor(() => {
       expect(saveFileSpy).toHaveBeenCalledWith(1, "src/auth.ts", "export const auth = false;", 77);
+    });
+  });
+
+  it("approves the review and starts shipping", async () => {
+    vi.spyOn(api, "getCardDiff").mockResolvedValue({ is_git: true, files: [] });
+    const submitReviewSpy = vi.spyOn(api, "submitReview").mockResolvedValue({ ok: true, created_children: [] });
+    const onClose = vi.fn();
+    const onSubmitted = vi.fn();
+
+    render(<ReviewModal card={sampleCard} onClose={onClose} onSubmitted={onSubmitted} />);
+
+    fireEvent.click((await screen.findAllByRole("button", { name: "Approve & Ship" }))[0]);
+    await waitFor(() => {
+      expect(submitReviewSpy).toHaveBeenCalledWith(77, [], true);
     });
   });
 });

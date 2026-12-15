@@ -673,7 +673,9 @@ async def submit_card_review(card_id: int, body: ReviewSubmitRequest) -> dict[st
             review_notes.append((item.file_path, loc, item.comment.strip()))
 
         if body.approve and not body.comments:
-            conn.execute("UPDATE cards SET status = 'done', updated_at = ? WHERE id = ?", (now, card_id))
+            # Approval enters the shipping stage, where the worker merges the
+            # reviewed worktree and marks the card done after a successful ship.
+            conn.execute("UPDATE cards SET status = 'shipping', updated_at = ? WHERE id = ?", (now, card_id))
             parent_id = parent["parent_card_id"]
             if parent_id is not None:
                 siblings = conn.execute("SELECT status FROM cards WHERE parent_card_id = ?", (parent_id,)).fetchall()
