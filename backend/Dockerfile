@@ -17,7 +17,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     zlib1g \
     libkrb5-3 \
     && rm -rf /var/lib/apt/lists/* \
-    && git config --system --add safe.directory '*'
+    && git config --system --add safe.directory '*' \
+    && git config --system core.preloadIndex true \
+    && git config --system core.untrackedCache true
 
 # Node.js 22 LTS, npm/npx, and global TypeScript compiler (tsc)
 COPY --from=node_base /usr/local/bin/node /usr/local/bin/node
