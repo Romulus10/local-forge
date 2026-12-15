@@ -2,8 +2,20 @@ export interface Project {
   id: number;
   name: string;
   path: string;
+  relative_path?: string;
   description: string;
   created_at: string;
+}
+
+export interface ProjectDirectory {
+  name: string;
+  path: string;
+}
+
+export interface ProjectDirectoryListing {
+  current_path: string;
+  parent_path: string | null;
+  directories: ProjectDirectory[];
 }
 
 export type CardStatus =

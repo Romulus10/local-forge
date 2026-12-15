@@ -8,6 +8,7 @@ vi.mock("./api", () => ({
   api: {
     health: vi.fn(),
     listProjects: vi.fn(),
+    listProjectDirectories: vi.fn(),
     createProject: vi.fn(),
     listAllCards: vi.fn(),
     listCards: vi.fn(),
@@ -54,9 +55,17 @@ describe("Local Forge UI", () => {
 
     vi.mocked(api.health).mockResolvedValue({ status: "ok", llm_connected: true, model: "qwen3.5-9b-q3_k_m" });
     vi.mocked(api.listProjects).mockResolvedValue([
-      { id: 1, name: "demo", path: "/projects/demo", description: "", created_at: "2026-01-01" },
-      { id: 2, name: "beta-service", path: "/projects/beta-service", description: "", created_at: "2026-01-01" },
+      { id: 1, name: "demo", path: "/projects/demo", relative_path: "demo", description: "", created_at: "2026-01-01" },
+      { id: 2, name: "beta-service", path: "/projects/beta-service", relative_path: "beta-service", description: "", created_at: "2026-01-01" },
     ]);
+    vi.mocked(api.listProjectDirectories).mockResolvedValue({
+      current_path: "",
+      parent_path: null,
+      directories: [
+        { name: "demo", path: "demo" },
+        { name: "beta-service", path: "beta-service" },
+      ],
+    });
     vi.mocked(api.listCards).mockResolvedValue([
       {
         id: 100,
@@ -184,18 +193,17 @@ describe("Local Forge UI", () => {
     vi.mocked(api.markAllInboxRead).mockResolvedValue({ ok: true, marked_read: 2 });
   });
 
-  it("browses mounted project directories and opens the selected project", async () => {
+  it("browses mounted project directories and opens an existing project", async () => {
     render(<App />);
-    await waitFor(() => expect(screen.getByText("demo")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "Browse mounted project directories" }));
+    const picker = screen.getByRole("dialog", { name: "Browse mounted directories" });
+    await waitFor(() => expect(picker.textContent).toContain("beta-service"));
+    expect(picker.textContent).toContain("demo");
 
-    fireEvent.click(screen.getByRole("button", { name: "Browse project directories" }));
-    const picker = screen.getByRole("dialog", { name: "Choose a project directory" });
-    expect(picker.textContent).toContain("/projects/demo");
-    expect(picker.textContent).toContain("/projects/beta-service");
-
-    fireEvent.click(screen.getAllByText("beta-service")[1].closest("button")!);
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Choose a project directory" })).toBeNull());
+    fireEvent.click(screen.getAllByRole("button", { name: "Open project" })[1]);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Browse mounted directories" })).toBeNull());
     await waitFor(() => expect(api.listCards).toHaveBeenCalledWith(2));
+    expect(api.listProjectDirectories).toHaveBeenCalledWith("");
   });
 
   it("renders 8-column Kanban workflow (including Triage & Breakdown) and Promote Subtasks to Ready", async () => {

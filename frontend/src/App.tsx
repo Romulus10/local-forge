@@ -3,13 +3,13 @@ import CommsPanel from "./components/CommsPanel";
 import KanbanBoard, { IN_FLIGHT_STATUSES } from "./components/KanbanBoard";
 import LearningTab from "./components/LearningTab";
 import QueueBar from "./components/QueueBar";
-import { AlertTriangle, Bot, Brain, ChevronLeft, ChevronRight, Eye, FolderGit2, FolderOpen, GitBranch, Inbox, Kanban, MessageSquare, Network, Plus, Send, Sparkles, Trash2, X } from "lucide-react";
+import { AlertTriangle, Bot, Brain, ChevronLeft, ChevronRight, Eye, FolderGit2, FolderOpen, GitBranch, Inbox, Kanban, MessageSquare, Network, Pencil, Plus, Send, Sparkles, Trash2, X } from "lucide-react";
 import { api } from "./api";
 import { GitSettingsModal } from "./components/GitSettingsModal";
 import { InboxTab } from "./components/InboxTab";
 import { MindMapTab } from "./components/MindMapTab";
 import { ReviewModal } from "./components/ReviewModal";
-import { Card, CardStatus, InboxItem, LLMState, LLMStatus, Memory, Message, Project, Skill } from "./types";
+import { Card, CardStatus, InboxItem, LLMState, LLMStatus, Memory, Message, Project, ProjectDirectoryListing, Skill } from "./types";
 
 export default function App() {
   const [projects, setProjects] = useState<Project[]>([]);
@@ -52,9 +52,13 @@ export default function App() {
   const [globalNewCardTitle, setGlobalNewCardTitle] = useState("");
   const [globalNewCardPriority, setGlobalNewCardPriority] = useState(0);
   const [newProjName, setNewProjName] = useState("");
+  const [newProjPath, setNewProjPath] = useState("");
   const [reviewCard, setReviewCard] = useState<Card | null>(null);
   const [showGitSettings, setShowGitSettings] = useState(false);
   const [showProjectPicker, setShowProjectPicker] = useState(false);
+  const [projectDirectoryListing, setProjectDirectoryListing] = useState<ProjectDirectoryListing | null>(null);
+  const [projectDirectoriesLoading, setProjectDirectoriesLoading] = useState(false);
+  const [projectDirectoriesError, setProjectDirectoriesError] = useState<string | null>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
 
   const refreshInbox = () => {
@@ -189,17 +193,9 @@ export default function App() {
     setMobileTab(nextMobile ?? (nextTab === "workspace" ? "kanban" : nextTab));
   };
 
-  const handleSelectProject = (project: Project) => {
-    setActiveProject(project);
-    setSelectedCardId(null);
-    setShowProjectPicker(false);
-    const targetTab = isGlobalTab ? lastProjectTab : tab;
-    selectProjectTab(targetTab);
-  };
-
   const handleCreateProject = async () => {
-    if (!newProjName.trim()) return;
-    const p = await api.createProject(newProjName.trim());
+    if (!newProjName.trim() && !newProjPath.trim()) return;
+    const p = await api.createProject(newProjName.trim(), "", newProjPath.trim() || undefined);
     setProjects((prev) => [...prev, p]);
     setActiveProject(p);
     setGlobalCreateProjectId((prev) => prev ?? p.id);
@@ -208,6 +204,55 @@ export default function App() {
       selectProjectTab(lastProjectTab);
     }
     setNewProjName("");
+    setNewProjPath("");
+  };
+
+  const browseProjectDirectories = async (path = "") => {
+    setProjectDirectoriesLoading(true);
+    setProjectDirectoriesError(null);
+    try {
+      setProjectDirectoryListing(await api.listProjectDirectories(path));
+    } catch (error) {
+      setProjectDirectoriesError(error instanceof Error ? error.message : "Could not load mounted directories");
+    } finally {
+      setProjectDirectoriesLoading(false);
+    }
+  };
+
+  const openProjectDirectoryPicker = () => {
+    setShowProjectPicker(true);
+    void browseProjectDirectories("");
+  };
+
+  const chooseProjectDirectory = (path: string) => {
+    const existingProject = projects.find((project) => project.relative_path === path);
+    if (existingProject) {
+      setActiveProject(existingProject);
+      setSelectedCardId(null);
+      if (isGlobalTab) selectProjectTab(lastProjectTab);
+    } else {
+      setNewProjPath(path);
+      setNewProjName(path.split("/").filter(Boolean).pop() ?? "");
+    }
+    setShowProjectPicker(false);
+  };
+
+  const handleDeleteProject = async (project: Project) => {
+    if (!window.confirm(`Delete project “${project.name}” and all of its Forge data? The project folder on disk will be kept.`)) return;
+    await api.deleteProject(project.id);
+    const remaining = projects.filter((p) => p.id !== project.id);
+    setProjects(remaining);
+    if (activeProject?.id === project.id) {
+      setActiveProject(remaining[0] ?? null);
+      setCards([]);
+      setMessages([]);
+      setMemories([]);
+      setSelectedCardId(null);
+    }
+    if (globalProjectFilter === project.id) setGlobalProjectFilter(null);
+    if (globalCreateProjectId === project.id) setGlobalCreateProjectId(remaining[0]?.id ?? null);
+    setAllCards((prev) => prev.filter((card) => card.project_id !== project.id));
+    setInboxItems((prev) => prev.filter((item) => item.project_id !== project.id));
   };
 
   const handleCreateCard = async () => {
@@ -396,9 +441,9 @@ export default function App() {
       <div style={{ fontSize: 11, color: "var(--muted)", textTransform: "uppercase", letterSpacing: "0.08em", marginTop: 6 }}>
         Projects
         <button
-          aria-label="Browse project directories"
-          title="Browse project directories"
-          onClick={() => setShowProjectPicker(true)}
+          aria-label="Browse mounted project directories"
+          title="Browse mounted project directories"
+          onClick={openProjectDirectoryPicker}
           style={{ float: "right", padding: "2px 5px", lineHeight: 1, color: "var(--cyan)" }}
         ><FolderOpen size={13} /></button>
       </div>
@@ -406,51 +451,78 @@ export default function App() {
         {projects.map((p) => {
           const isProjectActive = !isGlobalTab && activeProject?.id === p.id;
           return (
-            <button
-              key={p.id}
-              title={p.path}
-              onClick={() => {
-                if (activeProject?.id === p.id) {
-                  api.listCards(p.id).then(setCards);
-                } else {
-                  setActiveProject(p);
-                }
-                setSelectedCardId(null);
-                const targetTab = isGlobalTab ? lastProjectTab : tab;
-                selectProjectTab(targetTab);
-              }}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 8,
-                textAlign: "left",
-                borderColor: isProjectActive ? "var(--cyan)" : "transparent",
-                background: isProjectActive ? "rgba(84,160,255,0.12)" : "transparent",
-                width: "100%",
-              }}
-            >
-              <FolderGit2 size={14} color={isProjectActive ? "var(--cyan)" : "var(--muted)"} style={{ flexShrink: 0 }} />
-              <span style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 2, overflow: "hidden" }}>
-                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{p.name}</span>
-                <span style={{ color: "var(--muted)", fontSize: 10, fontFamily: "monospace", fontWeight: 400, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{p.path}</span>
-              </span>
-            </button>
+            <div key={p.id} style={{ display: "flex", gap: 4 }}>
+              <button
+                onClick={() => {
+                  if (activeProject?.id === p.id) {
+                    api.listCards(p.id).then(setCards);
+                  } else {
+                    setActiveProject(p);
+                  }
+                  setSelectedCardId(null);
+                  const targetTab = isGlobalTab ? lastProjectTab : tab;
+                  selectProjectTab(targetTab);
+                }}
+                style={{
+                  flex: 1,
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  textAlign: "left",
+                  borderColor: isProjectActive ? "var(--cyan)" : "transparent",
+                  background: isProjectActive ? "rgba(84,160,255,0.12)" : "transparent",
+                  minWidth: 0,
+                }}
+              >
+                <FolderGit2 size={14} color={isProjectActive ? "var(--cyan)" : "var(--muted)"} style={{ flexShrink: 0 }} />
+                <span style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 2, overflow: "hidden" }}>
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{p.name}</span>
+                  <span style={{ color: "var(--muted)", fontSize: 10, fontFamily: "monospace", fontWeight: 400, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{p.relative_path ?? p.path}</span>
+                </span>
+              </button>
+              <button
+                title={`Change directory for ${p.name}`}
+                aria-label={`Change directory for ${p.name}`}
+                onClick={async (event) => {
+                  event.stopPropagation();
+                  const nextPath = window.prompt("Project directory relative to mounted repository", p.relative_path ?? "");
+                  if (nextPath === null || !nextPath.trim()) return;
+                  try {
+                    const updated = await api.updateProjectPath(p.id, nextPath.trim());
+                    setProjects((prev) => prev.map((item) => item.id === p.id ? updated : item));
+                    setActiveProject((current) => current?.id === p.id ? updated : current);
+                  } catch (error) {
+                    window.alert(error instanceof Error ? error.message : "Could not update project directory");
+                  }
+                }}
+              ><Pencil size={13} /></button>
+              <button
+                aria-label={`Delete project ${p.name}`}
+                title={`Delete project ${p.name}`}
+                onClick={() => void handleDeleteProject(p)}
+                style={{ padding: "5px 7px", color: "var(--muted)", borderColor: "transparent", background: "transparent" }}
+              ><Trash2 size={14} /></button>
+            </div>
           );
         })}
       </div>
-      <div style={{ display: "flex", gap: 6 }}>
+      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
         <input
           placeholder="New project..."
           value={newProjName}
           onChange={(e) => setNewProjName(e.target.value)}
           style={{ flex: 1, minWidth: 0 }}
         />
-        <button className="primary" onClick={handleCreateProject}><Plus size={14} /></button>
+        <div style={{ display: "flex", gap: 5 }}>
+          <input aria-label="Project directory" placeholder="Choose a mounted directory" value={newProjPath} readOnly style={{ flex: 1, minWidth: 0 }} />
+          <button aria-label="Browse mounted directories" title="Browse mounted directories" onClick={openProjectDirectoryPicker}><FolderOpen size={14} /></button>
+        </div>
+        <button className="primary" onClick={handleCreateProject}><Plus size={14} /> Add project</button>
       </div>
     </>
   );
 
-  const renderProjectPicker = () => showProjectPicker && (
+  const renderProjectDirectoryPicker = () => showProjectPicker && (
     <div
       role="presentation"
       onMouseDown={(event) => { if (event.target === event.currentTarget) setShowProjectPicker(false); }}
@@ -459,23 +531,43 @@ export default function App() {
       <section role="dialog" aria-modal="true" aria-labelledby="project-picker-title" style={{ width: "100%", maxWidth: 560, maxHeight: "80vh", background: "var(--panel)", border: "1px solid var(--border)", borderRadius: 12, padding: 18, display: "flex", flexDirection: "column", gap: 12 }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
           <div>
-            <h2 id="project-picker-title" style={{ margin: 0, fontSize: 16 }}>Choose a project directory</h2>
-            <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 4 }}>Existing folders inside the mounted projects directory</div>
+            <h2 id="project-picker-title" style={{ margin: 0, fontSize: 16 }}>Browse mounted directories</h2>
+            <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 4 }}>Choose a folder inside Local Forge’s mounted projects directory.</div>
           </div>
           <button aria-label="Close directory picker" onClick={() => setShowProjectPicker(false)}><X size={14} /></button>
         </div>
-        <div style={{ overflowY: "auto", display: "flex", flexDirection: "column", gap: 6 }}>
-          {projects.length ? projects.map((project) => (
-            <button key={project.id} onClick={() => handleSelectProject(project)} style={{ display: "flex", alignItems: "center", gap: 10, textAlign: "left", padding: 10 }}>
-              <FolderGit2 size={16} color="var(--cyan)" style={{ flexShrink: 0 }} />
-              <span style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 3 }}>
-                <strong>{project.name}</strong>
-                <span style={{ color: "var(--muted)", font: "11px monospace", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{project.path}</span>
-              </span>
-              {activeProject?.id === project.id && <span style={{ marginLeft: "auto", color: "var(--cyan)", fontSize: 11 }}>Current</span>}
-            </button>
-          )) : <div style={{ color: "var(--muted)", fontSize: 12, padding: 12 }}>No project directories found.</div>}
+        <div style={{ fontFamily: "monospace", fontSize: 11, color: "var(--muted)", padding: "7px 9px", background: "var(--bg)", borderRadius: 6 }}>
+          /projects{projectDirectoryListing?.current_path ? `/${projectDirectoryListing.current_path}` : ""}
         </div>
+        {projectDirectoryListing?.parent_path !== null && projectDirectoryListing && (
+          <button onClick={() => void browseProjectDirectories(projectDirectoryListing.parent_path ?? "")} style={{ alignSelf: "flex-start" }}>
+            <ChevronLeft size={13} style={{ verticalAlign: "middle", marginRight: 4 }} /> Parent folder
+          </button>
+        )}
+        {projectDirectoriesLoading ? <div style={{ color: "var(--muted)", fontSize: 12 }}>Loading folders…</div> : projectDirectoriesError ? (
+          <div role="alert" style={{ color: "var(--red)", fontSize: 12 }}>{projectDirectoriesError}</div>
+        ) : (
+          <div style={{ overflowY: "auto", display: "flex", flexDirection: "column", gap: 6 }}>
+            {projectDirectoryListing?.directories.length ? projectDirectoryListing.directories.map((directory) => {
+              const existingProject = projects.find((project) => project.relative_path === directory.path);
+              return (
+                <div key={directory.path} style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <button onClick={() => void browseProjectDirectories(directory.path)} style={{ flex: 1, display: "flex", alignItems: "center", gap: 9, textAlign: "left", padding: 10, minWidth: 0 }}>
+                    <FolderGit2 size={15} color="var(--cyan)" style={{ flexShrink: 0 }} />
+                    <span style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 3 }}>
+                      <strong>{directory.name}</strong>
+                      <span style={{ color: "var(--muted)", font: "11px monospace", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{directory.path}</span>
+                    </span>
+                    <ChevronRight size={14} style={{ marginLeft: "auto", flexShrink: 0 }} />
+                  </button>
+                  <button onClick={() => chooseProjectDirectory(directory.path)} style={{ flexShrink: 0 }}>
+                    {existingProject ? "Open project" : "Choose folder"}
+                  </button>
+                </div>
+              );
+            }) : <div style={{ color: "var(--muted)", fontSize: 12, padding: 12 }}>No folders in this directory.</div>}
+          </div>
+        )}
       </section>
     </div>
   );
@@ -739,7 +831,7 @@ export default function App() {
         />
       )}
       {showGitSettings && <GitSettingsModal onClose={() => setShowGitSettings(false)} />}
-      {renderProjectPicker()}
+      {renderProjectDirectoryPicker()}
     </div>
   );
 }

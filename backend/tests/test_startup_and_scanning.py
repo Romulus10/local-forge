@@ -63,6 +63,52 @@ def test_get_repo_map_scans_once_on_cache_miss(tmp_path: Path, monkeypatch: pyte
     assert walk_calls == 1
 
 
+def test_projects_can_target_and_update_nested_directories(tmp_path: Path) -> None:
+    from app.config import settings
+
+    repo = settings.projects_dir
+    (repo / ".git").mkdir()
+    (repo / "services" / "api").mkdir(parents=True)
+    with get_conn() as conn:
+        conn.execute("DELETE FROM projects")
+    with TestClient(app) as client:
+        # A repository mount should not turn each top-level directory into a project.
+        assert client.get("/api/projects").json() == []
+
+        root_dirs = client.get("/api/project-directories").json()
+        assert root_dirs["current_path"] == ""
+        assert root_dirs["parent_path"] is None
+        assert root_dirs["directories"] == [
+            {"name": "demo", "path": "demo"},
+            {"name": "services", "path": "services"},
+        ]
+        nested_dirs = client.get("/api/project-directories", params={"path": "services"}).json()
+        assert [item["path"] for item in nested_dirs["directories"]] == ["services/api"]
+        assert nested_dirs["parent_path"] == ""
+        assert client.get("/api/project-directories", params={"path": "../outside"}).status_code == 400
+
+        created = client.post("/api/projects", json={"name": "api", "path": "services/api"})
+        assert created.status_code == 200
+        project = created.json()
+        assert project["relative_path"] == "services/api"
+
+        card = client.post(f"/api/projects/{project['id']}/cards", json={"title": "Keep me"}).json()
+        (repo / "services" / "worker").mkdir()
+        updated = client.put(
+            f"/api/projects/{project['id']}/path", json={"name": "", "path": "services/worker"}
+        )
+        assert updated.status_code == 200
+        assert updated.json()["relative_path"] == "services/worker"
+        assert client.get(f"/api/projects/{project['id']}/cards").json()[0]["id"] == card["id"]
+
+        assert client.put(
+            f"/api/projects/{project['id']}/path", json={"name": "", "path": "../outside"}
+        ).status_code == 400
+        assert client.put(
+            f"/api/projects/{project['id']}/path", json={"name": "", "path": "missing"}
+        ).status_code == 400
+
+
 def test_lifespan_startup_does_not_block_on_worker_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
     now = utc_now()
     with get_conn() as conn:
