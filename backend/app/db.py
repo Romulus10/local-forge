@@ -138,6 +138,14 @@ def init_db() -> None:
                 PRIMARY KEY (card_id, blocker_card_id),
                 CHECK (card_id != blocker_card_id)
             );
+
+            CREATE TABLE IF NOT EXISTS card_comments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                card_id INTEGER NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+                author TEXT NOT NULL,
+                body TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
             """
         )
         cols = [r["name"] for r in conn.execute("PRAGMA table_info(cards)").fetchall()]
