@@ -92,6 +92,7 @@ app.add_middleware(
 class ProjectCreate(BaseModel):
     name: str
     description: str = ""
+    path: str | None = None
 
 
 class CardCreate(BaseModel):
@@ -165,22 +166,65 @@ def list_projects() -> list[dict[str, Any]]:
     with get_conn() as conn:
         sync_projects_from_disk(conn)
         rows = conn.execute("SELECT * FROM projects ORDER BY id ASC").fetchall()
-        return [dict(r) for r in rows]
+        root = settings.projects_dir.resolve()
+        result = []
+        for row in rows:
+            project_path = Path(row["path"]).resolve()
+            try:
+                relative_path = str(project_path.relative_to(root))
+            except ValueError:
+                relative_path = str(project_path)
+            result.append({**dict(row), "relative_path": relative_path})
+        return result
 
 
 @app.post("/api/projects")
 def create_project(body: ProjectCreate) -> dict[str, Any]:
-    proj_dir = settings.projects_dir / body.name
-    proj_dir.mkdir(parents=True, exist_ok=True)
+    mount_root = settings.projects_dir.resolve()
+    if body.path:
+        candidate = Path(body.path)
+        if candidate.is_absolute():
+            raise HTTPException(status_code=400, detail="Project path must be relative to the mounted repository")
+        proj_dir = (mount_root / candidate).resolve()
+        if not proj_dir.is_relative_to(mount_root):
+            raise HTTPException(status_code=400, detail="Project path must stay inside the mounted repository")
+        if not proj_dir.is_dir():
+            raise HTTPException(status_code=400, detail="Project directory does not exist")
+        project_name = body.name.strip() or proj_dir.name
+    else:
+        project_name = body.name.strip()
+        if not project_name:
+            raise HTTPException(status_code=400, detail="Project name is required")
+        proj_dir = mount_root / project_name
+        proj_dir.mkdir(parents=True, exist_ok=True)
     now = utc_now()
     with get_conn() as conn:
         conn.execute("DELETE FROM deleted_project_paths WHERE path = ?", (str(proj_dir),))
         cur = conn.execute(
             "INSERT INTO projects (name, path, description, created_at) VALUES (?, ?, ?, ?)",
-            (body.name, str(proj_dir), body.description, now),
+            (project_name, str(proj_dir), body.description, now),
         )
         row = conn.execute("SELECT * FROM projects WHERE id = ?", (cur.lastrowid,)).fetchone()
-        return dict(row)
+        return {**dict(row), "relative_path": str(proj_dir.relative_to(mount_root))}
+
+
+@app.put("/api/projects/{project_id}/path")
+def update_project_path(project_id: int, body: ProjectCreate) -> dict[str, Any]:
+    mount_root = settings.projects_dir.resolve()
+    candidate = Path(body.path or "")
+    if not body.path or candidate.is_absolute():
+        raise HTTPException(status_code=400, detail="Project path must be relative to the mounted repository")
+    project_dir = (mount_root / candidate).resolve()
+    if not project_dir.is_relative_to(mount_root):
+        raise HTTPException(status_code=400, detail="Project path must stay inside the mounted repository")
+    if not project_dir.is_dir():
+        raise HTTPException(status_code=400, detail="Project directory does not exist")
+    with get_conn() as conn:
+        cur = conn.execute("UPDATE projects SET path = ? WHERE id = ?", (str(project_dir), project_id))
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Project not found")
+        row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        return {**dict(row), "relative_path": str(project_dir.relative_to(mount_root))}
 
 
 @app.delete("/api/projects/{project_id}")

@@ -3,7 +3,7 @@ import CommsPanel from "./components/CommsPanel";
 import KanbanBoard, { IN_FLIGHT_STATUSES } from "./components/KanbanBoard";
 import LearningTab from "./components/LearningTab";
 import QueueBar from "./components/QueueBar";
-import { AlertTriangle, Bot, Brain, ChevronLeft, ChevronRight, Eye, FolderGit2, GitBranch, Inbox, Kanban, MessageSquare, Network, Plus, Send, Sparkles, Trash2, X } from "lucide-react";
+import { AlertTriangle, Bot, Brain, ChevronLeft, ChevronRight, Eye, FolderGit2, GitBranch, Inbox, Kanban, MessageSquare, Network, Pencil, Plus, Send, Sparkles, Trash2, X } from "lucide-react";
 import { api } from "./api";
 import { GitSettingsModal } from "./components/GitSettingsModal";
 import { InboxTab } from "./components/InboxTab";
@@ -52,6 +52,7 @@ export default function App() {
   const [globalNewCardTitle, setGlobalNewCardTitle] = useState("");
   const [globalNewCardPriority, setGlobalNewCardPriority] = useState(0);
   const [newProjName, setNewProjName] = useState("");
+  const [newProjPath, setNewProjPath] = useState("");
   const [reviewCard, setReviewCard] = useState<Card | null>(null);
   const [showGitSettings, setShowGitSettings] = useState(false);
   const chatEndRef = useRef<HTMLDivElement>(null);
@@ -189,8 +190,8 @@ export default function App() {
   };
 
   const handleCreateProject = async () => {
-    if (!newProjName.trim()) return;
-    const p = await api.createProject(newProjName.trim());
+    if (!newProjName.trim() && !newProjPath.trim()) return;
+    const p = await api.createProject(newProjName.trim(), "", newProjPath.trim() || undefined);
     setProjects((prev) => [...prev, p]);
     setActiveProject(p);
     setGlobalCreateProjectId((prev) => prev ?? p.id);
@@ -199,6 +200,7 @@ export default function App() {
       selectProjectTab(lastProjectTab);
     }
     setNewProjName("");
+    setNewProjPath("");
   };
 
   const handleDeleteProject = async (project: Project) => {
@@ -409,48 +411,74 @@ export default function App() {
         {projects.map((p) => {
           const isProjectActive = !isGlobalTab && activeProject?.id === p.id;
           return (
-            <div key={p.id} style={{ display: "flex", gap: 2 }}>
-            <button
-              onClick={() => {
-                if (activeProject?.id === p.id) {
-                  api.listCards(p.id).then(setCards);
-                } else {
-                  setActiveProject(p);
-                }
-                setSelectedCardId(null);
-                const targetTab = isGlobalTab ? lastProjectTab : tab;
-                selectProjectTab(targetTab);
-              }}
-              style={{
-                flex: 1,
-                display: "flex",
-                alignItems: "center",
-                gap: 8,
-                textAlign: "left",
-                borderColor: isProjectActive ? "var(--cyan)" : "transparent",
-                background: isProjectActive ? "rgba(84,160,255,0.12)" : "transparent",
-              }}
-            >
-              <FolderGit2 size={14} color={isProjectActive ? "var(--cyan)" : "var(--muted)"} /> {p.name}
-            </button>
-            <button
-              aria-label={`Delete project ${p.name}`}
-              title={`Delete project ${p.name}`}
-              onClick={() => void handleDeleteProject(p)}
-              style={{ padding: "5px 7px", color: "var(--muted)", borderColor: "transparent", background: "transparent" }}
-            ><Trash2 size={14} /></button>
+            <div key={p.id} style={{ display: "flex", gap: 4 }}>
+              <button
+                onClick={() => {
+                  if (activeProject?.id === p.id) {
+                    api.listCards(p.id).then(setCards);
+                  } else {
+                    setActiveProject(p);
+                  }
+                  setSelectedCardId(null);
+                  const targetTab = isGlobalTab ? lastProjectTab : tab;
+                  selectProjectTab(targetTab);
+                }}
+                style={{
+                  flex: 1,
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  textAlign: "left",
+                  borderColor: isProjectActive ? "var(--cyan)" : "transparent",
+                  background: isProjectActive ? "rgba(84,160,255,0.12)" : "transparent",
+                }}
+              >
+                <FolderGit2 size={14} color={isProjectActive ? "var(--cyan)" : "var(--muted)"} /> {p.name}
+              </button>
+              <button
+                title={`Change directory for ${p.name}`}
+                aria-label={`Change directory for ${p.name}`}
+                onClick={async (event) => {
+                  event.stopPropagation();
+                  const nextPath = window.prompt("Project directory relative to mounted repository", p.relative_path ?? "");
+                  if (nextPath === null || !nextPath.trim()) return;
+                  try {
+                    const updated = await api.updateProjectPath(p.id, nextPath.trim());
+                    setProjects((prev) => prev.map((item) => item.id === p.id ? updated : item));
+                    setActiveProject((current) => current?.id === p.id ? updated : current);
+                  } catch (error) {
+                    window.alert(error instanceof Error ? error.message : "Could not update project directory");
+                  }
+                }}
+              ><Pencil size={13} /></button>
+              <button
+                aria-label={`Delete project ${p.name}`}
+                title={`Delete project ${p.name}`}
+                onClick={() => void handleDeleteProject(p)}
+                style={{ padding: "5px 7px", color: "var(--muted)", borderColor: "transparent", background: "transparent" }}
+              ><Trash2 size={14} /></button>
             </div>
           );
         })}
       </div>
-      <div style={{ display: "flex", gap: 6 }}>
+      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
         <input
           placeholder="New project..."
           value={newProjName}
           onChange={(e) => setNewProjName(e.target.value)}
           style={{ flex: 1, minWidth: 0 }}
         />
-        <button className="primary" onClick={handleCreateProject}><Plus size={14} /></button>
+        <input
+          placeholder="Directory in mounted repo (optional)"
+          aria-label="Project directory"
+          value={newProjPath}
+          onChange={(e) => {
+            const path = e.target.value;
+            setNewProjPath(path);
+            if (!newProjName.trim()) setNewProjName(path.split("/").filter(Boolean).pop() ?? "");
+          }}
+        />
+        <button className="primary" onClick={handleCreateProject}><Plus size={14} /> Add project</button>
       </div>
     </>
   );

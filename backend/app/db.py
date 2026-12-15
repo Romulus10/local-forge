@@ -177,6 +177,10 @@ def init_db() -> None:
 def sync_projects_from_disk(conn: sqlite3.Connection) -> None:
     if not settings.projects_dir.exists():
         return
+    # A mounted Git repository is a container for explicitly selected projects;
+    # its top-level directories are not projects by themselves.
+    if (settings.projects_dir / ".git").exists():
+        return
     now = utc_now()
     deleted_paths = {row["path"] for row in conn.execute("SELECT path FROM deleted_project_paths").fetchall()}
     for entry in sorted(settings.projects_dir.iterdir()):

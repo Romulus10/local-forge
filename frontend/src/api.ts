@@ -37,10 +37,12 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   health: () => req<{ status: string; llm_connected: boolean; llm_state?: LLMState; model: string }>("/api/health"),
   listProjects: () => req<Project[]>("/api/projects"),
-  createProject: (name: string, description = "") =>
-    req<Project>("/api/projects", { method: "POST", body: JSON.stringify({ name, description }) }),
+  createProject: (name: string, description = "", path?: string) =>
+    req<Project>("/api/projects", { method: "POST", body: JSON.stringify({ name, description, path }) }),
   deleteProject: (projectId: number) =>
     req<{ ok: boolean }>(`/api/projects/${projectId}`, { method: "DELETE" }),
+  updateProjectPath: (projectId: number, path: string) =>
+    req<Project>(`/api/projects/${projectId}/path`, { method: "PUT", body: JSON.stringify({ name: "", path }) }),
 
   listAllCards: (projectId?: number | null, includeArchived: boolean = false) => {
     const params = new URLSearchParams();
