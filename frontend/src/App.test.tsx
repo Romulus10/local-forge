@@ -184,6 +184,20 @@ describe("Local Forge UI", () => {
     vi.mocked(api.markAllInboxRead).mockResolvedValue({ ok: true, marked_read: 2 });
   });
 
+  it("browses mounted project directories and opens the selected project", async () => {
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("demo")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: "Browse project directories" }));
+    const picker = screen.getByRole("dialog", { name: "Choose a project directory" });
+    expect(picker.textContent).toContain("/projects/demo");
+    expect(picker.textContent).toContain("/projects/beta-service");
+
+    fireEvent.click(screen.getAllByText("beta-service")[1].closest("button")!);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Choose a project directory" })).toBeNull());
+    await waitFor(() => expect(api.listCards).toHaveBeenCalledWith(2));
+  });
+
   it("renders 8-column Kanban workflow (including Triage & Breakdown) and Promote Subtasks to Ready", async () => {
     vi.mocked(api.planTask).mockResolvedValue({
       id: 10,

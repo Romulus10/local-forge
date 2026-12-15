@@ -3,7 +3,7 @@ import CommsPanel from "./components/CommsPanel";
 import KanbanBoard, { IN_FLIGHT_STATUSES } from "./components/KanbanBoard";
 import LearningTab from "./components/LearningTab";
 import QueueBar from "./components/QueueBar";
-import { AlertTriangle, Bot, Brain, ChevronLeft, ChevronRight, Eye, FolderGit2, GitBranch, Inbox, Kanban, MessageSquare, Network, Plus, Send, Sparkles, Trash2, X } from "lucide-react";
+import { AlertTriangle, Bot, Brain, ChevronLeft, ChevronRight, Eye, FolderGit2, FolderOpen, GitBranch, Inbox, Kanban, MessageSquare, Network, Plus, Send, Sparkles, Trash2, X } from "lucide-react";
 import { api } from "./api";
 import { GitSettingsModal } from "./components/GitSettingsModal";
 import { InboxTab } from "./components/InboxTab";
@@ -54,6 +54,7 @@ export default function App() {
   const [newProjName, setNewProjName] = useState("");
   const [reviewCard, setReviewCard] = useState<Card | null>(null);
   const [showGitSettings, setShowGitSettings] = useState(false);
+  const [showProjectPicker, setShowProjectPicker] = useState(false);
   const chatEndRef = useRef<HTMLDivElement>(null);
 
   const refreshInbox = () => {
@@ -186,6 +187,14 @@ export default function App() {
     setLastProjectTab(nextTab);
     setTab(nextTab);
     setMobileTab(nextMobile ?? (nextTab === "workspace" ? "kanban" : nextTab));
+  };
+
+  const handleSelectProject = (project: Project) => {
+    setActiveProject(project);
+    setSelectedCardId(null);
+    setShowProjectPicker(false);
+    const targetTab = isGlobalTab ? lastProjectTab : tab;
+    selectProjectTab(targetTab);
   };
 
   const handleCreateProject = async () => {
@@ -386,6 +395,12 @@ export default function App() {
       </button>
       <div style={{ fontSize: 11, color: "var(--muted)", textTransform: "uppercase", letterSpacing: "0.08em", marginTop: 6 }}>
         Projects
+        <button
+          aria-label="Browse project directories"
+          title="Browse project directories"
+          onClick={() => setShowProjectPicker(true)}
+          style={{ float: "right", padding: "2px 5px", lineHeight: 1, color: "var(--cyan)" }}
+        ><FolderOpen size={13} /></button>
       </div>
       <div style={{ flex: 1, overflowY: "auto", display: "flex", flexDirection: "column", gap: 4 }}>
         {projects.map((p) => {
@@ -393,6 +408,7 @@ export default function App() {
           return (
             <button
               key={p.id}
+              title={p.path}
               onClick={() => {
                 if (activeProject?.id === p.id) {
                   api.listCards(p.id).then(setCards);
@@ -410,9 +426,14 @@ export default function App() {
                 textAlign: "left",
                 borderColor: isProjectActive ? "var(--cyan)" : "transparent",
                 background: isProjectActive ? "rgba(84,160,255,0.12)" : "transparent",
+                width: "100%",
               }}
             >
-              <FolderGit2 size={14} color={isProjectActive ? "var(--cyan)" : "var(--muted)"} /> {p.name}
+              <FolderGit2 size={14} color={isProjectActive ? "var(--cyan)" : "var(--muted)"} style={{ flexShrink: 0 }} />
+              <span style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 2, overflow: "hidden" }}>
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{p.name}</span>
+                <span style={{ color: "var(--muted)", fontSize: 10, fontFamily: "monospace", fontWeight: 400, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{p.path}</span>
+              </span>
             </button>
           );
         })}
@@ -427,6 +448,36 @@ export default function App() {
         <button className="primary" onClick={handleCreateProject}><Plus size={14} /></button>
       </div>
     </>
+  );
+
+  const renderProjectPicker = () => showProjectPicker && (
+    <div
+      role="presentation"
+      onMouseDown={(event) => { if (event.target === event.currentTarget) setShowProjectPicker(false); }}
+      style={{ position: "fixed", inset: 0, zIndex: 80, background: "rgba(0,0,0,0.72)", display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}
+    >
+      <section role="dialog" aria-modal="true" aria-labelledby="project-picker-title" style={{ width: "100%", maxWidth: 560, maxHeight: "80vh", background: "var(--panel)", border: "1px solid var(--border)", borderRadius: 12, padding: 18, display: "flex", flexDirection: "column", gap: 12 }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+          <div>
+            <h2 id="project-picker-title" style={{ margin: 0, fontSize: 16 }}>Choose a project directory</h2>
+            <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 4 }}>Existing folders inside the mounted projects directory</div>
+          </div>
+          <button aria-label="Close directory picker" onClick={() => setShowProjectPicker(false)}><X size={14} /></button>
+        </div>
+        <div style={{ overflowY: "auto", display: "flex", flexDirection: "column", gap: 6 }}>
+          {projects.length ? projects.map((project) => (
+            <button key={project.id} onClick={() => handleSelectProject(project)} style={{ display: "flex", alignItems: "center", gap: 10, textAlign: "left", padding: 10 }}>
+              <FolderGit2 size={16} color="var(--cyan)" style={{ flexShrink: 0 }} />
+              <span style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 3 }}>
+                <strong>{project.name}</strong>
+                <span style={{ color: "var(--muted)", font: "11px monospace", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{project.path}</span>
+              </span>
+              {activeProject?.id === project.id && <span style={{ marginLeft: "auto", color: "var(--cyan)", fontSize: 11 }}>Current</span>}
+            </button>
+          )) : <div style={{ color: "var(--muted)", fontSize: 12, padding: 12 }}>No project directories found.</div>}
+        </div>
+      </section>
+    </div>
   );
 
   const handleJumpToCard = async (projectId: number, cardId: number) => {
@@ -688,6 +739,7 @@ export default function App() {
         />
       )}
       {showGitSettings && <GitSettingsModal onClose={() => setShowGitSettings(false)} />}
+      {renderProjectPicker()}
     </div>
   );
 }
