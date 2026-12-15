@@ -326,6 +326,7 @@ async def test_stream_chat_split_utf8_and_malformed_json_chunks() -> None:
             yield f"data: {_json.dumps({'choices': [{'delta': {'tool_calls': [{'index': 0, 'id': 'call_1', 'function': {'name': 'read_'}}]}}]})}"
             yield f"data: {_json.dumps({'choices': [{'delta': {'tool_calls': [{'index': 0, 'function': {'name': 'file', 'arguments': '{\"path\":'}}]}}]})}"
             yield f"data: {_json.dumps({'choices': [{'delta': {'tool_calls': [{'index': 0, 'function': {'arguments': '\"a.py\"}'}}]}}]})}"
+            yield f"data: {_json.dumps({'choices': [{'delta': {}, 'finish_reason': 'length'}]})}"
             yield "data: [DONE]"
 
     class FakeStreamCtx:
@@ -342,6 +343,7 @@ async def test_stream_chat_split_utf8_and_malformed_json_chunks() -> None:
     res = await llm._stream_chat(FakeClient(), {"messages": []}, on_token=on_token)
     msg = res["choices"][0]["message"]
     assert msg["content"] == "Hello 世界 🚀"
+    assert msg["finish_reason"] == "length"
     assert seen_tokens == ["Hello 世界 🚀"]
     assert msg["tool_calls"][0]["function"]["name"] == "read_file"
     assert msg["tool_calls"][0]["function"]["arguments"] == '{"path":"a.py"}'

@@ -202,6 +202,7 @@ async def _stream_chat(
 ) -> dict[str, Any]:
     content_parts: list[str] = []
     tool_calls_map: dict[int, dict[str, Any]] = {}
+    finish_reason: str | None = None
     async with client.stream(
         "POST",
         f"{settings.llm_base_url}/chat/completions",
@@ -219,6 +220,9 @@ async def _stream_chat(
             except Exception:
                 continue
             delta = (chunk.get("choices") or [{}])[0].get("delta") or {}
+            choice = (chunk.get("choices") or [{}])[0]
+            if choice.get("finish_reason") is not None:
+                finish_reason = choice["finish_reason"]
             tok = delta.get("content")
             if tok:
                 content_parts.append(tok)
@@ -238,6 +242,7 @@ async def _stream_chat(
                     entry["function"]["arguments"] += fn["arguments"]
 
     msg: dict[str, Any] = {"role": "assistant", "content": "".join(content_parts)}
+    msg["finish_reason"] = finish_reason
     if tool_calls_map:
         msg["tool_calls"] = [tool_calls_map[i] for i in sorted(tool_calls_map)]
     return {"choices": [{"message": msg}]}
