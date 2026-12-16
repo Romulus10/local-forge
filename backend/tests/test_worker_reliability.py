@@ -721,3 +721,46 @@ async def test_worker_vs_rest_race_does_not_overwrite_user_move(
         row = conn.execute("SELECT status FROM cards WHERE id = ?", (card_id,)).fetchone()
     assert row["status"] == "done"
 
+
+@pytest.mark.asyncio
+async def test_retry_backoff_persists_across_ready_and_in_progress_transition() -> None:
+    now = utc_now()
+    with get_conn() as conn:
+        none_id = conn.execute(
+            "INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at) "
+            "VALUES (1, 'None priority task', '', 'ready', 0, ?, ?)",
+            (now, now),
+        ).lastrowid
+        med_id = conn.execute(
+            "INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at) "
+            "VALUES (1, 'Medium priority task', '', 'in_progress', 2, ?, ?)",
+            (now, now),
+        ).lastrowid
+
+    # Simulate the None-priority task transitioning from ready to in_progress and failing
+    # while its retry backoff was recorded under its original 'ready' status.
+    with get_conn() as conn:
+        conn.execute("UPDATE cards SET status = 'in_progress' WHERE id = ?", (none_id,))
+
+    worker._retry_state[(none_id, "ready")] = {
+        "retry_count": 1,
+        "retry_order": 1,
+        "retry_after_mono": worker._now_monotonic() + 30.0,
+        "retry_after": utc_now(),
+        "backoff_seconds": 30.0,
+        "last_error": "boom",
+        "inbox_item_id": None,
+    }
+
+    queue = worker.get_work_queue()
+    pending_ids = [item["card_id"] for item in queue["pending"]]
+    assert pending_ids.index(med_id) < pending_ids.index(none_id)
+    none_entry = next(item for item in queue["pending"] if item["card_id"] == none_id)
+    assert none_entry["retry_count"] == 1
+    assert none_entry["retry_in_seconds"] > 0
+
+    next_job = worker._next_job_sync()
+    assert next_job is not None
+    assert next_job["card"]["id"] == med_id
+
+
