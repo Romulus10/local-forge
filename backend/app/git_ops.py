@@ -25,6 +25,27 @@ def _repo_lock(repo_root: Path) -> threading.RLock:
         return _repo_locks.setdefault(key, threading.RLock())
 
 
+def _git_failure(operation: str, proc: subprocess.CompletedProcess[str]) -> RuntimeError:
+    """Build a useful git error while retaining Git's diagnostic and safe recovery steps."""
+    detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+    lowered = detail.lower()
+    advice = ""
+    if "index.lock" in lowered or "unable to create" in lowered and "lock" in lowered:
+        advice = (
+            " A Git lock is present. Stop other Git processes and IDE background Git tasks, then "
+            "check that no process is using this repository. Remove .git/index.lock only if no Git "
+            "process is active; preserve it if a process may still be running. Retry after that."
+        )
+    elif "pathspec" in lowered and ("did not match" in lowered or "no such" in lowered):
+        advice = (
+            " Git could not resolve that branch name. Check `git branch --list` and "
+            "`git worktree list`; restore or recreate the task branch from its base branch, then retry."
+        )
+    elif "not a git repository" in lowered:
+        advice = " Verify the configured project path points to the repository root and is accessible."
+    return RuntimeError(f"{operation} failed: {detail}.{advice}")
+
+
 def _slugify(text: str) -> str:
     slug = re.sub(r"[^a-zA-Z0-9]+", "-", text.lower()).strip("-")
     return (slug[:28].rstrip("-")) or "task"
@@ -178,7 +199,7 @@ def _remove_branch_worktree(repo_root: Path, branch_name: str, env: dict[str, st
     """Force-remove any leftover worktree (other than repo_root) that has branch_name checked out."""
     wt_list = _run_git(repo_root, ["worktree", "list", "--porcelain"], env=env)
     if wt_list.returncode != 0:
-        return
+        raise _git_failure("git worktree list --porcelain", wt_list)
 
     target_ref = f"refs/heads/{branch_name}"
     target_worktrees: list[Path] = []
@@ -197,9 +218,13 @@ def _remove_branch_worktree(repo_root: Path, branch_name: str, env: dict[str, st
         removed = _run_git(repo_root, ["worktree", "remove", "--force", str(worktree_path)], env=env)
         if removed.returncode != 0:
             # A deleted/moved worktree can leave only its administrative entry behind.
-            _run_git(repo_root, ["worktree", "prune"], env=env)
+            pruned = _run_git(repo_root, ["worktree", "prune"], env=env)
+            if pruned.returncode != 0:
+                raise _git_failure(f"git worktree remove {worktree_path}", removed)
 
     remaining = _run_git(repo_root, ["worktree", "list", "--porcelain"], env=env)
+    if remaining.returncode != 0:
+        raise _git_failure("git worktree list --porcelain after cleanup", remaining)
     if remaining.returncode == 0:
         current_wt = None
         for line in remaining.stdout.splitlines():
@@ -270,9 +295,15 @@ def _ensure_parent_branch_locked(card_id: int, root: dict[str, Any], repo_root: 
                 _remove_branch_worktree(repo_root, branch_name, env=env)
             except RuntimeError as exc:
                 raise RuntimeError(f"Failed to checkout branch '{branch_name}': {exc}") from exc
+            # The branch can disappear between the initial ref check and checkout. Recheck
+            # before retrying so we don't replace the useful original diagnostic with a
+            # misleading `pathspec ... did not match` error.
+            branch_exists = _run_git(repo_root, ["show-ref", "--verify", f"refs/heads/{branch_name}"], env=env).returncode == 0
+            if not branch_exists:
+                raise _git_failure(f"git checkout {branch_name}", co)
             co = _run_git(repo_root, ["checkout", branch_name], env=env)
             if co.returncode != 0:
-                raise RuntimeError(f"Failed to checkout branch '{branch_name}': {co.stderr.strip() or co.stdout.strip()}")
+                raise _git_failure(f"git checkout {branch_name}", co)
 
     with get_conn() as conn:
         conn.execute(
@@ -336,11 +367,15 @@ def _auto_commit_subtask_locked(
     # Capture diff snapshot before committing so code review never needs to touch the live working tree
     snapshot_files: list[dict[str, Any]] = []
     ns = _run_git(repo_root, ["diff", "--cached", "--name-status"], env=env)
+    if ns.returncode != 0:
+        raise _git_failure("git diff --cached --name-status", ns)
     for line in ns.stdout.splitlines():
         parts = line.split("\t")
         if len(parts) >= 2:
             st, rel = parts[0].strip(), parts[-1].strip()
             d_proc = _run_git(repo_root, ["diff", "--cached", "--", rel], env=env)
+            if d_proc.returncode != 0:
+                raise _git_failure(f"git diff --cached -- {rel}", d_proc)
             target = repo_root / rel
             content = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
             snapshot_files.append({
@@ -353,10 +388,12 @@ def _auto_commit_subtask_locked(
     msg = f"task(#{card_id}): {title}"
     commit = _run_git(repo_root, ["commit", "-m", msg], env=env)
     if commit.returncode != 0:
-        raise RuntimeError(f"git commit failed: {commit.stderr.strip() or commit.stdout.strip()}")
+        raise _git_failure("git commit", commit)
 
     sha_proc = _run_git(repo_root, ["rev-parse", "--short", "HEAD"], env=env)
-    sha = sha_proc.stdout.strip() if sha_proc.returncode == 0 else None
+    if sha_proc.returncode != 0:
+        raise _git_failure("git rev-parse --short HEAD after commit", sha_proc)
+    sha = sha_proc.stdout.strip()
     if sha:
         import json
         snapshot_json = json.dumps({"files": snapshot_files}) if snapshot_files else None
@@ -490,11 +527,11 @@ def fetch_and_detect_upstream(repo_root: Path, base_branch: str | None = None) -
         err = remote_proc.stderr.strip() or remote_proc.stdout.strip()
         if "No such remote" in err:
             raise RuntimeError("No 'origin' remote configured; cannot ship.")
-        raise RuntimeError(f"git remote get-url origin failed: {err}" if err else "No 'origin' remote configured; cannot ship.")
+        raise _git_failure("git remote get-url origin", remote_proc)
 
     fetch_proc = _run_git(repo_root, ["fetch", "origin"], env=env)
     if fetch_proc.returncode != 0:
-        raise RuntimeError(f"git fetch origin failed: {fetch_proc.stderr.strip() or fetch_proc.stdout.strip()}")
+        raise _git_failure("git fetch origin", fetch_proc)
 
     candidates: list[str] = []
     if base_branch and base_branch not in ("main", "master"):
@@ -508,7 +545,14 @@ def fetch_and_detect_upstream(repo_root: Path, base_branch: str | None = None) -
         if _run_git(repo_root, ["show-ref", "--verify", ref], env=env).returncode == 0:
             return f"origin/{candidate}"
 
-    raise RuntimeError("Could not find upstream branch (origin/main or origin/master).")
+    remote_branches = _run_git(repo_root, ["branch", "--remotes", "--list", "origin/*"], env=env)
+    found = remote_branches.stdout.strip() if remote_branches.returncode == 0 else ""
+    detail = f" Found remote branches: {found}." if found else " The fetch succeeded but no origin branches were listed."
+    raise RuntimeError(
+        f"Could not find upstream branch for base branch '{base_branch or '(unset)'}' "
+        f"(expected origin/{base_branch or 'main'}, origin/main, or origin/master).{detail} "
+        "Set the card's base branch to an existing branch and verify the origin remote, then retry shipping."
+    )
 
 
 def get_conflicted_files(repo_root: Path) -> list[str]:
@@ -516,7 +560,7 @@ def get_conflicted_files(repo_root: Path) -> list[str]:
     env = _git_env()
     proc = _run_git(repo_root, ["diff", "--name-only", "--diff-filter=U"], env=env)
     if proc.returncode != 0:
-        return []
+        raise _git_failure("git diff --name-only --diff-filter=U", proc)
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
 
@@ -529,7 +573,7 @@ def merge_upstream_branch(repo_root: Path, upstream_ref: str) -> list[str]:
     conflicts = get_conflicted_files(repo_root)
     if conflicts:
         return conflicts
-    raise RuntimeError(f"git merge {upstream_ref} failed: {proc.stderr.strip() or proc.stdout.strip()}")
+    raise _git_failure(f"git merge --no-edit {upstream_ref}", proc)
 
 
 def push_branch_to_origin(repo_root: Path, branch_name: str) -> None:
@@ -537,5 +581,5 @@ def push_branch_to_origin(repo_root: Path, branch_name: str) -> None:
     env = _git_env()
     proc = _run_git(repo_root, ["push", "-u", "origin", branch_name], env=env)
     if proc.returncode != 0:
-        raise RuntimeError(f"git push -u origin {branch_name} failed: {proc.stderr.strip() or proc.stdout.strip()}")
+        raise _git_failure(f"git push -u origin {branch_name}", proc)
 
