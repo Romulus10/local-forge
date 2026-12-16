@@ -125,9 +125,12 @@ async def test_kanban_ready_only_execution_retry_worktree_and_parent_auto_advanc
     with get_conn() as conn:
         msgs = [r["content"] for r in conn.execute("SELECT content FROM messages WHERE card_id = ?", (ready_card["id"],)).fetchall()]
         updated_child = conn.execute("SELECT status, commit_sha FROM cards WHERE id = ?", (ready_card["id"],)).fetchone()
-        updated_parent = conn.execute("SELECT status, branch_name FROM cards WHERE id = ?", (parent_id,)).fetchone()
+        updated_parent = conn.execute("SELECT status, branch_name, worktree_path FROM cards WHERE id = ?", (parent_id,)).fetchone()
 
-    assert "return 42" in main_file.read_text(encoding="utf-8")
+    assert updated_parent["worktree_path"] is not None
+    wt_file = Path(updated_parent["worktree_path"]) / "mod.py"
+    assert "return 42" in wt_file.read_text(encoding="utf-8")
+    assert "return 1" in main_file.read_text(encoding="utf-8")
     assert updated_child["commit_sha"] is not None
     assert updated_parent["branch_name"].startswith(f"forge/task-{parent_id}-")
 

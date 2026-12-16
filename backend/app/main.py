@@ -320,7 +320,14 @@ async def create_card(project_id: int, body: CardCreate) -> dict[str, Any]:
             """,
             (project_id, body.title, body.description, body.status, body.priority, now, now),
         )
-        card = dict(conn.execute("SELECT * FROM cards WHERE id = ?", (cur.lastrowid,)).fetchone())
+        card_id = cur.lastrowid
+        proj = conn.execute("SELECT path FROM projects WHERE id = ?", (project_id,)).fetchone()
+    if proj and (Path(proj["path"]) / ".git").exists():
+        from .git_ops import ensure_parent_worktree
+
+        await asyncio.to_thread(ensure_parent_worktree, card_id)
+    with get_conn() as conn:
+        card = dict(conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone())
     await emit({"type": "card_updated", "data": card})
     await emit({"type": "queue_updated", "data": {}})
     return card
