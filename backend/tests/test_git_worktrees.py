@@ -116,3 +116,54 @@ def test_worktree_created_on_card_creation_and_removed_on_delete() -> None:
     del_res = client.delete(f"/api/cards/{card['id']}")
     assert del_res.status_code == 200
     assert not wt.exists()
+
+
+def test_worktree_detects_non_main_default_branch() -> None:
+    client = TestClient(app)
+    p_res = client.post("/api/projects", json={"name": "develop-default-wt"})
+    assert p_res.status_code == 200
+    proj = Path(p_res.json()["path"]).resolve()
+    project_id = p_res.json()["id"]
+
+    _run_git(proj, ["init", "-b", "develop"])
+    (proj / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _run_git(proj, ["add", "-A"])
+    _run_git(proj, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Initial commit"])
+
+    card_res = client.post(f"/api/projects/{project_id}/cards", json={"project_id": project_id, "title": "Develop Branch Task", "description": ""}).json()
+    card = card_res.get("card", card_res)
+
+    assert card["base_branch"] == "develop"
+    wt = Path(card["worktree_path"])
+    assert wt.exists()
+
+
+def test_worktree_recovers_when_stored_base_branch_is_invalid() -> None:
+    from app.db import get_conn
+
+    client = TestClient(app)
+    p_res = client.post("/api/projects", json={"name": "invalid-base-branch-wt"})
+    assert p_res.status_code == 200
+    proj = Path(p_res.json()["path"]).resolve()
+    project_id = p_res.json()["id"]
+
+    _run_git(proj, ["init", "-b", "trunk"])
+    (proj / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _run_git(proj, ["add", "-A"])
+    _run_git(proj, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Initial commit"])
+
+    card_res = client.post(f"/api/projects/{project_id}/cards", json={"project_id": project_id, "title": "Recover Base Task", "description": ""}).json()
+    card = card_res.get("card", card_res)
+
+    # Simulate a stale/invalid base_branch stored on the card and remove the worktree
+    wt = Path(card["worktree_path"])
+    _run_git(proj, ["worktree", "remove", "--force", str(wt)])
+    with get_conn() as conn:
+        conn.execute("UPDATE cards SET base_branch = 'main', worktree_path = NULL WHERE id = ?", (card["id"],))
+
+    recovered_wt = ensure_parent_branch(card["id"])
+    assert recovered_wt.exists()
+    with get_conn() as conn:
+        updated = conn.execute("SELECT base_branch FROM cards WHERE id = ?", (card["id"],)).fetchone()
+        assert updated["base_branch"] == "trunk"
+

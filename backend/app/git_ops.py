@@ -261,19 +261,40 @@ def ensure_parent_worktree(card_id: int) -> Path:
 ensure_parent_branch = ensure_parent_worktree
 
 
+def detect_default_branch(repo_root: Path, env: dict[str, str] | None = None) -> str:
+    """Detect the repository's actual default branch (origin/HEAD -> current HEAD -> main/master -> HEAD)."""
+    git_env = env or _git_env()
+    init_branch = ensure_repo_initialized(repo_root)
+
+    origin_head = _run_git(repo_root, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], env=git_env)
+    if origin_head.returncode == 0:
+        ref_name = origin_head.stdout.strip()
+        if ref_name.startswith("origin/"):
+            ref_name = ref_name[len("origin/"):]
+        if ref_name and _run_git(repo_root, ["show-ref", "--verify", f"refs/heads/{ref_name}"], env=git_env).returncode == 0:
+            return ref_name
+
+    if init_branch and init_branch != "HEAD":
+        if _run_git(repo_root, ["show-ref", "--verify", f"refs/heads/{init_branch}"], env=git_env).returncode == 0:
+            return init_branch
+
+    for candidate in ("main", "master"):
+        if _run_git(repo_root, ["show-ref", "--verify", f"refs/heads/{candidate}"], env=git_env).returncode == 0:
+            return candidate
+
+    return "HEAD"
+
+
 def _ensure_parent_worktree_locked(card_id: int, root: dict[str, Any], repo_root: Path) -> Path:
     from .config import settings
 
     env = _git_env()
     base_branch = root.get("base_branch")
+    if base_branch:
+        if _run_git(repo_root, ["rev-parse", "--verify", f"{base_branch}^{{commit}}"], env=env).returncode != 0:
+            base_branch = None
     if not base_branch:
-        init_branch = ensure_repo_initialized(repo_root)
-        for candidate in ("main", "master"):
-            if _run_git(repo_root, ["show-ref", "--verify", f"refs/heads/{candidate}"], env=env).returncode == 0:
-                base_branch = candidate
-                break
-        if not base_branch:
-            base_branch = init_branch
+        base_branch = detect_default_branch(repo_root, env=env)
 
     branch_name = root.get("branch_name") or f"forge/task-{root['id']}-{_slugify(root['title'])}"
     worktree_path = (
