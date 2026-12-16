@@ -78,3 +78,39 @@ services:
         condition: service_healthy
     ports:
       - "3000:80"
+
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: local-forge-open-webui
+    restart: unless-stopped
+    depends_on:
+      - llama-cpp
+    environment:
+      - OPENAI_API_BASE_URL=http://llama-cpp:8080/v1
+      - OPENAI_API_KEY=sk-local-forge
+    volumes:
+      - open-webui-data:/app/backend/data
+    ports:
+      - "3001:8080"
+
+  aider:
+    image: paulgauthier/aider-full:latest
+    container_name: local-forge-aider
+    restart: unless-stopped
+    depends_on:
+      - llama-cpp
+    working_dir: /app/projects
+    entrypoint: ["ttyd", "-p", "7681", "-W", "aider", "--model", "openai/${LLAMA_MODEL_NAME:-qwen3.5-9b-q3_k_m}"]
+    environment:
+      - OPENAI_API_BASE=http://llama-cpp:8080/v1
+      - OPENAI_API_KEY=sk-local-forge
+      - XDG_CONFIG_HOME=/root/.config
+    volumes:
+      - ./projects:/app/projects
+      - aider-config:/root/.config
+    ports:
+      - "7681:7681"
+
+volumes:
+  open-webui-data:
+  aider-config:
