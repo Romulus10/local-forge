@@ -100,10 +100,11 @@ services:
     depends_on:
       - llama-cpp
     working_dir: /app/projects
-    entrypoint: ["ttyd", "-p", "7681", "-W", "aider", "--model", "openai/${LLAMA_MODEL_NAME:-qwen3.5-9b-q3_k_m}"]
+    entrypoint: ["ttyd", "-p", "7681", "-W", "bash"]
     environment:
       - OPENAI_API_BASE=http://llama-cpp:8080/v1
       - OPENAI_API_KEY=sk-local-forge
+      - AIDER_MODEL=openai/${LLAMA_MODEL_NAME:-qwen3.5-9b-q3_k_m}
       - XDG_CONFIG_HOME=/root/.config
     volumes:
       - ./projects:/app/projects
