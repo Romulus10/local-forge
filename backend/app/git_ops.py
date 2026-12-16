@@ -10,6 +10,10 @@ from .config import settings
 from .db import get_conn, utc_now
 
 
+class DirtyWorktreeError(RuntimeError):
+    """A task cannot safely switch or commit branches while the worktree is dirty."""
+
+
 def _slugify(text: str) -> str:
     slug = re.sub(r"[^a-zA-Z0-9]+", "-", text.lower()).strip("-")
     return (slug[:28].rstrip("-")) or "task"
@@ -192,7 +196,7 @@ def _remove_branch_worktree(repo_root: Path, branch_name: str, env: dict[str, st
                 current_wt = None
 
 
-def ensure_parent_branch(card_id: int, *, discard_dirty_master: bool = False) -> Path:
+def ensure_parent_branch(card_id: int) -> Path:
     """
     Provision (or reuse) a Git branch for the top-level parent of card_id in the main repo.
     Called ONLY when execution begins in 'ready' so Triage/Breakdown remain read-only on base_branch.
@@ -224,18 +228,10 @@ def ensure_parent_branch(card_id: int, *, discard_dirty_master: bool = False) ->
     if current_branch != branch_name:
         dirty = _run_git(repo_root, ["status", "--porcelain"], env=env).stdout.strip()
         if dirty:
-            if discard_dirty_master and current_branch == "master":
-                reset = _run_git(repo_root, ["reset", "--hard"], env=env)
-                if reset.returncode != 0:
-                    raise RuntimeError(f"Failed to discard uncommitted changes on 'master': {reset.stderr.strip()}")
-                clean = _run_git(repo_root, ["clean", "-fd"], env=env)
-                if clean.returncode != 0:
-                    raise RuntimeError(f"Failed to discard untracked files on 'master': {clean.stderr.strip()}")
-            else:
-                raise RuntimeError(
-                    f"Repository has uncommitted changes on '{current_branch}'. "
-                    f"Commit or discard them before starting task #{root['id']}."
-                )
+            raise DirtyWorktreeError(
+                f"Repository has uncommitted changes on '{current_branch}'. "
+                f"Commit or discard them before starting task #{root['id']}."
+            )
 
         branch_exists = _run_git(repo_root, ["show-ref", "--verify", f"refs/heads/{branch_name}"], env=env).returncode == 0
         if branch_exists:
@@ -291,7 +287,7 @@ def auto_commit_subtask(card_id: int, title: str) -> str | None:
     current_branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else ""
     branch_name = root["branch_name"]
     if current_branch != branch_name:
-        raise RuntimeError(
+        raise DirtyWorktreeError(
             f"Cannot commit task #{card_id} on branch '{current_branch or 'unknown'}'; "
             f"expected task branch '{branch_name}'."
         )
