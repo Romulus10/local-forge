@@ -12,6 +12,37 @@ from app.main import app
 
 
 @pytest.mark.asyncio
+async def test_pausing_ready_execution_leaves_triage_available() -> None:
+    now = utc_now()
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at)
+            VALUES (1, 'Ready task', '', 'ready', 10, ?, ?)
+            """,
+            (now, now),
+        )
+        conn.execute(
+            """
+            INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at)
+            VALUES (1, 'Triage task', '', 'triage', 0, ?, ?)
+            """,
+            (now, now),
+        )
+
+    worker.set_execution_enabled(False)
+    assert worker.is_execution_enabled() is False
+    next_job = await worker._next_job()
+    assert next_job is not None
+    assert next_job["stage"] == "triage"
+
+    worker.set_execution_enabled(True)
+    next_job = await worker._next_job()
+    assert next_job is not None
+    assert next_job["stage"] == "ready"
+
+
+@pytest.mark.asyncio
 async def test_worker_executes_in_progress_card_without_flickering(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

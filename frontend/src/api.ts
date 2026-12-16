@@ -164,6 +164,10 @@ export const api = {
     });
   },
   getQueue: () => req<WorkQueue>("/api/queue"),
+  setExecutionEnabled: (enabled: boolean) => req<{ enabled: boolean }>("/api/queue/execution", {
+    method: "PUT",
+    body: JSON.stringify({ enabled }),
+  }),
   reorderQueue: (cardIds: number[]) => req<{ ok: boolean }>("/api/queue/order", {
     method: "PUT",
     body: JSON.stringify({ card_ids: cardIds }),

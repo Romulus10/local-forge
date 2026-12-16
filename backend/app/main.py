@@ -20,6 +20,7 @@ from .agent import (
     run_agent_turn,
     unregister_listener,
 )
+from .worker import is_execution_enabled, set_execution_enabled
 from .config import settings
 from .db import (
     add_card_dependency,
@@ -894,6 +895,17 @@ def get_project_repomap(project_id: int) -> dict[str, Any]:
 @app.get("/api/queue")
 def get_queue() -> dict[str, Any]:
     return get_work_queue()
+
+
+class ExecutionToggleRequest(BaseModel):
+    enabled: bool
+
+
+@app.put("/api/queue/execution")
+async def update_execution_enabled(body: ExecutionToggleRequest) -> dict[str, bool]:
+    set_execution_enabled(body.enabled)
+    await emit({"type": "queue_updated", "data": {}})
+    return {"enabled": is_execution_enabled()}
 
 
 @app.put("/api/queue/order")

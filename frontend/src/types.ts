@@ -160,6 +160,7 @@ export interface LLMStatus {
 
 export interface WorkQueue {
   current: QueueJob | null;
+  execution_enabled?: boolean;
   pending: (QueueJob & {
     position: number;
     priority: number;
