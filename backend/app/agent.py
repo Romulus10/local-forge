@@ -632,7 +632,7 @@ async def ship_kanban_card(card: dict[str, Any]) -> None:
 
     try:
         root_info = await asyncio.to_thread(get_root_card, card_id)
-        repo_path = await asyncio.to_thread(ensure_parent_branch, card_id)
+        repo_path = await asyncio.to_thread(ensure_parent_branch, card_id, discard_dirty_master=True)
         root_info = await asyncio.to_thread(get_root_card, card_id)
         branch_name = root_info.get("branch_name")
         if not branch_name:

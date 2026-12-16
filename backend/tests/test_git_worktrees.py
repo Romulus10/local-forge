@@ -81,6 +81,34 @@ def test_ensure_parent_branch_fails_fast_on_dirty_repo() -> None:
         ensure_parent_branch(card["id"])
 
 
+def test_ship_branch_switch_discards_dirty_master_tree() -> None:
+    client = TestClient(app)
+    p_res = client.post("/api/projects", json={"name": "ship-dirty-master"})
+    assert p_res.status_code == 200
+    proj = Path(p_res.json()["path"]).resolve()
+    project_id = p_res.json()["id"]
+
+    tracked = proj / "app.py"
+    tracked.write_text("VALUE = 1\n", encoding="utf-8")
+    ensure_repo_initialized(proj)
+    _git(proj, "branch", "-m", "master")
+
+    card_res = client.post(
+        f"/api/projects/{project_id}/cards",
+        json={"project_id": project_id, "title": "Ship Task", "description": ""},
+    ).json()
+    card = card_res.get("card", card_res)
+
+    tracked.write_text("uncommitted edit\n", encoding="utf-8")
+    (proj / "leftover.txt").write_text("untracked detritus\n", encoding="utf-8")
+
+    ensure_parent_branch(card["id"], discard_dirty_master=True)
+
+    assert _git(proj, "rev-parse", "--abbrev-ref", "HEAD") == f"forge/task-{card['id']}-ship-task"
+    assert tracked.read_text(encoding="utf-8") == "VALUE = 1\n"
+    assert not (proj / "leftover.txt").exists()
+
+
 def test_ensure_parent_branch_removes_stale_worktree(tmp_path: Path) -> None:
     client = TestClient(app)
     p_res = client.post("/api/projects", json={"name": "stale-wt-branch"})
