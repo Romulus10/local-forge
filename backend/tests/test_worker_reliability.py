@@ -215,6 +215,37 @@ async def test_dirty_worktree_failure_pauses_for_review_without_retry(
 
 
 @pytest.mark.asyncio
+async def test_dirty_worktree_during_ship_returns_to_reviewing_without_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = utc_now()
+    with get_conn() as conn:
+        card_id = conn.execute(
+            """
+            INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at)
+            VALUES (1, 'Dirty ship task', '', 'shipping', 1, ?, ?)
+            """,
+            (now, now),
+        ).lastrowid
+
+    async def dirty_ship_checkout(job: dict[str, Any]) -> None:
+        raise worker.DirtyWorktreeError("Repository has uncommitted changes on 'master'.")
+
+    monkeypatch.setattr(worker, "_run_job", dirty_ship_checkout)
+    assert await worker._run_worker_iteration() is True
+    assert await worker._next_job() is None
+
+    with get_conn() as conn:
+        row = conn.execute("SELECT status FROM cards WHERE id = ?", (card_id,)).fetchone()
+        inbox = conn.execute("SELECT category, body FROM inbox_items WHERE card_id = ?", (card_id,)).fetchone()
+    assert row["status"] == "reviewing"
+    assert inbox["category"] == "blocker"
+    assert "Moved to Reviewing" in inbox["body"]
+    assert "approve Ship again" in inbox["body"]
+    assert not any(key[0] == card_id for key in worker._retry_state)
+
+
+@pytest.mark.asyncio
 async def test_triage_and_breakdown_failures_stay_in_column_instead_of_on_deck(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
