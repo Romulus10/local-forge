@@ -240,10 +240,9 @@ def _remove_branch_worktree(repo_root: Path, branch_name: str, env: dict[str, st
                 current_wt = None
 
 
-def ensure_parent_branch(card_id: int) -> Path:
+def ensure_parent_worktree(card_id: int) -> Path:
     """
-    Provision (or reuse) a Git branch for the top-level parent of card_id in the main repo.
-    Called ONLY when execution begins in 'ready' so Triage/Breakdown remain read-only on base_branch.
+    Provision (or reuse) an isolated Git worktree for the top-level parent of card_id.
     """
     root = get_root_card(card_id)
     if not root:
@@ -256,10 +255,15 @@ def ensure_parent_branch(card_id: int) -> Path:
 
     repo_root = Path(proj["path"]).resolve()
     with _repo_lock(repo_root):
-        return _ensure_parent_branch_locked(card_id, root, repo_root)
+        return _ensure_parent_worktree_locked(card_id, root, repo_root)
 
 
-def _ensure_parent_branch_locked(card_id: int, root: dict[str, Any], repo_root: Path) -> Path:
+ensure_parent_branch = ensure_parent_worktree
+
+
+def _ensure_parent_worktree_locked(card_id: int, root: dict[str, Any], repo_root: Path) -> Path:
+    from .config import settings
+
     env = _git_env()
     base_branch = root.get("base_branch")
     if not base_branch:
@@ -270,61 +274,81 @@ def _ensure_parent_branch_locked(card_id: int, root: dict[str, Any], repo_root: 
                 break
         if not base_branch:
             base_branch = init_branch
-    branch_name = root.get("branch_name") or f"forge/task-{root['id']}-{_slugify(root['title'])}"
-    cur_proc = _run_git(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"], env=env)
-    current_branch = cur_proc.stdout.strip() if cur_proc.returncode == 0 else ""
 
-    if current_branch != branch_name:
-        dirty = _run_git(repo_root, ["status", "--porcelain"], env=env).stdout.strip()
-        if dirty:
-            raise DirtyWorktreeError(
-                f"Repository has uncommitted changes on '{current_branch}'. "
-                f"Commit or discard them before starting task #{root['id']}."
-            )
+    branch_name = root.get("branch_name") or f"forge/task-{root['id']}-{_slugify(root['title'])}"
+    worktree_path = (
+        Path(root["worktree_path"]).resolve()
+        if root.get("worktree_path")
+        else (settings.worktrees_dir / f"project-{root['project_id']}" / f"card-{root['id']}").resolve()
+    )
+
+    if worktree_path.exists() and _run_git(worktree_path, ["rev-parse", "--is-inside-work-tree"], env=env).returncode == 0:
+        wt_branch_proc = _run_git(worktree_path, ["rev-parse", "--abbrev-ref", "HEAD"], env=env)
+        wt_branch = wt_branch_proc.stdout.strip() if wt_branch_proc.returncode == 0 else ""
+        if wt_branch != branch_name:
+            co = _run_git(worktree_path, ["checkout", branch_name], env=env)
+            if co.returncode != 0:
+                raise _git_failure(f"git checkout {branch_name} in worktree", co)
+    else:
+        worktree_path.parent.mkdir(parents=True, exist_ok=True)
+        _run_git(repo_root, ["worktree", "prune"], env=env)
+
+        # If repo_root currently has branch_name checked out (e.g. legacy branch-only card),
+        # switch repo_root back to base_branch if clean so worktree add can check out branch_name.
+        cur_proc = _run_git(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"], env=env)
+        current_branch = cur_proc.stdout.strip() if cur_proc.returncode == 0 else ""
+        if current_branch == branch_name and base_branch != branch_name:
+            dirty = _run_git(repo_root, ["status", "--porcelain"], env=env).stdout.strip()
+            if dirty:
+                raise DirtyWorktreeError(
+                    f"Repository has uncommitted changes on '{current_branch}'. "
+                    f"Commit or discard them before creating worktree for task #{root['id']}."
+                )
+            co_base = _run_git(repo_root, ["checkout", base_branch], env=env)
+            if co_base.returncode != 0:
+                raise _git_failure(f"git checkout {base_branch}", co_base)
 
         branch_exists = _run_git(repo_root, ["show-ref", "--verify", f"refs/heads/{branch_name}"], env=env).returncode == 0
         if branch_exists:
             _remove_branch_worktree(repo_root, branch_name, env=env)
-            co = _run_git(repo_root, ["checkout", branch_name], env=env)
+            wt_add = _run_git(repo_root, ["worktree", "add", str(worktree_path), branch_name], env=env)
         else:
-            co = _run_git(repo_root, ["checkout", "-b", branch_name, base_branch], env=env)
-        if co.returncode != 0:
-            # Recheck after checkout fails to catch worktrees created by another process
-            # between our initial scan and the checkout operation.
-            try:
-                _remove_branch_worktree(repo_root, branch_name, env=env)
-            except RuntimeError as exc:
-                raise RuntimeError(f"Failed to checkout branch '{branch_name}': {exc}") from exc
-            # The branch can disappear between the initial ref check and checkout. Recheck
-            # before retrying so we don't replace the useful original diagnostic with a
-            # misleading `pathspec ... did not match` error.
-            branch_exists = _run_git(repo_root, ["show-ref", "--verify", f"refs/heads/{branch_name}"], env=env).returncode == 0
-            if not branch_exists:
-                raise _git_failure(f"git checkout {branch_name}", co)
-            co = _run_git(repo_root, ["checkout", branch_name], env=env)
-            if co.returncode != 0:
-                raise _git_failure(f"git checkout {branch_name}", co)
+            wt_add = _run_git(repo_root, ["worktree", "add", "-b", branch_name, str(worktree_path), base_branch], env=env)
+
+        if wt_add.returncode != 0:
+            raise _git_failure(f"git worktree add {worktree_path}", wt_add)
 
     with get_conn() as conn:
         conn.execute(
-            "UPDATE cards SET branch_name = ?, base_branch = ?, worktree_path = NULL, updated_at = ? WHERE id = ?",
-            (branch_name, base_branch, utc_now(), root["id"]),
+            "UPDATE cards SET branch_name = ?, base_branch = ?, worktree_path = ?, updated_at = ? WHERE id = ?",
+            (branch_name, base_branch, str(worktree_path), utc_now(), root["id"]),
         )
 
-    return repo_root
+    return worktree_path
 
 
 def resolve_card_workspace(project_id: int, card_id: int | None) -> Path:
-    """Return the main project path."""
+    """Return the card's isolated worktree path (lazily creating it if needed), or the main project path."""
     with get_conn() as conn:
         proj = conn.execute("SELECT path FROM projects WHERE id = ?", (project_id,)).fetchone()
         if not proj:
             raise ValueError(f"Project {project_id} not found")
-        return Path(proj["path"]).resolve()
+        repo_root = Path(proj["path"]).resolve()
+
+    if card_id is not None:
+        root = get_root_card(card_id)
+        if root:
+            wt = root.get("worktree_path")
+            if wt and Path(wt).exists():
+                return Path(wt).resolve()
+            if repo_root.exists():
+                return ensure_parent_worktree(root["id"])
+
+    return repo_root
 
 
 def auto_commit_subtask(card_id: int, title: str) -> str | None:
-    """Auto-commit any changes in the repo onto the task branch and record commit_sha."""
+    """Auto-commit any changes in the card's worktree onto the task branch and record commit_sha."""
     root = get_root_card(card_id)
     if not root or not root.get("branch_name"):
         return None
@@ -337,15 +361,19 @@ def auto_commit_subtask(card_id: int, title: str) -> str | None:
     if not repo_root.exists():
         return None
 
+    worktree_path = Path(root["worktree_path"]).resolve() if root.get("worktree_path") else None
+    if not worktree_path or not worktree_path.exists():
+        worktree_path = ensure_parent_worktree(root["id"])
+
     with _repo_lock(repo_root):
-        return _auto_commit_subtask_locked(card_id, title, root, repo_root)
+        return _auto_commit_subtask_locked(card_id, title, root, worktree_path)
 
 
 def _auto_commit_subtask_locked(
-    card_id: int, title: str, root: dict[str, Any], repo_root: Path
+    card_id: int, title: str, root: dict[str, Any], worktree_path: Path
 ) -> str | None:
     env = _git_env()
-    branch_proc = _run_git(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"], env=env)
+    branch_proc = _run_git(worktree_path, ["rev-parse", "--abbrev-ref", "HEAD"], env=env)
     current_branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else ""
     branch_name = root["branch_name"]
     if current_branch != branch_name:
@@ -354,29 +382,29 @@ def _auto_commit_subtask_locked(
             f"expected task branch '{branch_name}'."
         )
 
-    status = _run_git(repo_root, ["status", "--porcelain"], env=env)
+    status = _run_git(worktree_path, ["status", "--porcelain"], env=env)
     if status.returncode != 0:
         raise RuntimeError(f"git status failed: {status.stderr.strip() or status.stdout.strip()}")
     if not status.stdout.strip():
         return None
 
-    staged = _run_git(repo_root, ["add", "-A"], env=env)
+    staged = _run_git(worktree_path, ["add", "-A"], env=env)
     if staged.returncode != 0:
         raise RuntimeError(f"git add -A failed: {staged.stderr.strip() or staged.stdout.strip()}")
 
     # Capture diff snapshot before committing so code review never needs to touch the live working tree
     snapshot_files: list[dict[str, Any]] = []
-    ns = _run_git(repo_root, ["diff", "--cached", "--name-status"], env=env)
+    ns = _run_git(worktree_path, ["diff", "--cached", "--name-status"], env=env)
     if ns.returncode != 0:
         raise _git_failure("git diff --cached --name-status", ns)
     for line in ns.stdout.splitlines():
         parts = line.split("\t")
         if len(parts) >= 2:
             st, rel = parts[0].strip(), parts[-1].strip()
-            d_proc = _run_git(repo_root, ["diff", "--cached", "--", rel], env=env)
+            d_proc = _run_git(worktree_path, ["diff", "--cached", "--", rel], env=env)
             if d_proc.returncode != 0:
                 raise _git_failure(f"git diff --cached -- {rel}", d_proc)
-            target = repo_root / rel
+            target = worktree_path / rel
             content = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
             snapshot_files.append({
                 "path": rel,
@@ -386,11 +414,11 @@ def _auto_commit_subtask_locked(
             })
 
     msg = f"task(#{card_id}): {title}"
-    commit = _run_git(repo_root, ["commit", "-m", msg], env=env)
+    commit = _run_git(worktree_path, ["commit", "-m", msg], env=env)
     if commit.returncode != 0:
         raise _git_failure("git commit", commit)
 
-    sha_proc = _run_git(repo_root, ["rev-parse", "--short", "HEAD"], env=env)
+    sha_proc = _run_git(worktree_path, ["rev-parse", "--short", "HEAD"], env=env)
     if sha_proc.returncode != 0:
         raise _git_failure("git rev-parse --short HEAD after commit", sha_proc)
     sha = sha_proc.stdout.strip()
@@ -417,31 +445,33 @@ def inspect_card_diff(card_id: int) -> dict[str, Any]:
     root = get_root_card(card_id)
     assert root is not None
     repo_root = Path(proj["path"]).resolve()
+    wt_str = root.get("worktree_path")
+    inspect_root = Path(wt_str).resolve() if (wt_str and Path(wt_str).exists()) else repo_root
 
     env = _git_env()
-    is_git = _run_git(repo_root, ["rev-parse", "--is-inside-work-tree"], env=env).returncode == 0
+    is_git = _run_git(inspect_root, ["rev-parse", "--is-inside-work-tree"], env=env).returncode == 0
     has_origin = False
     commits: list[str] = []
     files: list[dict[str, Any]] = []
 
     editable = True
     if is_git:
-        remotes = _run_git(repo_root, ["remote"], env=env).stdout.splitlines()
+        remotes = _run_git(inspect_root, ["remote"], env=env).stdout.splitlines()
         has_origin = "origin" in [r.strip() for r in remotes]
         base_ref = root.get("base_branch") or "HEAD"
         branch_name = root.get("branch_name")
-        cur_proc = _run_git(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"], env=env)
+        cur_proc = _run_git(inspect_root, ["rev-parse", "--abbrev-ref", "HEAD"], env=env)
         current_branch = cur_proc.stdout.strip() if cur_proc.returncode == 0 else ""
         editable = (not branch_name) or (current_branch == branch_name)
 
         if branch_name and base_ref != "HEAD":
-            log_proc = _run_git(repo_root, ["log", "--oneline", f"{base_ref}..{branch_name}"], env=env)
+            log_proc = _run_git(inspect_root, ["log", "--oneline", f"{base_ref}..{branch_name}"], env=env)
             if log_proc.returncode == 0 and log_proc.stdout.strip():
                 commits = [line.strip() for line in log_proc.stdout.splitlines()]
 
         # Serve stored diff_snapshot if present and either we're on another branch or it's a committed subtask
         is_child_with_sha = card["parent_card_id"] is not None and bool(card["commit_sha"])
-        dirty_lines = _run_git(repo_root, ["status", "--porcelain"], env=env).stdout.splitlines()
+        dirty_lines = _run_git(inspect_root, ["status", "--porcelain"], env=env).stdout.splitlines()
         changed_paths: dict[str, str] = {}
         if card["diff_snapshot"] and (not editable or (is_child_with_sha and not dirty_lines)):
             import json
@@ -449,26 +479,26 @@ def inspect_card_diff(card_id: int) -> dict[str, Any]:
             files = snap.get("files", [])
         elif is_child_with_sha and not dirty_lines:
             sha = card["commit_sha"]
-            ns = _run_git(repo_root, ["show", "--name-status", "--format=", sha], env=env)
+            ns = _run_git(inspect_root, ["show", "--name-status", "--format=", sha], env=env)
             for line in ns.stdout.splitlines():
                 parts = line.split("\t")
                 if len(parts) >= 2:
                     st, rel = parts[0].strip(), parts[-1].strip()
                     changed_paths[rel] = st
             for rel, st in changed_paths.items():
-                d_proc = _run_git(repo_root, ["show", "--format=", sha, "--", rel], env=env)
-                target = repo_root / rel
+                d_proc = _run_git(inspect_root, ["show", "--format=", sha, "--", rel], env=env)
+                target = inspect_root / rel
                 content = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
                 files.append({"path": rel, "status": st, "diff": d_proc.stdout or "(binary or empty)", "content": content})
         else:
-            cur_proc = _run_git(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"], env=env)
+            cur_proc = _run_git(inspect_root, ["rev-parse", "--abbrev-ref", "HEAD"], env=env)
             current_branch = cur_proc.stdout.strip() if cur_proc.returncode == 0 else ""
             if branch_name and base_ref and current_branch != branch_name:
                 compare_target = f"{base_ref}..{branch_name}"
             else:
                 compare_target = base_ref if (branch_name and base_ref) else "HEAD"
 
-            ns = _run_git(repo_root, ["diff", "--name-status", compare_target], env=env)
+            ns = _run_git(inspect_root, ["diff", "--name-status", compare_target], env=env)
             for line in ns.stdout.splitlines():
                 parts = line.split("\t")
                 if len(parts) >= 2:
@@ -483,8 +513,8 @@ def inspect_card_diff(card_id: int) -> dict[str, Any]:
                         changed_paths.setdefault(rel, line[:2].strip() or "M")
 
             for rel, st in changed_paths.items():
-                d_proc = _run_git(repo_root, ["diff", compare_target, "--", rel], env=env)
-                target = repo_root / rel
+                d_proc = _run_git(inspect_root, ["diff", compare_target, "--", rel], env=env)
+                target = inspect_root / rel
                 content = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else ""
                 files.append({
                     "path": rel,
