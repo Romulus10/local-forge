@@ -287,11 +287,24 @@ def auto_commit_subtask(card_id: int, title: str) -> str | None:
         return None
 
     env = _git_env()
+    branch_proc = _run_git(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"], env=env)
+    current_branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else ""
+    branch_name = root["branch_name"]
+    if current_branch != branch_name:
+        raise RuntimeError(
+            f"Cannot commit task #{card_id} on branch '{current_branch or 'unknown'}'; "
+            f"expected task branch '{branch_name}'."
+        )
+
     status = _run_git(repo_root, ["status", "--porcelain"], env=env)
+    if status.returncode != 0:
+        raise RuntimeError(f"git status failed: {status.stderr.strip() or status.stdout.strip()}")
     if not status.stdout.strip():
         return None
 
-    _run_git(repo_root, ["add", "-A"], env=env)
+    staged = _run_git(repo_root, ["add", "-A"], env=env)
+    if staged.returncode != 0:
+        raise RuntimeError(f"git add -A failed: {staged.stderr.strip() or staged.stdout.strip()}")
 
     # Capture diff snapshot before committing so code review never needs to touch the live working tree
     snapshot_files: list[dict[str, Any]] = []
@@ -313,7 +326,7 @@ def auto_commit_subtask(card_id: int, title: str) -> str | None:
     msg = f"task(#{card_id}): {title}"
     commit = _run_git(repo_root, ["commit", "-m", msg], env=env)
     if commit.returncode != 0:
-        return None
+        raise RuntimeError(f"git commit failed: {commit.stderr.strip() or commit.stdout.strip()}")
 
     sha_proc = _run_git(repo_root, ["rev-parse", "--short", "HEAD"], env=env)
     sha = sha_proc.stdout.strip() if sha_proc.returncode == 0 else None

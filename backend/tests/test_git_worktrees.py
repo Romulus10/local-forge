@@ -62,6 +62,10 @@ def test_branch_only_workflow_subtask_commits_and_diff() -> None:
     assert p1_diff["editable"] is False
     assert any(f["path"] == "app.py" for f in p1_diff["files"])
 
+    # A later task must never silently commit to whichever branch is currently checked out.
+    with pytest.raises(RuntimeError, match="expected task branch"):
+        auto_commit_subtask(parent1["id"], "Unexpected commit")
+
 
 def test_ensure_parent_branch_fails_fast_on_dirty_repo() -> None:
     client = TestClient(app)
