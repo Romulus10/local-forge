@@ -1,5 +1,6 @@
 import os
 import re
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -285,6 +286,10 @@ def detect_default_branch(repo_root: Path, env: dict[str, str] | None = None) ->
     return "HEAD"
 
 
+def _is_valid_worktree(path: Path, env: dict[str, str] | None = None) -> bool:
+    return path.exists() and _run_git(path, ["rev-parse", "--is-inside-work-tree"], env=env or _git_env()).returncode == 0
+
+
 def _ensure_parent_worktree_locked(card_id: int, root: dict[str, Any], repo_root: Path) -> Path:
     from .config import settings
 
@@ -303,7 +308,7 @@ def _ensure_parent_worktree_locked(card_id: int, root: dict[str, Any], repo_root
         else (settings.worktrees_dir / f"project-{root['project_id']}" / f"card-{root['id']}").resolve()
     )
 
-    if worktree_path.exists() and _run_git(worktree_path, ["rev-parse", "--is-inside-work-tree"], env=env).returncode == 0:
+    if _is_valid_worktree(worktree_path, env=env):
         wt_branch_proc = _run_git(worktree_path, ["rev-parse", "--abbrev-ref", "HEAD"], env=env)
         wt_branch = wt_branch_proc.stdout.strip() if wt_branch_proc.returncode == 0 else ""
         if wt_branch != branch_name:
@@ -311,6 +316,8 @@ def _ensure_parent_worktree_locked(card_id: int, root: dict[str, Any], repo_root
             if co.returncode != 0:
                 raise _git_failure(f"git checkout {branch_name} in worktree", co)
     else:
+        if worktree_path.exists():
+            shutil.rmtree(worktree_path)
         worktree_path.parent.mkdir(parents=True, exist_ok=True)
         _run_git(repo_root, ["worktree", "prune"], env=env)
 
@@ -360,7 +367,7 @@ def resolve_card_workspace(project_id: int, card_id: int | None) -> Path:
         root = get_root_card(card_id)
         if root:
             wt = root.get("worktree_path")
-            if wt and Path(wt).exists():
+            if wt and _is_valid_worktree(Path(wt)):
                 return Path(wt).resolve()
             if repo_root.exists():
                 return ensure_parent_worktree(root["id"])
@@ -383,7 +390,7 @@ def auto_commit_subtask(card_id: int, title: str) -> str | None:
         return None
 
     worktree_path = Path(root["worktree_path"]).resolve() if root.get("worktree_path") else None
-    if not worktree_path or not worktree_path.exists():
+    if not worktree_path or not _is_valid_worktree(worktree_path):
         worktree_path = ensure_parent_worktree(root["id"])
 
     with _repo_lock(repo_root):
