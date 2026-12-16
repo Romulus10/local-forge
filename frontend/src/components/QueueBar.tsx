@@ -1,5 +1,5 @@
 import { useEffect, useState, type MouseEvent } from "react";
-import { ChevronDown, ChevronUp, Cpu } from "lucide-react";
+import { ChevronDown, ChevronUp, Cpu, GripVertical } from "lucide-react";
 import { api } from "../api";
 import { LLMState, LLMStatus, WorkQueue } from "../types";
 import { getPriorityMeta } from "../priority";
