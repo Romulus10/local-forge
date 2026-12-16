@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type MouseEvent } from "react";
 import { ChevronDown, ChevronUp, Cpu, GripVertical } from "lucide-react";
 import { api } from "../api";
 import { LLMState, LLMStatus, WorkQueue } from "../types";
@@ -51,6 +51,7 @@ export default function QueueBar({
   }, [hasCoolingDown]);
 
   if (!q) return null;
+  const executionEnabled = q.execution_enabled !== false;
   const total = q.pending.length + (q.current ? 1 : 0);
   const elapsedSec = Math.floor(Math.max(0, nowMs - loadedAt) / 1000);
   const effectiveState: LLMState =
@@ -76,6 +77,18 @@ export default function QueueBar({
     }
   };
 
+  const toggleExecution = async (event: MouseEvent) => {
+    event.stopPropagation();
+    const previous = q.execution_enabled !== false;
+    setQ({ ...q, execution_enabled: !previous });
+    try {
+      const result = await api.setExecutionEnabled(!previous);
+      setQ((current) => current ? { ...current, execution_enabled: result.enabled } : current);
+    } catch {
+      setQ((current) => current ? { ...current, execution_enabled: previous } : current);
+    }
+  };
+
   return (
     <div className="queue-bar" data-testid="queue-bar">
       <div className="queue-head" onClick={() => setOpen(!open)}>
@@ -86,7 +99,9 @@ export default function QueueBar({
         />
         <span style={{ fontWeight: 600, color: "var(--cyan)" }}>AGENT QUEUE</span>
         <span style={{ color: !llmReady ? "var(--amber)" : "var(--muted)" }} data-testid="queue-status-text">
-          {!llmReady
+          {!executionEnabled
+            ? "Ready execution paused"
+            : !llmReady
             ? q.current
               ? `waiting for LLM (${waitingLabel}): #${q.current.card_id} ${q.current.title}`
               : `waiting for LLM (${waitingLabel})`
@@ -97,6 +112,15 @@ export default function QueueBar({
           {q.pending.length} {llmReady ? "waiting" : "queued"}
           {q.llm.queued > 0 ? ` · ${q.llm.queued} LLM req` : ""}
         </span>
+        <button
+          type="button"
+          onClick={toggleExecution}
+          aria-label={executionEnabled ? "Pause Ready execution" : "Resume Ready execution"}
+          title={executionEnabled ? "Pause Ready execution" : "Resume Ready execution"}
+          style={{ marginLeft: 8, padding: "2px 8px", fontSize: 10, cursor: "pointer" }}
+        >
+          {executionEnabled ? "Pause execution" : "Resume execution"}
+        </button>
         <span style={{ marginLeft: "auto" }}>{open ? <ChevronUp size={13} /> : <ChevronDown size={13} />}</span>
       </div>
       {open && total > 0 && (

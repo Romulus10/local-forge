@@ -1,10 +1,11 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { api } from "../api";
 import QueueBar from "./QueueBar";
 
 describe("QueueBar", () => {
   afterEach(() => {
+    cleanup();
     vi.useRealTimers();
     vi.restoreAllMocks();
   });
@@ -60,5 +61,26 @@ describe("QueueBar", () => {
     });
     expect(getQueueSpy).toHaveBeenCalledTimes(2);
     expect(screen.getByTestId("queue-retry-12").textContent).toContain("retry #2 · 10s");
+  });
+
+  it("pauses and resumes Ready execution", async () => {
+    vi.spyOn(api, "getQueue").mockResolvedValue({
+      current: null,
+      pending: [],
+      execution_enabled: true,
+      llm: { state: "ready", connected: true, in_flight: false, queued: 0 },
+    });
+    const toggleSpy = vi.spyOn(api, "setExecutionEnabled").mockImplementation(async (enabled) => ({ enabled }));
+
+    render(<QueueBar refreshKey={0} onJumpToCard={vi.fn()} />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Pause Ready execution" })).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: "Pause Ready execution" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Resume Ready execution" })).toBeTruthy());
+    expect(toggleSpy).toHaveBeenLastCalledWith(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Resume Ready execution" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Pause Ready execution" })).toBeTruthy());
+    expect(toggleSpy).toHaveBeenLastCalledWith(true);
   });
 });

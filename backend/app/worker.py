@@ -39,6 +39,22 @@ _current_job: dict[str, Any] | None = None
 # {retry_count, retry_order, retry_after_mono, retry_after, backoff_seconds, last_error, inbox_item_id}
 _retry_state: dict[tuple[int, str], dict[str, Any]] = {}
 _retry_seq: int = 0
+_EXECUTION_ENABLED_KEY = "ready_execution_enabled"
+
+
+def is_execution_enabled() -> bool:
+    """Whether Ready and resumed execution jobs may be picked up (defaults on)."""
+    with get_conn() as conn:
+        row = conn.execute("SELECT value FROM settings_kv WHERE key = ?", (_EXECUTION_ENABLED_KEY,)).fetchone()
+    return row is None or row["value"] != "0"
+
+
+def set_execution_enabled(enabled: bool) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO settings_kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (_EXECUTION_ENABLED_KEY, "1" if enabled else "0"),
+        )
 
 
 def _now_monotonic() -> float:
@@ -118,11 +134,12 @@ def get_work_queue() -> dict[str, Any]:
     pending = [item for _, item in candidates]
     for n, item in enumerate(pending, 1):
         item["position"] = n
-    return {"current": _current_job, "pending": pending, "llm": get_queue_stats()}
+    return {"current": _current_job, "pending": pending, "llm": get_queue_stats(), "execution_enabled": is_execution_enabled()}
 
 
 def _next_job_sync() -> dict[str, Any] | None:
     now_mono = _now_monotonic()
+    execution_enabled = is_execution_enabled()
     placeholders = ",".join("?" for _ in _QUEUED_STATUSES)
     eligible: list[tuple[tuple[int, int, int], Any, str]] = []
     with get_conn() as conn:
@@ -132,6 +149,8 @@ def _next_job_sync() -> dict[str, Any] | None:
         ).fetchall()
         for row in rows:
             status = row["status"]
+            if status in ("ready", "in_progress") and not execution_enabled:
+                continue
             if has_replanning_parent(conn, row["parent_card_id"]):
                 continue
             if get_unmet_blockers(conn, row["id"]):
@@ -384,7 +403,7 @@ async def _run_worker_iteration() -> bool:
 
 
 async def kanban_worker_loop() -> None:
-    """Process exactly ONE ticket at a time, in queue order (triage -> breakdown -> ready)."""
+    """Process one queued ticket at a time, with Ready execution independently pausable."""
     from .agent import emit
     from .llm import get_llm_status, is_llm_ready, wait_for_llm_ready
     _kanban_running = True
