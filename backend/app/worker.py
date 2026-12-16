@@ -8,6 +8,7 @@ from typing import Any
 
 from .db import get_conn, get_unmet_blockers, has_replanning_parent, utc_now
 from .inbox import create_inbox_item, update_inbox_item
+from .git_ops import DirtyWorktreeError
 from .planner import decompose_breakdown_card, run_triage_discovery
 
 logger = logging.getLogger(__name__)
@@ -178,13 +179,17 @@ async def _run_job(job: dict[str, Any]) -> None:
         await execute_kanban_card(card)
 
 
-async def _fail_job_card(job_info: dict[str, Any], reason: str) -> None:
+async def _fail_job_card(job_info: dict[str, Any], reason: str, *, pause_for_review: bool = False) -> None:
     from .agent import emit
     global _retry_seq
 
     card_id = job_info["card_id"]
     stage = job_info["stage"]
-    target_status = _FAILURE_STAGE_TARGET.get(stage, stage)
+    target_status = (
+        ("reviewing" if stage == "shipping" else "on_deck")
+        if pause_for_review
+        else _FAILURE_STAGE_TARGET.get(stage, stage)
+    )
     now = utc_now()
 
     with get_conn() as conn:
@@ -199,7 +204,36 @@ async def _fail_job_card(job_info: dict[str, Any], reason: str) -> None:
                 (target_status, now, card_id),
             )
 
-    prev = _retry_state.get((card_id, target_status))
+    prev = next((value for key, value in _retry_state.items() if key[0] == card_id), None)
+    if pause_for_review:
+        clear_failed_card(card_id)
+        stage_display = "Shipping" if stage == "shipping" else "Execution"
+        status_display = "Reviewing" if target_status == "reviewing" else "On Deck"
+        resume_action = (
+            "Resolve the repository state, then approve Ship again."
+            if stage == "shipping"
+            else "Resolve the repository state, then move this card to Ready to resume."
+        )
+        inbox_title = f"{stage_display} paused for Git recovery: {job_info['title']}"
+        inbox_body = (
+            f"Moved to {status_display} because the project has uncommitted changes that prevent safe task-branch "
+            f"checkout or commit. Existing files and Git state were left untouched. Error: {reason}\n\n"
+            "Inspect the repository's current branch, staged and unstaged diff, and untracked files. Preserve "
+            f"the task's edits, separate any unrelated changes, then {resume_action}"
+        )
+        inbox_item = update_inbox_item(prev["inbox_item_id"], inbox_title, inbox_body) if prev and prev.get("inbox_item_id") else None
+        if inbox_item is None:
+            inbox_item = create_inbox_item(
+                job_info["project_id"],
+                card_id,
+                "blocker",
+                inbox_title,
+                inbox_body,
+            )
+        await emit({"type": "card_updated", "data": {"id": card_id, "status": target_status}})
+        await emit({"type": "inbox_updated", "data": inbox_item})
+        return
+
     _retry_seq += 1
     retry_count = (prev["retry_count"] if prev else 0) + 1
     backoff = _backoff_seconds(retry_count)
@@ -335,7 +369,11 @@ async def _run_worker_iteration() -> bool:
             job_info["title"],
             job_info["stage"],
         )
-        await _fail_job_card(job_info, f"Error: {exc}")
+        await _fail_job_card(
+            job_info,
+            f"Error: {exc}",
+            pause_for_review=isinstance(exc, DirtyWorktreeError),
+        )
         await emit({"type": "error", "data": f"Card #{card['id']} ({job_info['stage_label']}) failed: {exc}"})
     finally:
         _current_job = None

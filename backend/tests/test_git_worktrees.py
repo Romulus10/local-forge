@@ -4,7 +4,7 @@ import subprocess
 import pytest
 from fastapi.testclient import TestClient
 
-from app.git_ops import auto_commit_subtask, ensure_parent_branch, ensure_repo_initialized
+from app.git_ops import DirtyWorktreeError, auto_commit_subtask, ensure_parent_branch, ensure_repo_initialized
 from app.main import app
 
 
@@ -62,6 +62,10 @@ def test_branch_only_workflow_subtask_commits_and_diff() -> None:
     assert p1_diff["editable"] is False
     assert any(f["path"] == "app.py" for f in p1_diff["files"])
 
+    # A later task must never silently commit to whichever branch is currently checked out.
+    with pytest.raises(RuntimeError, match="expected task branch"):
+        auto_commit_subtask(parent1["id"], "Unexpected commit")
+
 
 def test_ensure_parent_branch_fails_fast_on_dirty_repo() -> None:
     client = TestClient(app)
@@ -81,7 +85,7 @@ def test_ensure_parent_branch_fails_fast_on_dirty_repo() -> None:
         ensure_parent_branch(card["id"])
 
 
-def test_ship_branch_switch_discards_dirty_master_tree() -> None:
+def test_ship_branch_switch_preserves_dirty_master_tree() -> None:
     client = TestClient(app)
     p_res = client.post("/api/projects", json={"name": "ship-dirty-master"})
     assert p_res.status_code == 200
@@ -102,11 +106,12 @@ def test_ship_branch_switch_discards_dirty_master_tree() -> None:
     tracked.write_text("uncommitted edit\n", encoding="utf-8")
     (proj / "leftover.txt").write_text("untracked detritus\n", encoding="utf-8")
 
-    ensure_parent_branch(card["id"], discard_dirty_master=True)
+    with pytest.raises(DirtyWorktreeError, match="uncommitted changes"):
+        ensure_parent_branch(card["id"])
 
-    assert _git(proj, "rev-parse", "--abbrev-ref", "HEAD") == f"forge/task-{card['id']}-ship-task"
-    assert tracked.read_text(encoding="utf-8") == "VALUE = 1\n"
-    assert not (proj / "leftover.txt").exists()
+    assert _git(proj, "rev-parse", "--abbrev-ref", "HEAD") == "master"
+    assert tracked.read_text(encoding="utf-8") == "uncommitted edit\n"
+    assert (proj / "leftover.txt").read_text(encoding="utf-8") == "untracked detritus\n"
 
 
 def test_ensure_parent_branch_removes_stale_worktree(tmp_path: Path) -> None:

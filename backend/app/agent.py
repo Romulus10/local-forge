@@ -134,6 +134,7 @@ def _build_static_system_prompt(project_name: str, project_path: str) -> str:
         "Prefer search_code to locate symbols or text across the repo instead of listing everything. list_files only lists a single directory—pass a subdirectory path to drill down if needed.\n"
         "Before building, testing, or running code, discover the project's actual directory from its project files. For .NET, locate the relevant .sln/.slnx or .csproj; for npm, locate package.json. Repositories may contain several sibling projects, so select the directory relevant to the task and run relevant projects separately. Do not assume the repository root is a project when its project files are in subdirectories. Use run_command with a relative 'cd <project-directory> && <command>' so commands run from the directory containing the project file.\n"
         "Prefer replace_in_file over write_file whenever editing existing files to save tokens and avoid dropping lines.\n"
+        "For Kanban task execution, Local Forge manages the task branch and commits completed changes automatically. Do not run Git commands to switch branches, stage files, commit, merge, or push; use run_command for build and verification commands only.\n"
         "Use send_inbox_report when you want to send a formal summary, blocker, or question to the user's Inbox.\n"
         "Verify your changes when appropriate, then call finish_task(summary) as soon as the job is complete."
     )
@@ -633,7 +634,7 @@ async def ship_kanban_card(card: dict[str, Any]) -> None:
 
     try:
         root_info = await asyncio.to_thread(get_root_card, card_id)
-        repo_path = await asyncio.to_thread(ensure_parent_branch, card_id, discard_dirty_master=True)
+        repo_path = await asyncio.to_thread(ensure_parent_branch, card_id)
         root_info = await asyncio.to_thread(get_root_card, card_id)
         branch_name = root_info.get("branch_name")
         if not branch_name:
