@@ -105,6 +105,7 @@ services:
       - OPENAI_API_BASE=http://llama-cpp:8080/v1
       - OPENAI_API_KEY=sk-local-forge
       - AIDER_MODEL=openai/${LLAMA_MODEL_NAME:-qwen3.5-9b-q3_k_m}
+      - AIDER_READ=/root/.aider.conventions.md
       - GIT_USER_NAME=${GIT_USER_NAME:-Local Forge}
       - GIT_USER_EMAIL=${GIT_USER_EMAIL:-local-forge@localhost}
       - XDG_CONFIG_HOME=/root/.config
