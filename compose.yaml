@@ -94,7 +94,7 @@ services:
       - "3001:8080"
 
   aider:
-    image: paulgauthier/aider-full:latest
+    build: ./aider
     container_name: local-forge-aider
     restart: unless-stopped
     depends_on:
