@@ -1,16 +1,43 @@
 from pathlib import Path
 import subprocess
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
 
-from app.git_ops import DirtyWorktreeError, auto_commit_subtask, ensure_parent_branch, ensure_repo_initialized
+from app.git_ops import DirtyWorktreeError, _run_git, auto_commit_subtask, ensure_parent_branch, ensure_repo_initialized
 from app.main import app
 
 
 def _git(cwd: Path, *args: str) -> str:
     proc = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True)
     return proc.stdout.strip()
+
+
+def test_git_commands_are_serialized_per_repository(tmp_path: Path) -> None:
+    active = 0
+    max_active = 0
+    state_lock = threading.Lock()
+
+    def fake_run(*args, **kwargs):
+        nonlocal active, max_active
+        with state_lock:
+            active += 1
+            max_active = max(max_active, active)
+        time.sleep(0.03)
+        with state_lock:
+            active -= 1
+        return subprocess.CompletedProcess(args[0], 0, "", "")
+
+    with patch("app.git_ops.subprocess.run", side_effect=fake_run):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: _run_git(tmp_path, ["status"]), range(2)))
+
+    assert all(result.returncode == 0 for result in results)
+    assert max_active == 1
 
 
 def test_branch_only_workflow_subtask_commits_and_diff() -> None:

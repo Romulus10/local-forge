@@ -3,6 +3,7 @@ import re
 import stat
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,16 @@ from .db import get_conn, utc_now
 
 class DirtyWorktreeError(RuntimeError):
     """A task cannot safely switch or commit branches while the worktree is dirty."""
+
+
+_repo_locks_guard = threading.Lock()
+_repo_locks: dict[str, threading.RLock] = {}
+
+
+def _repo_lock(repo_root: Path) -> threading.RLock:
+    key = str(repo_root.resolve())
+    with _repo_locks_guard:
+        return _repo_locks.setdefault(key, threading.RLock())
 
 
 def _slugify(text: str) -> str:
@@ -109,14 +120,22 @@ def _run_git(
     env: dict[str, str] | None = None,
     timeout: int | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=cwd,
-        env=env or _git_env(),
-        capture_output=True,
-        text=True,
-        timeout=settings.git_command_timeout if timeout is None else timeout,
-    )
+    with _repo_lock(cwd):
+        effective_timeout = settings.git_command_timeout if timeout is None else timeout
+        try:
+            return subprocess.run(
+                ["git", *args],
+                cwd=cwd,
+                env=env or _git_env(),
+                capture_output=True,
+                text=True,
+                timeout=effective_timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"git {' '.join(args)} timed out after {effective_timeout} seconds; "
+                "verify no Git process is active before handling any lock file."
+            ) from exc
 
 
 def get_root_card(card_id: int) -> dict[str, Any] | None:
@@ -211,6 +230,11 @@ def ensure_parent_branch(card_id: int) -> Path:
             raise ValueError(f"Project {root['project_id']} not found")
 
     repo_root = Path(proj["path"]).resolve()
+    with _repo_lock(repo_root):
+        return _ensure_parent_branch_locked(card_id, root, repo_root)
+
+
+def _ensure_parent_branch_locked(card_id: int, root: dict[str, Any], repo_root: Path) -> Path:
     env = _git_env()
     base_branch = root.get("base_branch")
     if not base_branch:
@@ -282,6 +306,13 @@ def auto_commit_subtask(card_id: int, title: str) -> str | None:
     if not repo_root.exists():
         return None
 
+    with _repo_lock(repo_root):
+        return _auto_commit_subtask_locked(card_id, title, root, repo_root)
+
+
+def _auto_commit_subtask_locked(
+    card_id: int, title: str, root: dict[str, Any], repo_root: Path
+) -> str | None:
     env = _git_env()
     branch_proc = _run_git(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"], env=env)
     current_branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else ""
