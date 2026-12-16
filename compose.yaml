@@ -100,7 +100,7 @@ services:
     depends_on:
       - llama-cpp
     working_dir: /app/projects
-    entrypoint: ["sh", "-c", "git config --global user.name \"$GIT_USER_NAME\" && git config --global user.email \"$GIT_USER_EMAIL\" && exec ttyd -p 7681 -W bash"]
+    entrypoint: ["sh", "-c", "git config --global user.name \"$$GIT_USER_NAME\" && git config --global user.email \"$$GIT_USER_EMAIL\" && exec ttyd -p 7681 -W bash"]
     environment:
       - OPENAI_API_BASE=http://llama-cpp:8080/v1
       - OPENAI_API_KEY=sk-local-forge
