@@ -86,6 +86,16 @@ async def update_current_job_label(card_id: int, stage_label: str) -> None:
         await emit({"type": "queue_updated", "data": {}})
 
 
+def _get_retry_state(card_id: int, status: str) -> dict[str, Any] | None:
+    if status in ("ready", "in_progress"):
+        return (
+            _retry_state.get((card_id, status))
+            or _retry_state.get((card_id, "ready"))
+            or _retry_state.get((card_id, "in_progress"))
+        )
+    return _retry_state.get((card_id, status))
+
+
 def get_work_queue() -> dict[str, Any]:
     """Single-file ticket queue: one active job, pending sorted by readiness, priority, retry order, and FIFO."""
     from .llm import get_queue_stats
@@ -105,7 +115,7 @@ def get_work_queue() -> dict[str, Any]:
                 continue
             if get_unmet_blockers(conn, r["id"]):
                 continue
-            retry = _retry_state.get((r["id"], status))
+            retry = _get_retry_state(r["id"], status)
             retry_count = retry["retry_count"] if retry else 0
             retry_order = retry["retry_order"] if retry else 0
             remaining = max(0.0, retry["retry_after_mono"] - now_mono) if retry else 0.0
@@ -155,7 +165,7 @@ def _next_job_sync() -> dict[str, Any] | None:
                 continue
             if get_unmet_blockers(conn, row["id"]):
                 continue
-            retry = _retry_state.get((row["id"], status))
+            retry = _get_retry_state(row["id"], status)
             if retry and retry["retry_after_mono"] > now_mono:
                 continue
             retry_order = retry["retry_order"] if retry else 0
