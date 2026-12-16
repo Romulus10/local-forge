@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Archive, ArchiveRestore, ArrowUpRight, Eye, FolderGit2, GitBranch, Trash2 } from "lucide-react";
+import { Archive, ArchiveRestore, ArrowUpRight, Copy, Eye, FolderGit2, GitBranch, Pencil, Save, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { Card, CardStatus, Project } from "../types";
 import { PRIORITY_OPTIONS, getPriorityMeta } from "../priority";
@@ -117,6 +117,9 @@ export default function KanbanBoard({
   const [draggingCardId, setDraggingCardId] = useState<number | null>(null);
   const [dragOverCol, setDragOverCol] = useState<CardStatus | null>(null);
   const [showArchived, setShowArchived] = useState(false);
+  const [expandedCardId, setExpandedCardId] = useState<number | null>(null);
+  const [editingDescriptionId, setEditingDescriptionId] = useState<number | null>(null);
+  const [descriptionDraft, setDescriptionDraft] = useState("");
 
   const projectNamesById = new Map(projects.map((p) => [p.id, p.name]));
   const visibleColumns =
@@ -430,11 +433,60 @@ export default function KanbanBoard({
                         ) : null;
                       })()}
                     </div>
-                    {c.description && (
-                      <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 6, whiteSpace: "pre-wrap", maxHeight: selectedCardId === c.id ? 260 : 72, overflow: "auto" }}>
-                        {c.description}
-                      </div>
-                    )}
+                    <div style={{ marginBottom: 6 }}>
+                      <button
+                        type="button"
+                        aria-expanded={expandedCardId === c.id}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setExpandedCardId(expandedCardId === c.id ? null : c.id);
+                          if (editingDescriptionId === c.id) setEditingDescriptionId(null);
+                        }}
+                        style={{ fontSize: 10, padding: "2px 7px" }}
+                      >
+                        {expandedCardId === c.id ? "Hide details" : c.description ? "View details" : "Add description"}
+                      </button>
+                      {expandedCardId === c.id && (
+                        <div style={{ marginTop: 6 }} onClick={(e) => e.stopPropagation()}>
+                          {editingDescriptionId === c.id ? (
+                            <textarea
+                              aria-label={`Description for ${c.title}`}
+                              value={descriptionDraft}
+                              onChange={(e) => setDescriptionDraft(e.target.value)}
+                              rows={5}
+                              style={{ width: "100%", resize: "vertical", fontSize: 11 }}
+                            />
+                          ) : (
+                            <div style={{ fontSize: 11, color: "var(--muted)", whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: 260, overflow: "auto" }}>
+                              {c.description || "No description yet."}
+                            </div>
+                          )}
+                          <div style={{ display: "flex", gap: 4, marginTop: 5 }}>
+                            {editingDescriptionId === c.id ? (
+                              <button type="button" className="primary" onClick={async () => {
+                                try {
+                                  const updated = await api.updateCard(c.id, { description: descriptionDraft });
+                                  setCards((prev) => prev.map((x) => (x.id === c.id ? updated : x)));
+                                  setEditingDescriptionId(null);
+                                } catch (err) { onError?.(extractErrorMessage(err)); }
+                              }} style={{ fontSize: 10, padding: "2px 7px" }}>
+                                <Save size={10} style={{ verticalAlign: "middle", marginRight: 3 }} />Save
+                              </button>
+                            ) : (
+                              <button type="button" onClick={() => { setDescriptionDraft(c.description || ""); setEditingDescriptionId(c.id); }} style={{ fontSize: 10, padding: "2px 7px" }}>
+                                <Pencil size={10} style={{ verticalAlign: "middle", marginRight: 3 }} />Edit
+                              </button>
+                            )}
+                            <button type="button" onClick={async () => {
+                              try { await navigator.clipboard.writeText(c.description || ""); }
+                              catch { onError?.("Could not copy description to clipboard"); }
+                            }} style={{ fontSize: 10, padding: "2px 7px" }}>
+                              <Copy size={10} style={{ verticalAlign: "middle", marginRight: 3 }} />Copy
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
                     {children.length > 0 && (
                       <div style={{ fontSize: 10, color: "var(--muted)", marginBottom: 6 }}>
                         Subtasks: {doneChildren}/{children.length} complete
