@@ -180,3 +180,24 @@ def test_run_agent_turn_malformed_tool_json_returns_error_to_model(tmp_path: Pat
     assert "malformed JSON arguments for replace_in_file" in tool_reply["content"]
 
 
+
+
+def test_resolve_safe_remaps_main_repo_absolute_path_in_worktree(tmp_path: Path) -> None:
+    main_repo = tmp_path / "repo" / "project"
+    git_worktree_dir = main_repo / ".git" / "worktrees" / "card-1"
+    git_worktree_dir.mkdir(parents=True, exist_ok=True)
+    worktree = tmp_path / "worktrees" / "card-1"
+    (worktree / "test").mkdir(parents=True, exist_ok=True)
+    (worktree / ".git").write_text(f"gitdir: {git_worktree_dir}\n", encoding="utf-8")
+    (worktree / "test" / "hello.txt").write_text("from worktree", encoding="utf-8")
+
+    # Absolute path pointing to main_repo/test/hello.txt should remap to worktree/test/hello.txt
+    res = execute_tool(worktree, "read_file", {"path": str(main_repo / "test" / "hello.txt")})
+    assert "from worktree" in res
+
+    # Absolute path outside both worktree and main_repo must still be blocked
+    outside = tmp_path / "outside" / "secret.txt"
+    outside.parent.mkdir(parents=True, exist_ok=True)
+    outside.write_text("secret", encoding="utf-8")
+    blocked = execute_tool(worktree, "read_file", {"path": str(outside)})
+    assert "escapes project workspace" in blocked

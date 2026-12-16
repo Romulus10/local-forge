@@ -132,12 +132,42 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
 ]
 
 
+def _worktree_main_root(worktree_root: Path) -> Path | None:
+    git_entry = worktree_root / ".git"
+    if not git_entry.is_file():
+        return None
+    try:
+        content = git_entry.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not content.startswith("gitdir:"):
+        return None
+    gitdir = Path(content.split(":", 1)[1].strip())
+    if not gitdir.is_absolute():
+        gitdir = (worktree_root / gitdir).resolve()
+    else:
+        gitdir = gitdir.resolve()
+    # Standard git worktree gitdir: <main_repo>/.git/worktrees/<name>
+    if gitdir.parent.name == "worktrees" and gitdir.parent.parent.name == ".git":
+        return gitdir.parent.parent.parent
+    return None
+
+
 def _resolve_safe(project_root: Path, rel_path: str) -> Path:
     root = project_root.resolve()
-    target = (root / rel_path).resolve()
-    if target != root and root not in target.parents:
-        raise ValueError(f"Path '{rel_path}' escapes project workspace")
-    return target
+    candidate = Path(rel_path)
+    target = (root / candidate).resolve()
+    if target == root or root in target.parents:
+        return target
+    if candidate.is_absolute():
+        main_root = _worktree_main_root(root)
+        if main_root is not None:
+            resolved_candidate = candidate.resolve()
+            if resolved_candidate == main_root or main_root in resolved_candidate.parents:
+                mapped = (root / resolved_candidate.relative_to(main_root)).resolve()
+                if mapped == root or root in mapped.parents:
+                    return mapped
+    raise ValueError(f"Path '{rel_path}' escapes project workspace")
 
 
 def execute_tool(
