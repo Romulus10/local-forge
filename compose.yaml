@@ -78,20 +78,3 @@ services:
         condition: service_healthy
     ports:
       - "3000:80"
-
-  open-webui:
-    image: ghcr.io/open-webui/open-webui:main
-    container_name: local-forge-open-webui
-    restart: unless-stopped
-    depends_on:
-      - llama-cpp
-    environment:
-      - OPENAI_API_BASE_URL=http://llama-cpp:8080/v1
-      - OPENAI_API_KEY=sk-local-forge
-    volumes:
-      - open-webui-data:/app/backend/data
-    ports:
-      - "3001:8080"
-
-volumes:
-  open-webui-data:
