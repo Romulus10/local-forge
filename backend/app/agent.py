@@ -367,10 +367,11 @@ async def execute_kanban_card(card: Any) -> None:
     preflight_ctx = ""
     m_files = re.search(r"Target files:\s*(.+)", desc)
     if m_files and m_files.group(1).strip() != "auto":
+        workspace_path = await asyncio.to_thread(resolve_card_workspace, project_id, card_id)
         snippets = []
         for rel in [x.strip() for x in m_files.group(1).split(",") if x.strip()][:3]:
             file_content = await asyncio.to_thread(
-                execute_tool, repo_path, "read_file", {"path": rel, "start_line": 1, "end_line": 180}
+                execute_tool, workspace_path, "read_file", {"path": rel, "start_line": 1, "end_line": 180}
             )
             snippets.append(f"--- {rel} ---\n{file_content}")
         if snippets:

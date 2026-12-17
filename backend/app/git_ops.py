@@ -363,6 +363,25 @@ def _ensure_parent_worktree_locked(card_id: int, root: dict[str, Any], repo_root
     return worktree_path
 
 
+def _scope_worktree_to_project(worktree_path: Path, project_path: Path) -> Path:
+    """
+    If project_path is a subdirectory of a parent git repository, return the
+    corresponding subdirectory inside worktree_path rather than the repo root.
+    """
+    res = _run_git(project_path, ["rev-parse", "--show-toplevel"])
+    if res.returncode == 0 and res.stdout.strip():
+        toplevel = Path(res.stdout.strip()).resolve()
+        try:
+            rel = project_path.resolve().relative_to(toplevel)
+        except ValueError:
+            rel = Path(".")
+        if rel != Path("."):
+            scoped = worktree_path / rel
+            if scoped.exists():
+                return scoped
+    return worktree_path
+
+
 def resolve_card_workspace(project_id: int, card_id: int | None) -> Path:
     """Return the card's isolated worktree path (lazily creating it if needed), or the main project path."""
     with get_conn() as conn:
@@ -376,9 +395,10 @@ def resolve_card_workspace(project_id: int, card_id: int | None) -> Path:
         if root:
             wt = root.get("worktree_path")
             if wt and _is_valid_worktree(Path(wt)):
-                return Path(wt).resolve()
+                return _scope_worktree_to_project(Path(wt).resolve(), repo_root)
             if repo_root.exists():
-                return ensure_parent_worktree(root["id"])
+                wt_root = ensure_parent_worktree(root["id"])
+                return _scope_worktree_to_project(wt_root, repo_root)
 
     return repo_root
 
