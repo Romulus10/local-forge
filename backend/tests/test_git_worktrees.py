@@ -167,3 +167,47 @@ def test_worktree_recovers_when_stored_base_branch_is_invalid() -> None:
         updated = conn.execute("SELECT base_branch FROM cards WHERE id = ?", (card["id"],)).fetchone()
         assert updated["base_branch"] == "trunk"
 
+
+
+def test_scope_worktree_to_project_fallback_search(tmp_path: Path, caplog) -> None:
+    from app.git_ops import _scope_worktree_to_project
+
+    repo = tmp_path / "repo"
+    sub = repo / "packages" / "web"
+    sub.mkdir(parents=True)
+    _run_git(repo, ["init", "-b", "main"])
+    (sub / "index.ts").write_text("export const x = 1;\n", encoding="utf-8")
+    _run_git(repo, ["add", "-A"])
+    _run_git(repo, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "init"])
+
+    wt = tmp_path / "wt"
+    # Direct relative path missing, but 'web' exists at a different path inside worktree
+    (wt / "apps" / "web").mkdir(parents=True)
+    (wt / "nested" / "deep" / "web").mkdir(parents=True)
+
+    with caplog.at_level("WARNING"):
+        resolved = _scope_worktree_to_project(wt, sub)
+
+    assert resolved == wt / "apps" / "web"
+    assert "Multiple directories named 'web'" in caplog.text
+
+
+def test_scope_worktree_to_project_falls_back_to_root_when_missing(tmp_path: Path, caplog) -> None:
+    from app.git_ops import _scope_worktree_to_project
+
+    repo = tmp_path / "repo"
+    sub = repo / "missing_pkg"
+    sub.mkdir(parents=True)
+    _run_git(repo, ["init", "-b", "main"])
+    (sub / "a.txt").write_text("a\n", encoding="utf-8")
+    _run_git(repo, ["add", "-A"])
+    _run_git(repo, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "init"])
+
+    wt = tmp_path / "wt"
+    wt.mkdir(parents=True)
+
+    with caplog.at_level("WARNING"):
+        resolved = _scope_worktree_to_project(wt, sub)
+
+    assert resolved == wt
+    assert "Falling back to worktree root" in caplog.text
