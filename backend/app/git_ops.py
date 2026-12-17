@@ -315,6 +315,14 @@ def _ensure_parent_worktree_locked(card_id: int, root: dict[str, Any], repo_root
             co = _run_git(worktree_path, ["checkout", branch_name], env=env)
             if co.returncode != 0:
                 raise _git_failure(f"git checkout {branch_name} in worktree", co)
+        if base_branch and base_branch != branch_name:
+            dirty = _run_git(worktree_path, ["status", "--porcelain"], env=env).stdout.strip()
+            if not dirty:
+                is_anc = _run_git(worktree_path, ["merge-base", "--is-ancestor", base_branch, "HEAD"], env=env)
+                if is_anc.returncode != 0:
+                    merge_proc = _run_git(worktree_path, ["merge", "--no-edit", base_branch], env=env)
+                    if merge_proc.returncode != 0:
+                        _run_git(worktree_path, ["merge", "--abort"], env=env)
     else:
         if worktree_path.exists():
             shutil.rmtree(worktree_path)

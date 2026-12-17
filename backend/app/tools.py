@@ -207,6 +207,8 @@ def execute_tool(
 
         if name == "read_file":
             target = _resolve_safe(project_root, args["path"])
+            if target.is_dir():
+                return f"Error: '{args['path']}' is a directory; use list_files to inspect it."
             if not target.is_file():
                 return f"Error: file not found: {args['path']}"
             lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -217,6 +219,8 @@ def execute_tool(
 
         if name == "replace_in_file":
             target = _resolve_safe(project_root, args["path"])
+            if target.is_dir():
+                return f"Error: '{args['path']}' is a directory; cannot edit a directory."
             if not target.is_file():
                 return f"Error: file not found: {args['path']}"
             original = target.read_text(encoding="utf-8", errors="replace")
