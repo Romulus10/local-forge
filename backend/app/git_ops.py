@@ -1,3 +1,4 @@
+import logging
 import os
 import re
 import shutil
@@ -10,6 +11,8 @@ from typing import Any
 
 from .config import settings
 from .db import get_conn, utc_now
+
+logger = logging.getLogger(__name__)
 
 
 class DirtyWorktreeError(RuntimeError):
@@ -363,11 +366,41 @@ def _ensure_parent_worktree_locked(card_id: int, root: dict[str, Any], repo_root
     return worktree_path
 
 
+_SKIP_SEARCH_DIRS = {".git", "node_modules", ".venv", "__pycache__"}
+
+
+def _find_matching_subdir(worktree_path: Path, target_name: str, expected_depth: int | None = None) -> Path | None:
+    """Search worktree_path for a directory named target_name, skipping ignored dirs."""
+    matches: list[Path] = []
+    for root, dirs, _ in os.walk(worktree_path):
+        dirs[:] = [d for d in dirs if d not in _SKIP_SEARCH_DIRS]
+        if target_name in dirs:
+            matches.append(Path(root) / target_name)
+    if not matches:
+        return None
+    matches.sort(
+        key=lambda p: (
+            abs(len(p.relative_to(worktree_path).parts) - expected_depth) if expected_depth is not None else 0,
+            len(p.relative_to(worktree_path).parts),
+            str(p),
+        )
+    )
+    if len(matches) > 1:
+        logger.warning(
+            "Multiple directories named %r found in worktree %s; using %s",
+            target_name,
+            worktree_path,
+            matches[0],
+        )
+    return matches[0]
+
+
 def _scope_worktree_to_project(worktree_path: Path, project_path: Path) -> Path:
     """
     If project_path is a subdirectory of a parent git repository, return the
     corresponding subdirectory inside worktree_path rather than the repo root.
     """
+    rel: Path | None = None
     res = _run_git(project_path, ["rev-parse", "--show-toplevel"])
     if res.returncode == 0 and res.stdout.strip():
         toplevel = Path(res.stdout.strip()).resolve()
@@ -375,10 +408,35 @@ def _scope_worktree_to_project(worktree_path: Path, project_path: Path) -> Path:
             rel = project_path.resolve().relative_to(toplevel)
         except ValueError:
             rel = Path(".")
-        if rel != Path("."):
-            scoped = worktree_path / rel
-            if scoped.exists():
-                return scoped
+        if rel == Path("."):
+            return worktree_path
+        scoped = worktree_path / rel
+        if scoped.is_dir():
+            return scoped
+        logger.warning(
+            "Expected project subdirectory %s not found in worktree %s; searching for %r",
+            rel,
+            worktree_path,
+            project_path.name,
+        )
+    elif worktree_path.name == project_path.name:
+        return worktree_path
+    else:
+        logger.warning(
+            "Could not determine git toplevel for %s; searching worktree %s for %r",
+            project_path,
+            worktree_path,
+            project_path.name,
+        )
+
+    if project_path.name:
+        expected_depth = len(rel.parts) if rel is not None else None
+        match = _find_matching_subdir(worktree_path, project_path.name, expected_depth=expected_depth)
+        if match is not None:
+            logger.warning("Resolved project subdirectory %s via fallback search in worktree", match)
+            return match
+
+    logger.warning("Falling back to worktree root %s for project %s", worktree_path, project_path)
     return worktree_path
 
 
