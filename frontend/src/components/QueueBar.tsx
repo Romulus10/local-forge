@@ -52,7 +52,8 @@ export default function QueueBar({
 
   if (!q) return null;
   const executionEnabled = q.execution_enabled !== false;
-  const total = q.pending.length + (q.current ? 1 : 0);
+  const activeJobs = q.active ?? (q.current ? [q.current] : []);
+  const total = q.pending.length + activeJobs.length;
   const elapsedSec = Math.floor(Math.max(0, nowMs - loadedAt) / 1000);
   const effectiveState: LLMState =
     q.llm.state ?? llmStatus?.state ?? (q.llm.connected === false ? "starting" : "ready");
@@ -94,20 +95,22 @@ export default function QueueBar({
       <div className="queue-head" onClick={() => setOpen(!open)}>
         <Cpu
           size={13}
-          className={q.current || !llmReady ? "pulse" : ""}
-          style={{ color: !llmReady ? "var(--amber)" : q.current ? "var(--cyan)" : "var(--muted)" }}
+          className={activeJobs.length > 0 || !llmReady ? "pulse" : ""}
+          style={{ color: !llmReady ? "var(--amber)" : activeJobs.length > 0 ? "var(--cyan)" : "var(--muted)" }}
         />
         <span style={{ fontWeight: 600, color: "var(--cyan)" }}>AGENT QUEUE</span>
         <span style={{ color: !llmReady ? "var(--amber)" : "var(--muted)" }} data-testid="queue-status-text">
           {!executionEnabled
             ? "Ready execution paused"
             : !llmReady
-            ? q.current
-              ? `waiting for LLM (${waitingLabel}): #${q.current.card_id} ${q.current.title}`
+            ? activeJobs.length > 0
+              ? `waiting for LLM (${waitingLabel}): #${activeJobs[0].card_id} ${activeJobs[0].title}`
               : `waiting for LLM (${waitingLabel})`
-            : q.current
-              ? `thinking: #${q.current.card_id} ${q.current.title}`
-              : "idle"}
+            : activeJobs.length === 1
+              ? `thinking: #${activeJobs[0].card_id} ${activeJobs[0].title}`
+              : activeJobs.length > 1
+                ? `thinking (${activeJobs.length} active): ${activeJobs.map((j) => `#${j.card_id}`).join(", ")}`
+                : "idle"}
           {" · "}
           {q.pending.length} {llmReady ? "waiting" : "queued"}
           {q.llm.queued > 0 ? ` · ${q.llm.queued} LLM req` : ""}
@@ -125,12 +128,14 @@ export default function QueueBar({
       </div>
       {open && total > 0 && (
         <div className="queue-lane">
-          {q.current && (
-            <div className="queue-chip active" style={{ borderColor: stageColor[q.current.stage] }} onClick={() => onJumpToCard(q.current!.project_id, q.current!.card_id)}>
-              <div style={{ fontSize: 10, color: stageColor[q.current.stage] }}>NOW · {q.current.stage_label}</div>
-              <div>#{q.current.card_id} {q.current.title}</div>
+          {activeJobs.map((job) => (
+            <div key={`active-${job.card_id}`} className="queue-chip active" style={{ borderColor: stageColor[job.stage] }} onClick={() => onJumpToCard(job.project_id, job.card_id)}>
+              <div style={{ fontSize: 10, color: stageColor[job.stage] }}>
+                NOW · {job.stage_label}{job.provider_name ? ` · ${job.provider_name}` : ""}
+              </div>
+              <div>#{job.card_id} {job.title}</div>
             </div>
-          )}
+          ))}
           {q.pending.map((p) => {
             const prio = getPriorityMeta(p.priority);
             const retryCount = p.retry_count ?? 0;

@@ -14,6 +14,7 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(settings, "data_dir", data_dir)
     monkeypatch.setattr(settings, "projects_dir", projects_dir)
     worker.reset_retry_state()
+    worker._active_jobs.clear()
     worker._current_job = None
     agent.reset_agent_busy_state()
     llm.reset_llm_state("ready")

@@ -147,6 +147,8 @@ export interface QueueJob {
   title: string;
   stage: string;
   stage_label: string;
+  provider_id?: number | null;
+  provider_name?: string | null;
   started_at?: string;
 }
 
@@ -160,6 +162,7 @@ export interface LLMStatus {
 
 export interface WorkQueue {
   current: QueueJob | null;
+  active?: QueueJob[];
   execution_enabled?: boolean;
   pending: (QueueJob & {
     position: number;
