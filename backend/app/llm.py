@@ -476,18 +476,17 @@ def compact_messages_for_ctx(
     return compacted
 
 
-async def chat_completion(
+async def _dispatch_chat_completion(
+    target: ResolvedLLMTarget,
     messages: list[dict[str, Any]],
-    temperature: float = 0.2,
-    max_tokens: int = 2560,
-    tools: list[dict[str, Any]] | None = None,
-    priority: Priority = Priority.NORMAL,
-    on_token: Callable[[str], Awaitable[None]] | None = None,
-    wait_timeout: float | None = None,
-    route_key: str | None = None,
+    temperature: float,
+    max_tokens: int,
+    tools: list[dict[str, Any]] | None,
+    priority: Priority,
+    on_token: Callable[[str], Awaitable[None]] | None,
+    wait_timeout: float | None,
 ) -> dict[str, Any]:
     global _seq_counter
-    target = resolve_llm_target(route_key)
     remaining_wait = wait_timeout
     if target.is_local_default and wait_timeout is not None and not is_llm_ready():
         start_mono = time.monotonic()
@@ -533,6 +532,66 @@ async def chat_completion(
         )
     )
     return await fut
+
+
+def _is_fallback_eligible_error(exc: Exception) -> bool:
+    if isinstance(exc, (httpx.RequestError, LLMNotReadyError)):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        return status == 429 or status >= 500
+    return False
+
+
+async def chat_completion(
+    messages: list[dict[str, Any]],
+    temperature: float = 0.2,
+    max_tokens: int = 2560,
+    tools: list[dict[str, Any]] | None = None,
+    priority: Priority = Priority.NORMAL,
+    on_token: Callable[[str], Awaitable[None]] | None = None,
+    wait_timeout: float | None = None,
+    route_key: str | None = None,
+) -> dict[str, Any]:
+    target = resolve_llm_target(route_key)
+    try:
+        return await _dispatch_chat_completion(
+            target,
+            messages=messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            tools=tools,
+            priority=priority,
+            on_token=on_token,
+            wait_timeout=wait_timeout,
+        )
+    except Exception as exc:
+        if not _is_fallback_eligible_error(exc):
+            raise
+        default_target = resolve_llm_target("default")
+        if (default_target.provider_id, default_target.base_url, default_target.model) == (
+            target.provider_id,
+            target.base_url,
+            target.model,
+        ):
+            raise
+        logger.warning(
+            "LLM provider %s (route=%s) failed (%s); falling back to default provider %s",
+            target.provider_name or target.base_url,
+            route_key or "default",
+            exc,
+            default_target.provider_name or default_target.base_url,
+        )
+        return await _dispatch_chat_completion(
+            default_target,
+            messages=messages,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            tools=tools,
+            priority=priority,
+            on_token=on_token,
+            wait_timeout=wait_timeout,
+        )
 
 
 async def llm_health() -> bool:
