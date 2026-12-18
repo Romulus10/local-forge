@@ -1,0 +1,92 @@
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import {
+  createLLMProvider,
+  listLLMProviders,
+  listLLMRoutes,
+  upsertLLMRoute,
+} from "../api";
+import type { LLMProvider } from "../types";
+import { LLMSettingsModal } from "./LLMSettingsModal";
+
+vi.mock("../api", () => ({
+  createLLMProvider: vi.fn(),
+  deleteLLMProvider: vi.fn(),
+  deleteLLMRoute: vi.fn(),
+  listLLMProviders: vi.fn(),
+  listLLMRoutes: vi.fn(),
+  listProviderModels: vi.fn(),
+  testLLMProvider: vi.fn(),
+  updateLLMProvider: vi.fn(),
+  upsertLLMRoute: vi.fn(),
+}));
+
+const provider: LLMProvider = {
+  id: 1,
+  name: "Local model",
+  base_url: "http://localhost:8080/v1",
+  api_key_masked: "",
+  has_api_key: false,
+  default_model: "qwen-local",
+  ctx_size: 16384,
+  is_default: true,
+  created_at: "",
+  updated_at: "",
+};
+
+describe("LLMSettingsModal", () => {
+  it("renders the provider management dialog and allows adding a provider", async () => {
+    vi.mocked(listLLMProviders).mockResolvedValue([provider]);
+    vi.mocked(listLLMRoutes).mockResolvedValue({ routes: [], known_route_keys: ["chat"] });
+    vi.mocked(createLLMProvider).mockResolvedValue({ ...provider, id: 2, name: "Remote" });
+
+    render(<LLMSettingsModal open onClose={vi.fn()} />);
+
+    expect(await screen.findByRole("dialog", { name: "LLM Providers & Routing" })).toBeTruthy();
+    expect(screen.getByText("http://localhost:8080/v1")).toBeTruthy();
+    fireEvent.change(screen.getByPlaceholderText("Name (e.g. OpenRouter)"), {
+      target: { value: "Remote" },
+    });
+    fireEvent.change(screen.getByPlaceholderText("Base URL (e.g. https://openrouter.ai/api/v1)"), {
+      target: { value: "https://api.example.com/v1" },
+    });
+    fireEvent.change(screen.getByPlaceholderText("Default Model (e.g. anthropic/claude-3.5-sonnet)"), {
+      target: { value: "example-model" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Add Provider" }));
+
+    await waitFor(() => {
+      expect(createLLMProvider).toHaveBeenCalledWith(expect.objectContaining({
+        name: "Remote",
+        base_url: "https://api.example.com/v1",
+        default_model: "example-model",
+      }));
+    });
+  });
+
+  it("switches to routing and saves a route draft", async () => {
+    vi.mocked(listLLMProviders).mockResolvedValue([provider]);
+    vi.mocked(listLLMRoutes).mockResolvedValue({ routes: [], known_route_keys: ["chat"] });
+    vi.mocked(upsertLLMRoute).mockResolvedValue({
+      route_key: "chat",
+      provider_id: 1,
+      provider_name: provider.name,
+      model_name: "qwen-local",
+      ctx_size: null,
+      updated_at: "",
+    });
+
+    render(<LLMSettingsModal open onClose={vi.fn()} />);
+    fireEvent.click(screen.getAllByRole("button", { name: "Column Routing (0)" })[0]);
+    expect(screen.getByText("Chat & Mind Map")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => {
+      expect(upsertLLMRoute).toHaveBeenCalledWith("chat", {
+        provider_id: 1,
+        model_name: "qwen-local",
+        ctx_size: null,
+      });
+    });
+  });
+});
