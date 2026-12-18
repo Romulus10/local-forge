@@ -436,8 +436,10 @@ def _scope_worktree_to_project(worktree_path: Path, project_path: Path) -> Path:
             logger.warning("Resolved project subdirectory %s via fallback search in worktree", match)
             return match
 
-    logger.warning("Falling back to worktree root %s for project %s", worktree_path, project_path)
-    return worktree_path
+    raise ValueError(
+        f"Project subdirectory '{project_path.name}' not found in worktree '{worktree_path}'. "
+        "Ensure it is tracked on the parent repository's default branch (not untracked, gitignored, or only on another branch)."
+    )
 
 
 def resolve_card_workspace(project_id: int, card_id: int | None) -> Path:
