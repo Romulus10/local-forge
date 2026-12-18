@@ -158,6 +158,18 @@ def _resolve_safe(project_root: Path, rel_path: str) -> Path:
     candidate = Path(rel_path)
     target = (root / candidate).resolve()
     if target == root or root in target.parents:
+        if (
+            not candidate.is_absolute()
+            and not target.exists()
+            and len(candidate.parts) > 1
+            and candidate.parts[0] == root.name
+        ):
+            stripped = Path(*candidate.parts[1:])
+            stripped_target = (root / stripped).resolve()
+            if (stripped_target == root or root in stripped_target.parents) and (
+                stripped_target.exists() or stripped_target.parent.exists()
+            ):
+                return stripped_target
         return target
     if candidate.is_absolute():
         main_root = _worktree_main_root(root)

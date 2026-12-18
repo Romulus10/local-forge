@@ -201,3 +201,22 @@ def test_resolve_safe_remaps_main_repo_absolute_path_in_worktree(tmp_path: Path)
     outside.write_text("secret", encoding="utf-8")
     blocked = execute_tool(worktree, "read_file", {"path": str(outside)})
     assert "escapes project workspace" in blocked
+
+
+def test_resolve_safe_strips_redundant_project_prefix(tmp_path: Path) -> None:
+    project_root = tmp_path / "ShiftData"
+    (project_root / "ClientApp" / "scss").mkdir(parents=True)
+    (project_root / "ClientApp" / "scss" / "custom.scss").write_text("body {}", encoding="utf-8")
+
+    # Redundant project-name prefix should resolve to ClientApp/scss/custom.scss
+    res = execute_tool(project_root, "read_file", {"path": "ShiftData/ClientApp/scss/custom.scss"})
+    assert "body {}" in res
+
+    # Writing a new file with redundant prefix should also work when parent exists
+    write_res = execute_tool(
+        project_root,
+        "write_file",
+        {"path": "ShiftData/ClientApp/scss/new.scss", "content": "a {}"},
+    )
+    assert "Wrote" in write_res
+    assert (project_root / "ClientApp" / "scss" / "new.scss").read_text(encoding="utf-8") == "a {}"
