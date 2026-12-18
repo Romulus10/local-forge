@@ -615,6 +615,8 @@ def inspect_card_diff(card_id: int) -> dict[str, Any]:
                 compare_target = base_ref if (branch_name and base_ref) else "HEAD"
 
             ns = _run_git(inspect_root, ["diff", "--name-status", compare_target], env=env)
+            if ns.returncode != 0:
+                raise _git_failure(f"git diff --name-status {compare_target}", ns)
             for line in ns.stdout.splitlines():
                 parts = line.split("\t")
                 if len(parts) >= 2:
