@@ -924,10 +924,10 @@ async def reorder_queue(body: QueueReorderRequest) -> dict[str, bool]:
             f"SELECT id, parent_card_id FROM cards WHERE status IN ({','.join('?' for _ in queued_statuses)})",
             queued_statuses,
         ).fetchall()
-        from .worker import _current_job
+        from .worker import is_card_active
         pending_rows = [
             row for row in rows
-            if not (_current_job and _current_job.get("card_id") == row["id"])
+            if not is_card_active(row["id"])
             and not has_replanning_parent(conn, row["parent_card_id"])
             and not get_unmet_blockers(conn, row["id"])
         ]

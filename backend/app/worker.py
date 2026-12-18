@@ -31,15 +31,44 @@ _STAGE_DISPLAY_NAMES = {
     "shipping": "Shipping",
 }
 
+_STAGE_ROUTE_KEYS = {
+    "triage": "triage",
+    "breakdown": "breakdown",
+    "ready": "in_progress",
+    "in_progress": "in_progress",
+    "shipping": "reviewing",
+}
+_MUTATING_STAGES = frozenset({"ready", "in_progress", "shipping"})
+
 RETRY_BACKOFF_BASE_SECONDS = 30.0
 RETRY_BACKOFF_MAX_SECONDS = 120.0
 
+_active_jobs: dict[int, dict[str, Any]] = {}
 _current_job: dict[str, Any] | None = None
 # In-memory retry tracking keyed by (card_id, status):
 # {retry_count, retry_order, retry_after_mono, retry_after, backoff_seconds, last_error, inbox_item_id}
 _retry_state: dict[tuple[int, str], dict[str, Any]] = {}
 _retry_seq: int = 0
 _EXECUTION_ENABLED_KEY = "ready_execution_enabled"
+
+
+def is_card_active(card_id: int) -> bool:
+    """Return True if the given card is currently being processed by a worker."""
+    return card_id in _active_jobs or (_current_job is not None and _current_job.get("card_id") == card_id)
+
+
+def _sync_current_job() -> None:
+    global _current_job
+    _current_job = next(iter(_active_jobs.values()), None)
+
+
+def _resolve_stage_provider(stage: str) -> tuple[int | str, str]:
+    """Return (provider_key, provider_name) for a worker stage."""
+    from .llm import resolve_llm_target
+    target = resolve_llm_target(_STAGE_ROUTE_KEYS.get(stage, "default"))
+    provider_key: int | str = target.provider_id if target.provider_id is not None else "default"
+    provider_name = target.provider_name or "Default"
+    return provider_key, provider_name
 
 
 def is_execution_enabled() -> bool:
@@ -80,8 +109,9 @@ def clear_failed_card(card_id: int) -> None:
 
 async def update_current_job_label(card_id: int, stage_label: str) -> None:
     """Update the active job's display label (e.g. current triage pass) and notify the UI."""
-    if _current_job and _current_job.get("card_id") == card_id:
-        _current_job["stage_label"] = stage_label
+    job = _active_jobs.get(card_id) or (_current_job if _current_job and _current_job.get("card_id") == card_id else None)
+    if job is not None:
+        job["stage_label"] = stage_label
         from .agent import emit
         await emit({"type": "queue_updated", "data": {}})
 
@@ -109,7 +139,7 @@ def get_work_queue() -> dict[str, Any]:
         ).fetchall()
         for r in rows:
             status = r["status"]
-            if _current_job and _current_job["card_id"] == r["id"]:
+            if is_card_active(r["id"]):
                 continue
             if has_replanning_parent(conn, r["parent_card_id"]):
                 continue
@@ -144,14 +174,23 @@ def get_work_queue() -> dict[str, Any]:
     pending = [item for _, item in candidates]
     for n, item in enumerate(pending, 1):
         item["position"] = n
-    return {"current": _current_job, "pending": pending, "llm": get_queue_stats(), "execution_enabled": is_execution_enabled()}
+    active = list(_active_jobs.values())
+    if not active and _current_job is not None:
+        active = [_current_job]
+    return {
+        "current": active[0] if active else None,
+        "active": active,
+        "pending": pending,
+        "llm": get_queue_stats(),
+        "execution_enabled": is_execution_enabled(),
+    }
 
 
-def _next_job_sync() -> dict[str, Any] | None:
+def _next_eligible_jobs_sync() -> list[dict[str, Any]]:
     now_mono = _now_monotonic()
     execution_enabled = is_execution_enabled()
     placeholders = ",".join("?" for _ in _QUEUED_STATUSES)
-    eligible: list[tuple[tuple[int, int, int], Any, str]] = []
+    eligible: list[tuple[tuple[int, int, int, int], Any, str]] = []
     with get_conn() as conn:
         rows = conn.execute(
             f"SELECT * FROM cards WHERE status IN ({placeholders}) ORDER BY priority DESC, queue_order ASC, id ASC",
@@ -159,6 +198,8 @@ def _next_job_sync() -> dict[str, Any] | None:
         ).fetchall()
         for row in rows:
             status = row["status"]
+            if is_card_active(row["id"]):
+                continue
             if status in ("ready", "in_progress") and not execution_enabled:
                 continue
             if has_replanning_parent(conn, row["parent_card_id"]):
@@ -171,10 +212,40 @@ def _next_job_sync() -> dict[str, Any] | None:
             retry_order = retry["retry_order"] if retry else 0
             eligible.append(((-row["priority"], row["queue_order"], retry_order, row["id"]), row, status))
     if not eligible:
-        return None
+        return []
     eligible.sort(key=lambda item: item[0])
-    _, row, status = eligible[0]
-    return {"card": row, "stage": status, "stage_label": _STAGE_LABELS[status]}
+
+    busy_providers = {j["provider_key"] for j in _active_jobs.values() if "provider_key" in j}
+    busy_mutating_projects = {
+        j["project_id"] for j in _active_jobs.values() if j.get("stage") in _MUTATING_STAGES
+    }
+    selected: list[dict[str, Any]] = []
+    for _, row, status in eligible:
+        provider_key, provider_name = _resolve_stage_provider(status)
+        if provider_key in busy_providers:
+            continue
+        if status in _MUTATING_STAGES and row["project_id"] in busy_mutating_projects:
+            continue
+        busy_providers.add(provider_key)
+        if status in _MUTATING_STAGES:
+            busy_mutating_projects.add(row["project_id"])
+        selected.append({
+            "card": row,
+            "stage": status,
+            "stage_label": _STAGE_LABELS[status],
+            "provider_key": provider_key,
+            "provider_name": provider_name,
+        })
+    return selected
+
+
+def _next_job_sync() -> dict[str, Any] | None:
+    jobs = _next_eligible_jobs_sync()
+    return jobs[0] if jobs else None
+
+
+async def _next_eligible_jobs() -> list[dict[str, Any]]:
+    return await asyncio.to_thread(_next_eligible_jobs_sync)
 
 
 async def _next_job() -> dict[str, Any] | None:
@@ -336,54 +407,55 @@ def recover_interrupted_work() -> list[dict[str, Any]]:
     return recovered
 
 
-async def _run_worker_iteration() -> bool:
-    """Pick and run at most one queued job. Returns True if a job was picked up."""
+async def _execute_job(job: dict[str, Any]) -> None:
     from .agent import acquire_agent_busy, emit, release_agent_busy
-    from .llm import is_llm_ready
-    global _current_job
-
-    if not is_llm_ready():
-        return False
-
-    job = await _next_job()
-    if not job:
-        return False
 
     card = job["card"]
+    card_id = card["id"]
+    provider_key = job.get("provider_key")
+    provider_name = job.get("provider_name")
+    if provider_key is None:
+        provider_key, provider_name = _resolve_stage_provider(job["stage"])
+
     job_info: dict[str, Any] = {
-        "card_id": card["id"],
+        "card_id": card_id,
         "project_id": card["project_id"],
         "title": card["title"],
         "stage": job["stage"],
         "stage_label": job["stage_label"],
+        "provider_id": provider_key if isinstance(provider_key, int) else None,
+        "provider_key": provider_key,
+        "provider_name": provider_name,
         "started_at": utc_now(),
     }
-    _current_job = job_info
+    _active_jobs[card_id] = job_info
+    _sync_current_job()
     logger.info(
-        "Starting worker job: card #%s (%s) stage=%s",
+        "Starting worker job: card #%s (%s) stage=%s provider=%s",
         job_info["card_id"],
         job_info["title"],
         job_info["stage"],
+        provider_name,
     )
-    await acquire_agent_busy(card["project_id"], card["id"])
+    await acquire_agent_busy(card["project_id"], card_id)
     await emit({"type": "queue_updated", "data": {}})
     try:
         await _run_job(job)
-        after_status = await asyncio.to_thread(_get_card_status_sync, card["id"])
+        after_status = await asyncio.to_thread(_get_card_status_sync, card_id)
         stalled = (
             after_status == job_info["stage"]
             or (job_info["stage"] == "ready" and after_status == "in_progress")
         )
         if stalled:
             reason = (
-                f"Worker completed stage '{job_info['stage']}' without advancing card #{card['id']} "
+                f"Worker completed stage '{job_info['stage']}' without advancing card #{card_id} "
                 f"(status remained '{after_status}')."
             )
             logger.warning("%s Keeping card in queue with backoff to prevent spin-loop.", reason)
             await _fail_job_card(job_info, reason)
             await emit({"type": "error", "data": reason})
         else:
-            clear_failed_card(card["id"])
+            clear_failed_card(card_id)
             logger.info(
                 "Completed worker job: card #%s (%s) %s -> %s",
                 job_info["card_id"],
@@ -403,20 +475,36 @@ async def _run_worker_iteration() -> bool:
             f"Error: {exc}",
             pause_for_review=isinstance(exc, DirtyWorktreeError),
         )
-        await emit({"type": "error", "data": f"Card #{card['id']} ({job_info['stage_label']}) failed: {exc}"})
+        await emit({"type": "error", "data": f"Card #{card_id} ({job_info['stage_label']}) failed: {exc}"})
     finally:
-        _current_job = None
-        await release_agent_busy(card["project_id"], card["id"])
+        _active_jobs.pop(card_id, None)
+        _sync_current_job()
+        await release_agent_busy(card["project_id"], card_id)
         await emit({"type": "queue_updated", "data": {}})
 
+
+async def _run_worker_iteration() -> bool:
+    """Pick up all currently eligible jobs (up to 1 per provider) and run them to completion."""
+    from .llm import is_llm_ready
+
+    if not is_llm_ready():
+        return False
+    jobs = await _next_eligible_jobs()
+    if not jobs:
+        return False
+    if len(jobs) == 1:
+        await _execute_job(jobs[0])
+    else:
+        await asyncio.gather(*(_execute_job(job) for job in jobs))
     return True
 
 
 async def kanban_worker_loop() -> None:
-    """Process one queued ticket at a time, with Ready execution independently pausable."""
+    """Process queued tickets concurrently, limited to one active job per LLM provider."""
     from .agent import emit
     from .llm import get_llm_status, is_llm_ready, wait_for_llm_ready
     _kanban_running = True
+    running_tasks: set[asyncio.Task[None]] = set()
     # Yield so FastAPI/Uvicorn finishes lifespan startup and binds its HTTP socket immediately.
     await asyncio.sleep(0.5)
     try:
@@ -440,12 +528,17 @@ async def kanban_worker_loop() -> None:
             waiting_logged = False
             continue
 
-        worked = False
+        running_tasks = {t for t in running_tasks if not t.done()}
+        dispatched = False
         try:
-            worked = await _run_worker_iteration()
+            jobs = await _next_eligible_jobs()
+            for job in jobs:
+                task = asyncio.create_task(_execute_job(job))
+                running_tasks.add(task)
+                dispatched = True
         except Exception as exc:
             logger.exception("Worker loop error outside job execution")
             await emit({"type": "error", "data": f"Worker loop error: {exc}"})
             await emit({"type": "queue_updated", "data": {}})
 
-        await asyncio.sleep(1.0 if worked else 3.0)
+        await asyncio.sleep(1.0 if (dispatched or running_tasks) else 3.0)

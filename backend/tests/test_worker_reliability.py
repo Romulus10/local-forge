@@ -764,3 +764,53 @@ async def test_retry_backoff_persists_across_ready_and_in_progress_transition() 
     assert next_job["card"]["id"] == med_id
 
 
+@pytest.mark.asyncio
+async def test_per_provider_concurrency_and_project_mutating_serialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = utc_now()
+    with get_conn() as conn:
+        p1 = conn.execute(
+            "INSERT INTO llm_providers (name, base_url, api_key, default_model, ctx_size, is_default, created_at, updated_at) VALUES ('ProviderA', 'http://localhost:8001/v1', '', 'm1', 4096, 1, ?, ?)",
+            (now, now),
+        ).lastrowid
+        p2 = conn.execute(
+            "INSERT INTO llm_providers (name, base_url, api_key, default_model, ctx_size, is_default, created_at, updated_at) VALUES ('ProviderB', 'http://localhost:8002/v1', '', 'm2', 4096, 0, ?, ?)",
+            (now, now),
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO llm_routes (route_key, provider_id, model_name, ctx_size, updated_at) VALUES ('triage', ?, 'm1', 4096, ?) ON CONFLICT(route_key) DO UPDATE SET provider_id = excluded.provider_id",
+            (p1, now),
+        )
+        conn.execute(
+            "INSERT INTO llm_routes (route_key, provider_id, model_name, ctx_size, updated_at) VALUES ('in_progress', ?, 'm2', 4096, ?) ON CONFLICT(route_key) DO UPDATE SET provider_id = excluded.provider_id",
+            (p2, now),
+        )
+
+        proj2 = conn.execute(
+            "INSERT INTO projects (name, path, created_at) VALUES ('proj2', '/tmp/proj2', ?)",
+            (now,),
+        ).lastrowid
+
+        # Same project (1): triage (ProviderA) + ready (ProviderB) -> CAN run concurrently
+        triage_c1 = conn.execute(
+            "INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at) VALUES (1, 'Triage 1', '', 'triage', 2, ?, ?)",
+            (now, now),
+        ).lastrowid
+        ready_c1 = conn.execute(
+            "INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at) VALUES (1, 'Ready 1', '', 'ready', 2, ?, ?)",
+            (now, now),
+        ).lastrowid
+        # Second triage on ProviderA in proj2 -> must wait because ProviderA is busy
+        triage_c2 = conn.execute(
+            "INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at) VALUES (?, 'Triage 2', '', 'triage', 1, ?, ?)",
+            (proj2, now, now),
+        ).lastrowid
+
+    jobs = worker._next_eligible_jobs_sync()
+    picked_ids = {j["card"]["id"] for j in jobs}
+    assert picked_ids == {triage_c1, ready_c1}
+    assert triage_c2 not in picked_ids
+
+
+

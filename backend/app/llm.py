@@ -32,6 +32,8 @@ class ResolvedLLMTarget:
     model: str
     ctx_size: int
     is_local_default: bool = True
+    provider_id: int | None = None
+    provider_name: str | None = None
 
 
 def _resolve_api_key(raw_key: str) -> str:
@@ -51,7 +53,8 @@ def resolve_llm_target(route_key: str | None = None) -> ResolvedLLMTarget:
             for key in keys_to_try:
                 row = conn.execute(
                     """
-                    SELECT p.base_url, p.api_key, p.ctx_size AS provider_ctx,
+                    SELECT p.id AS provider_id, p.name AS provider_name,
+                           p.base_url, p.api_key, p.ctx_size AS provider_ctx,
                            r.model_name, r.ctx_size AS route_ctx
                     FROM llm_routes r
                     JOIN llm_providers p ON p.id = r.provider_id
@@ -67,10 +70,12 @@ def resolve_llm_target(route_key: str | None = None) -> ResolvedLLMTarget:
                         model=row["model_name"],
                         ctx_size=row["route_ctx"] or row["provider_ctx"] or settings.llm_ctx_size,
                         is_local_default=(base_url == settings.llm_base_url.rstrip("/")),
+                        provider_id=row["provider_id"],
+                        provider_name=row["provider_name"],
                     )
 
             prov = conn.execute(
-                "SELECT base_url, api_key, default_model, ctx_size FROM llm_providers ORDER BY is_default DESC, id ASC LIMIT 1"
+                "SELECT id, name, base_url, api_key, default_model, ctx_size FROM llm_providers ORDER BY is_default DESC, id ASC LIMIT 1"
             ).fetchone()
             if prov:
                 base_url = prov["base_url"].rstrip("/")
@@ -80,6 +85,8 @@ def resolve_llm_target(route_key: str | None = None) -> ResolvedLLMTarget:
                     model=prov["default_model"] or settings.llm_model,
                     ctx_size=prov["ctx_size"] or settings.llm_ctx_size,
                     is_local_default=(base_url == settings.llm_base_url.rstrip("/")),
+                    provider_id=prov["id"],
+                    provider_name=prov["name"],
                 )
     except Exception:
         pass
@@ -90,6 +97,8 @@ def resolve_llm_target(route_key: str | None = None) -> ResolvedLLMTarget:
         model=settings.llm_model,
         ctx_size=settings.llm_ctx_size,
         is_local_default=True,
+        provider_id=None,
+        provider_name=None,
     )
 
 
