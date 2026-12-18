@@ -192,7 +192,7 @@ def test_scope_worktree_to_project_fallback_search(tmp_path: Path, caplog) -> No
     assert "Multiple directories named 'web'" in caplog.text
 
 
-def test_scope_worktree_to_project_falls_back_to_root_when_missing(tmp_path: Path, caplog) -> None:
+def test_scope_worktree_to_project_raises_when_missing(tmp_path: Path) -> None:
     from app.git_ops import _scope_worktree_to_project
 
     repo = tmp_path / "repo"
@@ -206,8 +206,5 @@ def test_scope_worktree_to_project_falls_back_to_root_when_missing(tmp_path: Pat
     wt = tmp_path / "wt"
     wt.mkdir(parents=True)
 
-    with caplog.at_level("WARNING"):
-        resolved = _scope_worktree_to_project(wt, sub)
-
-    assert resolved == wt
-    assert "Falling back to worktree root" in caplog.text
+    with pytest.raises(ValueError, match="not found in worktree"):
+        _scope_worktree_to_project(wt, sub)
