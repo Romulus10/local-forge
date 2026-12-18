@@ -6,6 +6,7 @@ import QueueBar from "./components/QueueBar";
 import { AlertTriangle, Bot, Brain, ChevronLeft, ChevronRight, Eye, FolderGit2, FolderOpen, GitBranch, Inbox, Kanban, MessageSquare, Network, Pencil, Plus, Send, Sparkles, Trash2, X } from "lucide-react";
 import { api } from "./api";
 import { GitSettingsModal } from "./components/GitSettingsModal";
+import { LLMSettingsModal } from "./components/LLMSettingsModal";
 import { InboxTab } from "./components/InboxTab";
 import { MindMapTab } from "./components/MindMapTab";
 import { ReviewModal } from "./components/ReviewModal";
@@ -55,6 +56,7 @@ export default function App() {
   const [newProjPath, setNewProjPath] = useState("");
   const [reviewCard, setReviewCard] = useState<Card | null>(null);
   const [showGitSettings, setShowGitSettings] = useState(false);
+  const [showLLMSettings, setShowLLMSettings] = useState(false);
   const [showProjectPicker, setShowProjectPicker] = useState(false);
   const [projectDirectoryListing, setProjectDirectoryListing] = useState<ProjectDirectoryListing | null>(null);
   const [projectDirectoriesLoading, setProjectDirectoriesLoading] = useState(false);
@@ -644,6 +646,9 @@ export default function App() {
                 ● {llmStatus.connected ? "AGENT ACTIVE" : "WAITING FOR LLM"}
               </span>
             )}
+            <button onClick={() => setShowLLMSettings(true)} title="Configure LLM Providers & Column Routing">
+              LLM Settings
+            </button>
             <button onClick={() => setShowGitSettings(true)} title="Configure Git Author & HTTPS Push Token">
               <GitBranch size={13} style={{ verticalAlign: "middle", marginRight: 5 }} />
               Git Auth
@@ -831,6 +836,7 @@ export default function App() {
         />
       )}
       {showGitSettings && <GitSettingsModal onClose={() => setShowGitSettings(false)} />}
+      <LLMSettingsModal open={showLLMSettings} onClose={() => setShowLLMSettings(false)} />
       {renderProjectDirectoryPicker()}
     </div>
   );

@@ -174,3 +174,61 @@ export const api = {
   }),
   deleteInboxItem: (itemId: number) => req<{ ok: boolean }>(`/api/inbox/${itemId}`, { method: "DELETE" }),
 };
+
+export const listLLMProviders = () => req<import("./types").LLMProvider[]>("/api/llm/providers");
+
+export const createLLMProvider = (body: {
+  name: string;
+  base_url: string;
+  api_key?: string;
+  default_model?: string;
+  ctx_size?: number;
+  is_default?: boolean;
+}) =>
+  req<import("./types").LLMProvider>("/api/llm/providers", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+
+export const updateLLMProvider = (
+  id: number,
+  body: {
+    name?: string;
+    base_url?: string;
+    api_key?: string;
+    default_model?: string;
+    ctx_size?: number;
+    is_default?: boolean;
+  }
+) =>
+  req<import("./types").LLMProvider>(`/api/llm/providers/${id}`, {
+    method: "PATCH",
+    body: JSON.stringify(body),
+  });
+
+export const deleteLLMProvider = (id: number) =>
+  req<{ ok: boolean }>(`/api/llm/providers/${id}`, { method: "DELETE" });
+
+export const testLLMProvider = (id: number) =>
+  req<{ ok: boolean; models: string[]; error: string | null }>(`/api/llm/providers/${id}/test`, {
+    method: "POST",
+  });
+
+export const listProviderModels = (id: number) =>
+  req<{ models: string[]; error: string | null }>(`/api/llm/providers/${id}/models`);
+
+export const listLLMRoutes = () => req<import("./types").LLMRoutesResponse>("/api/llm/routes");
+
+export const upsertLLMRoute = (
+  routeKey: string,
+  body: { provider_id: number; model_name: string; ctx_size?: number | null }
+) =>
+  req<import("./types").LLMRoute>(`/api/llm/routes/${encodeURIComponent(routeKey)}`, {
+    method: "PUT",
+    body: JSON.stringify(body),
+  });
+
+export const deleteLLMRoute = (routeKey: string) =>
+  req<{ ok: boolean }>(`/api/llm/routes/${encodeURIComponent(routeKey)}`, {
+    method: "DELETE",
+  });

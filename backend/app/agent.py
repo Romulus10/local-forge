@@ -233,7 +233,13 @@ async def run_agent_turn(
                         "Prioritize applying your file edits now or wrapping up."
                     ),
                 })
-            resp = await chat_completion(llm_messages, tools=TOOL_DEFINITIONS, priority=prio, on_token=_on_token)
+            resp = await chat_completion(
+                llm_messages,
+                tools=TOOL_DEFINITIONS,
+                priority=prio,
+                on_token=_on_token,
+                route_key="in_progress" if card_id is not None else "chat",
+            )
             choice = resp["choices"][0]["message"]
             content = choice.get("content") or ""
             tool_calls = choice.get("tool_calls") or []
@@ -605,6 +611,7 @@ async def _resolve_merge_conflicts_with_agent(
             messages=messages,
             tools=TOOL_DEFINITIONS,
             priority=Priority.CODING,
+            route_key="reviewing",
         )
         msg = resp["choices"][0]["message"]
         messages.append(msg)

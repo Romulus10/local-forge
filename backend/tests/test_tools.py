@@ -154,7 +154,7 @@ def test_run_agent_turn_malformed_tool_json_returns_error_to_model(tmp_path: Pat
     calls = 0
     captured_messages = []
 
-    async def fake_chat_completion(messages, tools=None, priority=None, on_token=None):
+    async def fake_chat_completion(messages, tools=None, priority=None, on_token=None, **kwargs):
         nonlocal calls
         calls += 1
         captured_messages.append(list(messages))

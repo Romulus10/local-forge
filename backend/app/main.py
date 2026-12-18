@@ -860,6 +860,7 @@ async def annotate_mindmap_node(project_id: int, body: MindMapAnnotateRequest) -
             max_tokens=180,
             priority=Priority.HIGH,
             wait_timeout=settings.llm_sync_wait_timeout,
+            route_key="chat",
         )
     except LLMNotReadyError as exc:
         state = get_llm_status()["state"]
@@ -1004,6 +1005,252 @@ async def delete_inbox_item(item_id: int) -> dict[str, bool]:
     with get_conn() as conn:
         conn.execute("DELETE FROM inbox_items WHERE id = ?", (item_id,))
     await emit({"type": "inbox_updated", "data": {"deleted": item_id}})
+    return {"ok": True}
+
+
+def _mask_api_key(raw: str) -> str:
+    val = (raw or "").strip()
+    if not val:
+        return ""
+    if val.startswith("$"):
+        return val
+    if len(val) <= 4:
+        return "••••"
+    return "••••" + val[-4:]
+
+
+def _serialize_provider(row: Any) -> dict[str, Any]:
+    raw_key = row["api_key"] or ""
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "base_url": row["base_url"],
+        "api_key_masked": _mask_api_key(raw_key),
+        "has_api_key": bool(raw_key.strip()),
+        "default_model": row["default_model"],
+        "ctx_size": row["ctx_size"],
+        "is_default": bool(row["is_default"]),
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+class LLMProviderCreate(BaseModel):
+    name: str
+    base_url: str
+    api_key: str = ""
+    default_model: str = ""
+    ctx_size: int = 16384
+    is_default: bool = False
+
+
+class LLMProviderUpdate(BaseModel):
+    name: str | None = None
+    base_url: str | None = None
+    api_key: str | None = None
+    default_model: str | None = None
+    ctx_size: int | None = None
+    is_default: bool | None = None
+
+
+class LLMRouteUpsert(BaseModel):
+    provider_id: int
+    model_name: str
+    ctx_size: int | None = None
+
+
+KNOWN_ROUTE_KEYS = [
+    "default",
+    "chat",
+    "triage",
+    "breakdown",
+    "in_progress",
+    "reviewing",
+    "memory",
+]
+
+
+@app.get("/api/llm/providers")
+def list_llm_providers() -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM llm_providers ORDER BY is_default DESC, id ASC").fetchall()
+    return [_serialize_provider(r) for r in rows]
+
+
+@app.post("/api/llm/providers")
+def create_llm_provider(body: LLMProviderCreate) -> dict[str, Any]:
+    name = body.name.strip()
+    base_url = body.base_url.strip().rstrip("/")
+    if not name or not base_url:
+        raise HTTPException(status_code=400, detail="Provider name and base_url are required.")
+    now = utc_now()
+    with get_conn() as conn:
+        if body.is_default:
+            conn.execute("UPDATE llm_providers SET is_default = 0")
+        try:
+            cur = conn.execute(
+                """
+                INSERT INTO llm_providers (name, base_url, api_key, default_model, ctx_size, is_default, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    name,
+                    base_url,
+                    body.api_key.strip(),
+                    body.default_model.strip(),
+                    max(1024, body.ctx_size),
+                    1 if body.is_default else 0,
+                    now,
+                    now,
+                ),
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Could not create provider: {exc}") from exc
+        row = conn.execute("SELECT * FROM llm_providers WHERE id = ?", (cur.lastrowid,)).fetchone()
+    return _serialize_provider(row)
+
+
+@app.patch("/api/llm/providers/{provider_id}")
+def update_llm_provider(provider_id: int, body: LLMProviderUpdate) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM llm_providers WHERE id = ?", (provider_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Provider not found")
+        name = body.name.strip() if body.name is not None else row["name"]
+        base_url = body.base_url.strip().rstrip("/") if body.base_url is not None else row["base_url"]
+        api_key = body.api_key.strip() if body.api_key is not None else row["api_key"]
+        default_model = body.default_model.strip() if body.default_model is not None else row["default_model"]
+        ctx_size = max(1024, body.ctx_size) if body.ctx_size is not None else row["ctx_size"]
+        is_default = (1 if body.is_default else 0) if body.is_default is not None else row["is_default"]
+        if body.is_default:
+            conn.execute("UPDATE llm_providers SET is_default = 0 WHERE id != ?", (provider_id,))
+        conn.execute(
+            """
+            UPDATE llm_providers
+            SET name = ?, base_url = ?, api_key = ?, default_model = ?, ctx_size = ?, is_default = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (name, base_url, api_key, default_model, ctx_size, is_default, utc_now(), provider_id),
+        )
+        updated = conn.execute("SELECT * FROM llm_providers WHERE id = ?", (provider_id,)).fetchone()
+    return _serialize_provider(updated)
+
+
+@app.delete("/api/llm/providers/{provider_id}")
+def delete_llm_provider(provider_id: int) -> dict[str, bool]:
+    with get_conn() as conn:
+        total = conn.execute("SELECT COUNT(*) AS cnt FROM llm_providers").fetchone()["cnt"]
+        if total <= 1:
+            raise HTTPException(status_code=400, detail="Cannot delete the only configured LLM provider.")
+        row = conn.execute("SELECT * FROM llm_providers WHERE id = ?", (provider_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Provider not found")
+        was_default = bool(row["is_default"])
+        conn.execute("DELETE FROM llm_providers WHERE id = ?", (provider_id,))
+        if was_default:
+            conn.execute(
+                "UPDATE llm_providers SET is_default = 1 WHERE id = (SELECT id FROM llm_providers ORDER BY id ASC LIMIT 1)"
+            )
+    return {"ok": True}
+
+
+async def _fetch_provider_models(base_url: str, raw_api_key: str) -> tuple[list[str], str | None]:
+    import httpx
+    from .llm import _resolve_api_key
+
+    url = f"{base_url.rstrip('/')}/models"
+    key = _resolve_api_key(raw_api_key)
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(url, headers=headers)
+            resp.raise_for_status()
+            data = resp.json()
+        models = [m["id"] for m in (data.get("data") or []) if isinstance(m, dict) and m.get("id")]
+        return models, None
+    except Exception as exc:
+        return [], str(exc)
+
+
+@app.post("/api/llm/providers/{provider_id}/test")
+async def test_llm_provider(provider_id: int) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM llm_providers WHERE id = ?", (provider_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Provider not found")
+    models, err = await _fetch_provider_models(row["base_url"], row["api_key"])
+    if err:
+        return {"ok": False, "models": [], "error": err}
+    return {"ok": True, "models": models, "error": None}
+
+
+@app.get("/api/llm/providers/{provider_id}/models")
+async def list_provider_models(provider_id: int) -> dict[str, Any]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM llm_providers WHERE id = ?", (provider_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Provider not found")
+    models, err = await _fetch_provider_models(row["base_url"], row["api_key"])
+    return {"models": models, "error": err}
+
+
+@app.get("/api/llm/routes")
+def list_llm_routes() -> dict[str, Any]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT r.route_key, r.provider_id, r.model_name, r.ctx_size, r.updated_at,
+                   p.name AS provider_name
+            FROM llm_routes r
+            JOIN llm_providers p ON p.id = r.provider_id
+            ORDER BY r.route_key ASC
+            """
+        ).fetchall()
+    return {
+        "routes": [dict(r) for r in rows],
+        "known_route_keys": KNOWN_ROUTE_KEYS,
+    }
+
+
+@app.put("/api/llm/routes/{route_key}")
+def upsert_llm_route(route_key: str, body: LLMRouteUpsert) -> dict[str, Any]:
+    key = route_key.strip()
+    if not key or not body.model_name.strip():
+        raise HTTPException(status_code=400, detail="route_key and model_name are required.")
+    with get_conn() as conn:
+        prov = conn.execute("SELECT id, name FROM llm_providers WHERE id = ?", (body.provider_id,)).fetchone()
+        if not prov:
+            raise HTTPException(status_code=404, detail="Provider not found")
+        now = utc_now()
+        conn.execute(
+            """
+            INSERT INTO llm_routes (route_key, provider_id, model_name, ctx_size, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(route_key) DO UPDATE SET
+                provider_id = excluded.provider_id,
+                model_name = excluded.model_name,
+                ctx_size = excluded.ctx_size,
+                updated_at = excluded.updated_at
+            """,
+            (key, body.provider_id, body.model_name.strip(), body.ctx_size, now),
+        )
+        row = conn.execute(
+            """
+            SELECT r.route_key, r.provider_id, r.model_name, r.ctx_size, r.updated_at,
+                   p.name AS provider_name
+            FROM llm_routes r
+            JOIN llm_providers p ON p.id = r.provider_id
+            WHERE r.route_key = ?
+            """,
+            (key,),
+        ).fetchone()
+    return dict(row)
+
+
+@app.delete("/api/llm/routes/{route_key}")
+def delete_llm_route(route_key: str) -> dict[str, bool]:
+    with get_conn() as conn:
+        conn.execute("DELETE FROM llm_routes WHERE route_key = ?", (route_key,))
     return {"ok": True}
 
 
