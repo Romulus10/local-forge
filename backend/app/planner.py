@@ -744,9 +744,11 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
         "Rules:\n"
         "- Prefer search_code to locate symbols, routes, components, and usages across the repo.\n"
         "- Use read_file to inspect the actual implementations, data models/types, and existing tests or build configs.\n"
-        "- Never guess behavior from filenames alone. Do not re-read the exact same line range twice.\n"
+        "- Never guess behavior or file paths from conventions alone (e.g. do not assume a `src/` directory exists). "
+        "All paths are relative to the workspace root—never prefix them with the project name. "
+        "Verify uncertain paths with list_files, and do not re-read the exact same line range twice.\n"
         "- Once you have inspected the relevant files, call finish_task(summary) with factual discovery notes "
-        "(exact files read, key symbols/functions, how the code currently works, and constraints found)."
+        "(exact verified file paths, key symbols/functions, how the code currently works, and constraints found)."
     )
     prefetch_section = (
         f"Pre-fetched relevant files (already read; do not re-read these same ranges):\n{prefetch_block}\n\n"
