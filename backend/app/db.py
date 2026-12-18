@@ -173,6 +173,39 @@ def init_db() -> None:
         if "fail_count" not in skill_cols:
             conn.execute("ALTER TABLE skills ADD COLUMN fail_count INTEGER NOT NULL DEFAULT 0")
         conn.execute("UPDATE cards SET status = 'reviewing' WHERE status = 'review'")
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS llm_providers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                base_url TEXT NOT NULL,
+                api_key TEXT NOT NULL DEFAULT '',
+                default_model TEXT NOT NULL DEFAULT '',
+                ctx_size INTEGER NOT NULL DEFAULT 16384,
+                is_default INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS llm_routes (
+                route_key TEXT PRIMARY KEY,
+                provider_id INTEGER NOT NULL REFERENCES llm_providers(id) ON DELETE CASCADE,
+                model_name TEXT NOT NULL,
+                ctx_size INTEGER,
+                updated_at TEXT NOT NULL
+            );
+            """
+        )
+        existing_providers = conn.execute("SELECT COUNT(*) AS cnt FROM llm_providers").fetchone()["cnt"]
+        if existing_providers == 0:
+            now = utc_now()
+            conn.execute(
+                """
+                INSERT INTO llm_providers (name, base_url, api_key, default_model, ctx_size, is_default, created_at, updated_at)
+                VALUES (?, ?, '', ?, ?, 1, ?, ?)
+                """,
+                ("Local llama.cpp", settings.llm_base_url, settings.llm_model, settings.llm_ctx_size, now, now),
+            )
         sync_projects_from_disk(conn)
 
 

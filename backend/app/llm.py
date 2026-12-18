@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import os
 import time
 from dataclasses import dataclass, field
 from enum import IntEnum
@@ -24,6 +25,74 @@ class Priority(IntEnum):
     LOW = 2     # Background reflection / learning
 
 
+@dataclass
+class ResolvedLLMTarget:
+    base_url: str
+    api_key: str
+    model: str
+    ctx_size: int
+    is_local_default: bool = True
+
+
+def _resolve_api_key(raw_key: str) -> str:
+    key = (raw_key or "").strip()
+    if key.startswith("$") and len(key) > 1:
+        return os.environ.get(key[1:], "")
+    return key
+
+
+def resolve_llm_target(route_key: str | None = None) -> ResolvedLLMTarget:
+    """Resolve (base_url, api_key, model, ctx_size) for a route_key, falling back to default provider or settings."""
+    try:
+        from .db import get_conn
+
+        with get_conn() as conn:
+            keys_to_try = [k for k in (route_key, "default") if k]
+            for key in keys_to_try:
+                row = conn.execute(
+                    """
+                    SELECT p.base_url, p.api_key, p.ctx_size AS provider_ctx,
+                           r.model_name, r.ctx_size AS route_ctx
+                    FROM llm_routes r
+                    JOIN llm_providers p ON p.id = r.provider_id
+                    WHERE r.route_key = ?
+                    """,
+                    (key,),
+                ).fetchone()
+                if row:
+                    base_url = row["base_url"].rstrip("/")
+                    return ResolvedLLMTarget(
+                        base_url=base_url,
+                        api_key=_resolve_api_key(row["api_key"]),
+                        model=row["model_name"],
+                        ctx_size=row["route_ctx"] or row["provider_ctx"] or settings.llm_ctx_size,
+                        is_local_default=(base_url == settings.llm_base_url.rstrip("/")),
+                    )
+
+            prov = conn.execute(
+                "SELECT base_url, api_key, default_model, ctx_size FROM llm_providers ORDER BY is_default DESC, id ASC LIMIT 1"
+            ).fetchone()
+            if prov:
+                base_url = prov["base_url"].rstrip("/")
+                return ResolvedLLMTarget(
+                    base_url=base_url,
+                    api_key=_resolve_api_key(prov["api_key"]),
+                    model=prov["default_model"] or settings.llm_model,
+                    ctx_size=prov["ctx_size"] or settings.llm_ctx_size,
+                    is_local_default=(base_url == settings.llm_base_url.rstrip("/")),
+                )
+    except Exception:
+        pass
+
+    return ResolvedLLMTarget(
+        base_url=settings.llm_base_url.rstrip("/"),
+        api_key="",
+        model=settings.llm_model,
+        ctx_size=settings.llm_ctx_size,
+        is_local_default=True,
+    )
+
+
 @dataclass(order=True)
 class _QueuedRequest:
     priority: int
@@ -32,6 +101,9 @@ class _QueuedRequest:
     future: asyncio.Future[dict[str, Any]] = field(compare=False)
     on_token: Callable[[str], Awaitable[None]] | None = field(default=None, compare=False)
     wait_timeout: float | None = field(default=None, compare=False)
+    base_url: str = field(default="", compare=False)
+    api_key: str = field(default="", compare=False)
+    is_local_default: bool = field(default=True, compare=False)
 
 
 _queue: asyncio.PriorityQueue[_QueuedRequest] | None = None
@@ -199,14 +271,20 @@ async def _stream_chat(
     client: httpx.AsyncClient,
     payload: dict[str, Any],
     on_token: Callable[[str], Awaitable[None]] | None = None,
+    base_url: str = "",
+    api_key: str = "",
 ) -> dict[str, Any]:
     content_parts: list[str] = []
     tool_calls_map: dict[int, dict[str, Any]] = {}
     finish_reason: str | None = None
+    url = f"{(base_url or settings.llm_base_url).rstrip('/')}/chat/completions"
+    stream_kwargs: dict[str, Any] = {"json": payload}
+    if api_key:
+        stream_kwargs["headers"] = {"Authorization": f"Bearer {api_key}"}
     async with client.stream(
         "POST",
-        f"{settings.llm_base_url}/chat/completions",
-        json=payload,
+        url,
+        **stream_kwargs,
     ) as resp:
         resp.raise_for_status()
         async for line in resp.aiter_lines():
@@ -260,7 +338,7 @@ async def _queue_worker() -> None:
         sent_request = False
         try:
             while True:
-                if not is_llm_ready():
+                if item.is_local_default and not is_llm_ready():
                     remaining = (deadline - time.monotonic()) if deadline is not None else None
                     if remaining is not None and remaining <= 0:
                         raise LLMNotReadyError(
@@ -275,7 +353,13 @@ async def _queue_worker() -> None:
                 _in_flight = True
                 try:
                     async with httpx.AsyncClient(timeout=settings.llm_timeout) as client:
-                        result = await _stream_chat(client, item.payload, item.on_token)
+                        result = await _stream_chat(
+                            client,
+                            item.payload,
+                            item.on_token,
+                            base_url=item.base_url,
+                            api_key=item.api_key,
+                        )
                     sent_request = True
                     if not item.future.done():
                         item.future.set_result(result)
@@ -339,13 +423,15 @@ def compact_messages_for_ctx(
     messages: list[dict[str, Any]],
     max_tokens: int,
     has_tools: bool = False,
+    ctx_size: int | None = None,
 ) -> list[dict[str, Any]]:
     """
-    Keep input messages safely within settings.llm_ctx_size (default 16384).
+    Keep input messages safely within ctx_size (default settings.llm_ctx_size).
     Returns messages untouched when already under budget so llama.cpp KV cache stays intact.
     """
+    effective_ctx = ctx_size or settings.llm_ctx_size
     tool_overhead = 1100 if has_tools else 256
-    input_token_budget = max(1024, settings.llm_ctx_size - max_tokens - tool_overhead)
+    input_token_budget = max(1024, effective_ctx - max_tokens - tool_overhead)
     # Code tokenizes densely (~2.8 chars/token); stay conservatively below the hard ctx limit.
     char_budget = int(input_token_budget * 2.8)
 
@@ -389,10 +475,12 @@ async def chat_completion(
     priority: Priority = Priority.NORMAL,
     on_token: Callable[[str], Awaitable[None]] | None = None,
     wait_timeout: float | None = None,
+    route_key: str | None = None,
 ) -> dict[str, Any]:
     global _seq_counter
+    target = resolve_llm_target(route_key)
     remaining_wait = wait_timeout
-    if wait_timeout is not None and not is_llm_ready():
+    if target.is_local_default and wait_timeout is not None and not is_llm_ready():
         start_mono = time.monotonic()
         ready = await wait_for_llm_ready(timeout=wait_timeout)
         if not ready:
@@ -402,9 +490,14 @@ async def chat_completion(
         remaining_wait = max(0.0, wait_timeout - (time.monotonic() - start_mono))
 
     q = _ensure_worker()
-    safe_messages = compact_messages_for_ctx(messages, max_tokens=max_tokens, has_tools=bool(tools))
+    safe_messages = compact_messages_for_ctx(
+        messages,
+        max_tokens=max_tokens,
+        has_tools=bool(tools),
+        ctx_size=target.ctx_size,
+    )
     payload: dict[str, Any] = {
-        "model": settings.llm_model,
+        "model": target.model,
         "messages": safe_messages,
         "temperature": temperature,
         "max_tokens": max_tokens,
@@ -425,6 +518,9 @@ async def chat_completion(
             future=fut,
             on_token=on_token,
             wait_timeout=remaining_wait,
+            base_url=target.base_url,
+            api_key=target.api_key,
+            is_local_default=target.is_local_default,
         )
     )
     return await fut

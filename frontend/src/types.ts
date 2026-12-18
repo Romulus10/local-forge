@@ -171,3 +171,30 @@ export interface WorkQueue {
   })[];
   llm: { queued: number; in_flight: boolean; state?: LLMState; connected?: boolean };
 }
+
+export interface LLMProvider {
+  id: number;
+  name: string;
+  base_url: string;
+  api_key_masked: string;
+  has_api_key: boolean;
+  default_model: string;
+  ctx_size: number;
+  is_default: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LLMRoute {
+  route_key: string;
+  provider_id: number;
+  provider_name: string;
+  model_name: string;
+  ctx_size: number | null;
+  updated_at: string;
+}
+
+export interface LLMRoutesResponse {
+  routes: LLMRoute[];
+  known_route_keys: string[];
+}

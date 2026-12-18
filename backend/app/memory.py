@@ -210,6 +210,7 @@ async def reflect_and_learn(project_id: int, card_id: int | None, task_title: st
             temperature=0.1,
             max_tokens=1024,
             priority=Priority.LOW,
+            route_key="memory",
         )
         raw = resp["choices"][0]["message"]["content"] or ""
         raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.S)

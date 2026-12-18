@@ -325,6 +325,7 @@ async def _run_readonly_pass(
             tools=DISCOVERY_TOOLS,
             priority=Priority.NORMAL,
             on_token=on_token,
+            route_key="triage",
         )
         choice = resp["choices"][0]["message"]
         content = choice.get("content") or ""
@@ -455,6 +456,7 @@ async def _run_readonly_pass(
             tools=None,
             priority=Priority.NORMAL,
             on_token=on_token,
+            route_key="triage",
         )
         notes_text = _extract_synthesis_text(resp["choices"][0]["message"])
 
@@ -497,6 +499,7 @@ async def _run_synthesis_pass(
         tools=None,
         priority=Priority.NORMAL,
         on_token=on_token,
+        route_key="triage",
     )
     message = resp["choices"][0]["message"]
     return _extract_synthesis_text(message), message.get("finish_reason")
@@ -1101,6 +1104,7 @@ async def decompose_breakdown_card(card_id: int) -> list[dict[str, Any]]:
         temperature=0.1,
         max_tokens=2560,
         priority=Priority.NORMAL,
+        route_key="breakdown",
     )
     raw = _strip_thinking(resp["choices"][0]["message"]["content"] or "[]")
     match = re.search(r"\[.*\]", raw, re.DOTALL)
