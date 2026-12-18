@@ -6,6 +6,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -139,6 +140,74 @@ def _git_env(cfg: dict[str, str] | None = None, extra: dict[str, str] | None = N
     return env
 
 
+_GIT_LOCK_RETRY_ATTEMPTS = 3
+_GIT_LOCK_RETRY_DELAY_SECONDS = 0.5
+_GIT_LOCK_STALE_AGE_SECONDS = 5.0
+
+
+def _is_git_lock_error(proc: subprocess.CompletedProcess[str]) -> bool:
+    detail = f"{proc.stderr}\n{proc.stdout}".lower()
+    return "index.lock" in detail or ("unable to create" in detail and "lock" in detail)
+
+
+def _resolve_index_lock_path(cwd: Path) -> Path | None:
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--git-path", "index.lock"],
+            cwd=cwd,
+            env=_git_env(),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if proc.returncode == 0:
+            raw = proc.stdout.strip()
+            if raw:
+                p = Path(raw)
+                return p if p.is_absolute() else (cwd / p).resolve()
+    except Exception:
+        pass
+    fallback = cwd / ".git" / "index.lock"
+    return fallback if fallback.exists() else None
+
+
+def _has_active_git_process(cwd: Path) -> bool:
+    try:
+        proc = subprocess.run(
+            ["pgrep", "-x", "git"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return proc.returncode == 0 and bool(proc.stdout.strip())
+    except Exception:
+        # If we cannot verify whether a git process is running, err on the side of caution.
+        return True
+
+
+def _try_remove_stale_index_lock(
+    cwd: Path, stale_age_seconds: float = _GIT_LOCK_STALE_AGE_SECONDS
+) -> bool:
+    lock_path = _resolve_index_lock_path(cwd)
+    if not lock_path or not lock_path.exists():
+        return False
+    try:
+        age = time.time() - lock_path.stat().st_mtime
+    except OSError:
+        return False
+    if age < stale_age_seconds:
+        return False
+    if _has_active_git_process(cwd):
+        return False
+    try:
+        lock_path.unlink(missing_ok=True)
+        logger.warning("Removed stale git lock file %s (age=%.1fs)", lock_path, age)
+        return True
+    except OSError as exc:
+        logger.warning("Failed to remove stale git lock file %s: %s", lock_path, exc)
+        return False
+
+
 def _run_git(
     cwd: Path,
     args: list[str],
@@ -147,20 +216,34 @@ def _run_git(
 ) -> subprocess.CompletedProcess[str]:
     with _repo_lock(cwd):
         effective_timeout = settings.git_command_timeout if timeout is None else timeout
-        try:
-            return subprocess.run(
-                ["git", *args],
-                cwd=cwd,
-                env=env or _git_env(),
-                capture_output=True,
-                text=True,
-                timeout=effective_timeout,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError(
-                f"git {' '.join(args)} timed out after {effective_timeout} seconds; "
-                "verify no Git process is active before handling any lock file."
-            ) from exc
+        effective_env = env or _git_env()
+
+        def _exec() -> subprocess.CompletedProcess[str]:
+            try:
+                return subprocess.run(
+                    ["git", *args],
+                    cwd=cwd,
+                    env=effective_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=effective_timeout,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(
+                    f"git {' '.join(args)} timed out after {effective_timeout} seconds; "
+                    "verify no Git process is active before handling any lock file."
+                ) from exc
+
+        proc = _exec()
+        if proc.returncode != 0 and _is_git_lock_error(proc):
+            for _ in range(_GIT_LOCK_RETRY_ATTEMPTS):
+                time.sleep(_GIT_LOCK_RETRY_DELAY_SECONDS)
+                proc = _exec()
+                if proc.returncode == 0 or not _is_git_lock_error(proc):
+                    return proc
+            if _try_remove_stale_index_lock(cwd):
+                proc = _exec()
+        return proc
 
 
 def get_root_card(card_id: int) -> dict[str, Any] | None:
@@ -506,7 +589,7 @@ def _auto_commit_subtask_locked(
 
     staged = _run_git(worktree_path, ["add", "-A"], env=env)
     if staged.returncode != 0:
-        raise RuntimeError(f"git add -A failed: {staged.stderr.strip() or staged.stdout.strip()}")
+        raise _git_failure("git add -A", staged)
 
     # Capture diff snapshot before committing so code review never needs to touch the live working tree
     snapshot_files: list[dict[str, Any]] = []
