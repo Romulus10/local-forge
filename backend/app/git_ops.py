@@ -319,7 +319,7 @@ def _ensure_parent_worktree_locked(card_id: int, root: dict[str, Any], repo_root
             if co.returncode != 0:
                 raise _git_failure(f"git checkout {branch_name} in worktree", co)
         if base_branch and base_branch != branch_name:
-            dirty = _run_git(worktree_path, ["status", "--porcelain"], env=env).stdout.strip()
+            dirty = _run_git(worktree_path, ["status", "--porcelain", "--untracked-files=no"], env=env).stdout.strip()
             if not dirty:
                 is_anc = _run_git(worktree_path, ["merge-base", "--is-ancestor", base_branch, "HEAD"], env=env)
                 if is_anc.returncode != 0:
@@ -337,7 +337,7 @@ def _ensure_parent_worktree_locked(card_id: int, root: dict[str, Any], repo_root
         cur_proc = _run_git(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"], env=env)
         current_branch = cur_proc.stdout.strip() if cur_proc.returncode == 0 else ""
         if current_branch == branch_name and base_branch != branch_name:
-            dirty = _run_git(repo_root, ["status", "--porcelain"], env=env).stdout.strip()
+            dirty = _run_git(repo_root, ["status", "--porcelain", "--untracked-files=no"], env=env).stdout.strip()
             if dirty:
                 raise DirtyWorktreeError(
                     f"Repository has uncommitted changes on '{current_branch}'. "
