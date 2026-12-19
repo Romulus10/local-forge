@@ -808,9 +808,9 @@ def merge_upstream_branch(repo_root: Path, upstream_ref: str) -> list[str]:
 
 
 def push_branch_to_origin(repo_root: Path, branch_name: str) -> None:
-    """Push branch_name to origin."""
+    """Push branch_name's current HEAD to its same-named branch on origin."""
     env = _git_env()
-    proc = _run_git(repo_root, ["push", "-u", "origin", branch_name], env=env)
+    proc = _run_git(repo_root, ["push", "-u", "origin", f"HEAD:refs/heads/{branch_name}"], env=env)
     if proc.returncode != 0:
-        raise _git_failure(f"git push -u origin {branch_name}", proc)
+        raise _git_failure(f"git push -u origin HEAD:refs/heads/{branch_name}", proc)
 

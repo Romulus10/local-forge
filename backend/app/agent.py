@@ -642,33 +642,18 @@ async def ship_kanban_card(card: dict[str, Any]) -> None:
     project_id = card["project_id"]
 
     try:
-        if card.get("parent_card_id") is not None:
-            raise RuntimeError("Subtasks cannot be shipped directly; ship the top-level task to push the whole worktree.")
         root_info = await asyncio.to_thread(get_root_card, card_id)
         repo_path = await asyncio.to_thread(ensure_parent_branch, card_id)
         root_info = await asyncio.to_thread(get_root_card, card_id)
         branch_name = root_info.get("branch_name")
         if not branch_name:
             raise RuntimeError("Card has no associated git branch to ship.")
-        base_branch = root_info.get("base_branch")
-
-        await emit({"type": "agent_step", "data": {"card_id": card_id, "message": f"Fetching origin and merging upstream into {branch_name}"}})
-        upstream_ref = await asyncio.to_thread(fetch_and_detect_upstream, repo_path, base_branch)
-        conflicts = await asyncio.to_thread(merge_upstream_branch, repo_path, upstream_ref)
-
-        if conflicts:
-            await emit({"type": "agent_step", "data": {"card_id": card_id, "message": f"Resolving {len(conflicts)} merge conflict(s)"}})
-            await _resolve_merge_conflicts_with_agent(repo_path, card_id, branch_name, upstream_ref, conflicts)
-            remaining = await asyncio.to_thread(get_conflicted_files, repo_path)
-            if remaining:
-                raise RuntimeError(f"Unresolved merge conflicts remain in: {', '.join(remaining)}")
-
-        await emit({"type": "agent_step", "data": {"card_id": card_id, "message": f"Pushing {branch_name} to origin"}})
+        await emit({"type": "agent_step", "data": {"card_id": card_id, "message": f"Pushing current commits from {branch_name} to origin"}})
         await asyncio.to_thread(push_branch_to_origin, repo_path, branch_name)
 
         now = utc_now()
         shipped_children: list[int] = []
-        ship_comment = f"[Ship] Merged {upstream_ref} into '{branch_name}' and pushed to origin."
+        ship_comment = f"[Ship] Pushed current worktree commits on '{branch_name}' to origin."
         with get_conn() as conn:
             conn.execute(
                 "UPDATE cards SET status = 'done', updated_at = ? WHERE id = ? AND status = 'shipping'",

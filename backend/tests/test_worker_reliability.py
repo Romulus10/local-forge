@@ -277,7 +277,7 @@ async def test_dirty_worktree_during_ship_returns_to_reviewing_without_retry(
 
 
 @pytest.mark.asyncio
-async def test_shipping_subtask_is_not_dispatched() -> None:
+async def test_shipping_subtask_is_dispatched() -> None:
     now = utc_now()
     with get_conn() as conn:
         parent_id = conn.execute(
@@ -289,10 +289,12 @@ async def test_shipping_subtask_is_not_dispatched() -> None:
             (parent_id, now, now),
         ).lastrowid
 
-    assert await worker._next_job() is None
+    job = await worker._next_job()
+    assert job is not None
+    assert job["card"]["id"] == child_id
     with get_conn() as conn:
         child_status = conn.execute("SELECT status FROM cards WHERE id = ?", (child_id,)).fetchone()["status"]
-    assert child_status == "reviewing"
+    assert child_status == "shipping"
 
 
 @pytest.mark.asyncio

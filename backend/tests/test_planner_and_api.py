@@ -283,7 +283,7 @@ def test_mindmap_file_edit_diff_and_review(tmp_path: Path) -> None:
     assert parent_after["status"] == "shipping"
 
 
-def test_subtask_cannot_be_shipped_but_top_level_task_can() -> None:
+def test_any_task_can_be_shipped_regardless_of_subtasks() -> None:
     from app.db import get_conn, utc_now
 
     client = TestClient(app)
@@ -301,22 +301,13 @@ def test_subtask_cannot_be_shipped_but_top_level_task_can() -> None:
     child_ship = client.patch(f"/api/cards/{child_id}", json={"status": "shipping"})
     parent_ship = client.patch(f"/api/cards/{parent_id}", json={"status": "shipping"})
 
-    assert child_ship.status_code == 409
-    assert "only top-level tasks can be shipped" in child_ship.json()["detail"].lower()
-    assert parent_ship.status_code == 409
-    assert "until all subtasks are done" in parent_ship.json()["detail"].lower()
-
-    with get_conn() as conn:
-        conn.execute("UPDATE cards SET status = 'done' WHERE id = ?", (child_id,))
-    completed_parent_ship = client.patch(f"/api/cards/{parent_id}", json={"status": "shipping"})
-    assert completed_parent_ship.status_code == 200
-    assert completed_parent_ship.json()["status"] == "shipping"
-
-    leaf_ship = client.patch(f"/api/cards/{child_id}", json={"status": "shipping"})
-    assert leaf_ship.status_code == 409
+    assert child_ship.status_code == 200
+    assert child_ship.json()["status"] == "shipping"
+    assert parent_ship.status_code == 200
+    assert parent_ship.json()["status"] == "shipping"
 
 
-def test_parent_cannot_ship_while_any_subtask_is_incomplete() -> None:
+def test_parent_can_ship_while_any_subtask_is_incomplete() -> None:
     from app.db import get_conn, utc_now
 
     client = TestClient(app)
@@ -332,8 +323,8 @@ def test_parent_cannot_ship_while_any_subtask_is_incomplete() -> None:
         )
 
     response = client.patch(f"/api/cards/{parent_id}", json={"status": "shipping"})
-    assert response.status_code == 409
-    assert "open child" in response.json()["detail"].lower()
+    assert response.status_code == 200
+    assert response.json()["status"] == "shipping"
 
 
 def test_work_queue_orders_single_file(tmp_path, monkeypatch):

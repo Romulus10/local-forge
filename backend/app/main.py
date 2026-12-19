@@ -346,22 +346,6 @@ async def update_card(card_id: int, body: CardUpdate) -> dict[str, Any]:
         title = body.title if body.title is not None else existing["title"]
         desc = body.description if body.description is not None else existing["description"]
         status = body.status if body.status is not None else existing["status"]
-        if status == "shipping" and existing["parent_card_id"] is not None:
-            raise HTTPException(
-                status_code=409,
-                detail=f"Subtask #{card_id} cannot be shipped; only top-level tasks can be shipped.",
-            )
-        if status == "shipping" and existing["status"] != "shipping":
-            incomplete_children = conn.execute(
-                "SELECT id, title, status FROM cards WHERE parent_card_id = ? AND status != 'done' ORDER BY id ASC",
-                (card_id,),
-            ).fetchall()
-            if incomplete_children:
-                names = ", ".join(f"#{child['id']} ({child['title']}: {child['status']})" for child in incomplete_children)
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"Card #{card_id} cannot be shipped until all subtasks are done: {names}",
-                )
         if status == "in_progress" and existing["status"] != "in_progress":
             unmet = get_unmet_blockers(conn, card_id)
             if unmet:
