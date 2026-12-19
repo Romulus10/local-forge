@@ -638,7 +638,7 @@ describe("Local Forge UI", () => {
     const parentSelect = parentCard.querySelector("select[aria-label='Card status']") as HTMLSelectElement;
     expect((parentSelect.querySelector("option[value='triage']") as HTMLOptionElement).disabled).toBe(false);
     expect((parentSelect.querySelector("option[value='breakdown']") as HTMLOptionElement).disabled).toBe(false);
-    expect(within(parentCard).getByRole("button", { name: "Ship" }).hasAttribute("disabled")).toBe(true);
+    expect(within(parentCard).getByTitle("Complete all subtasks before shipping").hasAttribute("disabled")).toBe(true);
 
     // Failed move reverts status and surfaces the 409 detail in the alert banner
     fireEvent.change(subtaskSelect, { target: { value: "triage" } });
