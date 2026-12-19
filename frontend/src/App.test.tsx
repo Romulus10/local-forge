@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 import { ReviewModal } from "./components/ReviewModal";
@@ -611,6 +611,10 @@ describe("Local Forge UI", () => {
     vi.mocked(api.updateCard).mockRejectedValueOnce(
       new Error(JSON.stringify({ detail: "Subtask #101 cannot move to Breakdown." }))
     );
+    vi.mocked(api.listCards).mockResolvedValueOnce([
+      { id: 100, project_id: 1, parent_card_id: null, title: "Decomposed Epic", description: "", status: "on_deck", priority: 0, created_at: "2026-01-01", updated_at: "2026-01-01" },
+      { id: 101, project_id: 1, parent_card_id: 100, title: "Atomic Step 1", description: "", status: "reviewing", priority: 101, created_at: "2026-01-01", updated_at: "2026-01-01" },
+    ]);
 
     render(<App />);
     await waitFor(() => expect(screen.getByText("CODEBASE MIND MAP")).toBeTruthy());
@@ -625,6 +629,9 @@ describe("Local Forge UI", () => {
     const subtaskTriageOpt = subtaskSelect.querySelector("option[value='triage']") as HTMLOptionElement;
     expect(subtaskBreakdownOpt.disabled).toBe(true);
     expect(subtaskTriageOpt.disabled).toBe(false);
+    expect((subtaskSelect.querySelector("option[value='shipping']") as HTMLOptionElement).disabled).toBe(true);
+    const reviewingSubtask = screen.getByText("Atomic Step 1").closest("[draggable='true']") as HTMLElement;
+    expect(within(reviewingSubtask).queryByRole("button", { name: "Ship" })).toBeNull();
 
     // Parent card #100 (no in_progress children) can move to both Triage and Breakdown
     const parentCard = screen.getByText("Decomposed Epic").closest("[draggable='true']") as HTMLElement;
@@ -639,7 +646,7 @@ describe("Local Forge UI", () => {
     );
     const revertedCard = screen.getByText("Atomic Step 1").closest("[draggable='true']") as HTMLElement;
     const revertedSelect = revertedCard.querySelector("select[aria-label='Card status']") as HTMLSelectElement;
-    expect(revertedSelect.value).toBe("on_deck");
+    expect(revertedSelect.value).toBe("reviewing");
 
     // In Global Kanban, Done card #206 has both Triage and Breakdown disabled
     fireEvent.click(screen.getByText("Global Kanban"));

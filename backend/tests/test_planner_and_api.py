@@ -283,6 +283,30 @@ def test_mindmap_file_edit_diff_and_review(tmp_path: Path) -> None:
     assert parent_after["status"] == "shipping"
 
 
+def test_subtask_cannot_be_shipped_but_top_level_task_can() -> None:
+    from app.db import get_conn, utc_now
+
+    client = TestClient(app)
+    now = utc_now()
+    with get_conn() as conn:
+        parent_id = conn.execute(
+            "INSERT INTO cards (project_id, title, status, created_at, updated_at) VALUES (1, 'Parent', 'reviewing', ?, ?)",
+            (now, now),
+        ).lastrowid
+        child_id = conn.execute(
+            "INSERT INTO cards (project_id, parent_card_id, title, status, created_at, updated_at) VALUES (1, ?, 'Subtask', 'reviewing', ?, ?)",
+            (parent_id, now, now),
+        ).lastrowid
+
+    child_ship = client.patch(f"/api/cards/{child_id}", json={"status": "shipping"})
+    parent_ship = client.patch(f"/api/cards/{parent_id}", json={"status": "shipping"})
+
+    assert child_ship.status_code == 409
+    assert "only top-level tasks can be shipped" in child_ship.json()["detail"].lower()
+    assert parent_ship.status_code == 200
+    assert parent_ship.json()["status"] == "shipping"
+
+
 def test_work_queue_orders_single_file(tmp_path, monkeypatch):
     from app import agent
     from app.db import get_conn, utc_now, init_db

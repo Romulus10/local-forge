@@ -346,6 +346,11 @@ async def update_card(card_id: int, body: CardUpdate) -> dict[str, Any]:
         title = body.title if body.title is not None else existing["title"]
         desc = body.description if body.description is not None else existing["description"]
         status = body.status if body.status is not None else existing["status"]
+        if status == "shipping" and existing["parent_card_id"] is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Subtask #{card_id} cannot be shipped; only top-level tasks can be shipped.",
+            )
         if status == "in_progress" and existing["status"] != "in_progress":
             unmet = get_unmet_blockers(conn, card_id)
             if unmet:
@@ -767,15 +772,17 @@ async def submit_card_review(card_id: int, body: ReviewSubmitRequest) -> dict[st
         if body.approve and not body.comments:
             # Approval enters the shipping stage, where the worker merges the
             # reviewed worktree and marks the card done after a successful ship.
-            conn.execute("UPDATE cards SET status = 'shipping', updated_at = ? WHERE id = ?", (now, card_id))
             parent_id = parent["parent_card_id"]
             if parent_id is not None:
+                conn.execute("UPDATE cards SET status = 'reviewing', updated_at = ? WHERE id = ?", (now, card_id))
                 siblings = conn.execute("SELECT status FROM cards WHERE parent_card_id = ?", (parent_id,)).fetchall()
                 if siblings and all(s["status"] in ("reviewing", "done") for s in siblings):
                     conn.execute(
                         "UPDATE cards SET status = 'reviewing', updated_at = ? WHERE id = ? AND status = 'on_deck'",
                         (now, parent_id),
                     )
+            else:
+                conn.execute("UPDATE cards SET status = 'shipping', updated_at = ? WHERE id = ?", (now, card_id))
 
     await emit({"type": "card_updated", "data": {"id": card_id}})
     await emit({"type": "queue_updated", "data": {}})

@@ -277,6 +277,25 @@ async def test_dirty_worktree_during_ship_returns_to_reviewing_without_retry(
 
 
 @pytest.mark.asyncio
+async def test_shipping_subtask_is_not_dispatched() -> None:
+    now = utc_now()
+    with get_conn() as conn:
+        parent_id = conn.execute(
+            "INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at) VALUES (1, 'Parent', '', 'reviewing', 0, ?, ?)",
+            (now, now),
+        ).lastrowid
+        child_id = conn.execute(
+            "INSERT INTO cards (project_id, parent_card_id, title, description, status, priority, created_at, updated_at) VALUES (1, ?, 'Subtask', '', 'shipping', 0, ?, ?)",
+            (parent_id, now, now),
+        ).lastrowid
+
+    assert await worker._next_job() is None
+    with get_conn() as conn:
+        child_status = conn.execute("SELECT status FROM cards WHERE id = ?", (child_id,)).fetchone()["status"]
+    assert child_status == "reviewing"
+
+
+@pytest.mark.asyncio
 async def test_triage_and_breakdown_failures_stay_in_column_instead_of_on_deck(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

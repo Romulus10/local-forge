@@ -51,6 +51,7 @@ function extractErrorMessage(err: unknown): string {
 }
 
 function isStatusOptionDisabled(card: Card, target: CardStatus, children: Card[]): boolean {
+  if (target === "shipping" && card.parent_card_id !== null) return true;
   if (target === card.status) return false;
   if (target !== "triage" && target !== "breakdown") return false;
   if (card.parent_card_id !== null && target === "breakdown") return true;
@@ -551,7 +552,7 @@ export default function KanbanBoard({
                           Code Review
                         </button>
                       )}
-                      {c.status === "reviewing" && (
+                      {c.status === "reviewing" && c.parent_card_id === null && (
                         <button
                           className="primary"
                           onClick={async (e) => {
