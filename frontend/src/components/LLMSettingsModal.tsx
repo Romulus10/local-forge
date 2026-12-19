@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   createLLMProvider,
   deleteLLMProvider,
@@ -29,6 +29,10 @@ const ROUTE_LABELS: Record<string, string> = {
 
 export const LLMSettingsModal: React.FC<Props> = ({ open, onClose }) => {
   const [tab, setTab] = useState<"providers" | "routing">("providers");
+  const dialogRef = useRef<HTMLElement>(null);
+  const previouslyFocusedRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const [providers, setProviders] = useState<LLMProvider[]>([]);
   const [routes, setRoutes] = useState<LLMRoute[]>([]);
   const [knownKeys, setKnownKeys] = useState<string[]>([]);
@@ -82,6 +86,50 @@ export const LLMSettingsModal: React.FC<Props> = ({ open, onClose }) => {
       setError(err instanceof Error ? err.message : "Failed to load LLM settings");
     }
   };
+
+  useEffect(() => {
+    if (!open) return;
+
+    previouslyFocusedRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const dialog = dialogRef.current;
+    const getFocusableElements = () =>
+      Array.from(dialog?.querySelectorAll<HTMLElement>(
+        'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      ) ?? []).filter((element) => element.getAttribute("aria-hidden") !== "true");
+
+    dialog?.focus();
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        onCloseRef.current();
+        return;
+      }
+      if (event.key !== "Tab") return;
+
+      const focusable = getFocusableElements();
+      if (focusable.length === 0) {
+        event.preventDefault();
+        dialog?.focus();
+        return;
+      }
+
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (event.shiftKey && (document.activeElement === first || document.activeElement === dialog)) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("keydown", handleKeyDown);
+      previouslyFocusedRef.current?.focus();
+    };
+  }, [open]);
 
   useEffect(() => {
     if (open) {
@@ -219,25 +267,28 @@ export const LLMSettingsModal: React.FC<Props> = ({ open, onClose }) => {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-      <div className="flex max-h-[90vh] w-full max-w-3xl flex-col rounded-xl border border-zinc-700 bg-zinc-900 text-zinc-100 shadow-2xl">
-        <div className="flex items-center justify-between border-b border-zinc-800 px-5 py-3">
-          <h2 className="text-base font-semibold">LLM Providers &amp; Routing</h2>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3 sm:p-6">
+      <section ref={dialogRef} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="llm-settings-title" className="flex max-h-[92dvh] w-full max-w-5xl min-w-0 flex-col overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--panel)] text-[var(--text)] shadow-2xl">
+        <div className="flex shrink-0 items-center justify-between gap-4 border-b border-[var(--border)] px-4 py-3 sm:px-6">
+          <div className="min-w-0">
+            <h2 id="llm-settings-title" className="text-base font-semibold">LLM Providers &amp; Routing</h2>
+            <p className="mt-0.5 text-xs text-[var(--muted)]">Manage model connections and per-workflow defaults.</p>
+          </div>
           <button
             onClick={onClose}
-            className="rounded px-2 py-1 text-xs text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+            className="shrink-0 rounded border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--muted)] hover:bg-[var(--elevated)] hover:text-[var(--text)]"
           >
             Close
           </button>
         </div>
 
-        <div className="flex gap-2 border-b border-zinc-800 px-5 pt-2">
+        <div className="flex shrink-0 gap-2 border-b border-[var(--border)] px-4 pt-2 sm:px-6">
           <button
             onClick={() => setTab("providers")}
             className={`border-b-2 px-3 py-1.5 text-xs font-medium ${
               tab === "providers"
-                ? "border-indigo-500 text-indigo-400"
-                : "border-transparent text-zinc-400 hover:text-zinc-200"
+                ? "border-[var(--amber)] text-[var(--amber)]"
+                : "border-transparent text-[var(--muted)] hover:text-[var(--text)]"
             }`}
           >
             Providers ({providers.length})
@@ -246,17 +297,17 @@ export const LLMSettingsModal: React.FC<Props> = ({ open, onClose }) => {
             onClick={() => setTab("routing")}
             className={`border-b-2 px-3 py-1.5 text-xs font-medium ${
               tab === "routing"
-                ? "border-indigo-500 text-indigo-400"
-                : "border-transparent text-zinc-400 hover:text-zinc-200"
+                ? "border-[var(--amber)] text-[var(--amber)]"
+                : "border-transparent text-[var(--muted)] hover:text-[var(--text)]"
             }`}
           >
             Column Routing ({routes.length})
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-5 space-y-4">
+        <div className="min-h-0 flex-1 space-y-4 overflow-x-hidden overflow-y-auto p-4 sm:p-6">
           {error && (
-            <div className="rounded border border-red-800 bg-red-950/60 px-3 py-2 text-xs text-red-300">
+            <div role="alert" className="break-words rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-sm text-[var(--red)]">
               {error}
             </div>
           )}
@@ -264,50 +315,52 @@ export const LLMSettingsModal: React.FC<Props> = ({ open, onClose }) => {
           {tab === "providers" ? (
             <>
               <div className="space-y-2">
+                {providers.length === 0 && <p className="rounded-lg border border-dashed border-[var(--border)] p-4 text-sm text-[var(--muted)]">No providers configured yet. Add one below to get started.</p>}
                 {providers.map((p) => (
                   <div
                     key={p.id}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-950/60 p-3"
+                    className="flex min-w-0 flex-col justify-between gap-3 rounded-lg border border-[var(--border)] bg-[var(--bg)] p-3 sm:flex-row sm:items-center"
                   >
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <span className="text-sm font-medium">{p.name}</span>
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        <span className="break-words text-sm font-medium">{p.name}</span>
                         {p.is_default && (
-                          <span className="rounded bg-indigo-500/20 px-1.5 py-0.5 text-[10px] text-indigo-300">
+                          <span className="rounded bg-[var(--amber)]/15 px-1.5 py-0.5 text-[10px] text-[var(--amber)]">
                             Default
                           </span>
                         )}
                         {p.has_api_key && (
-                          <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                          <span className="max-w-full truncate rounded bg-[var(--elevated)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">
                             Key: {p.api_key_masked}
                           </span>
                         )}
                       </div>
-                      <div className="truncate text-xs text-zinc-400">
-                        {p.base_url} • Model: {p.default_model || "(none)"} • Ctx: {p.ctx_size}
+                      <div className="mt-1 break-all text-xs leading-relaxed text-[var(--muted)]">
+                        <span className="block">{p.base_url}</span>
+                        <span className="block">Model: {p.default_model || "(none)"} · Context: {p.ctx_size}</span>
                       </div>
                       {testResults[p.id] && (
                         <div
                           className={`mt-1 text-[11px] ${
-                            testResults[p.id].ok ? "text-emerald-400" : "text-red-400"
+                            testResults[p.id].ok ? "text-[var(--green)]" : "text-[var(--red)]"
                           }`}
                         >
                           {testResults[p.id].msg}
                         </div>
                       )}
                     </div>
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                       <button
                         type="button"
                         onClick={() => handleTestProvider(p.id)}
-                        className="rounded border border-zinc-700 px-2 py-1 text-xs hover:bg-zinc-800"
+                        className="rounded border border-[var(--border)] px-2 py-1 text-xs hover:bg-[var(--elevated)]"
                       >
                         Test
                       </button>
                       <button
                         type="button"
                         onClick={() => handleEditProvider(p)}
-                        className="rounded border border-zinc-700 px-2 py-1 text-xs hover:bg-zinc-800"
+                        className="rounded border border-[var(--border)] px-2 py-1 text-xs hover:bg-[var(--elevated)]"
                       >
                         Edit
                       </button>
@@ -315,7 +368,7 @@ export const LLMSettingsModal: React.FC<Props> = ({ open, onClose }) => {
                         type="button"
                         disabled={providers.length <= 1}
                         onClick={() => handleDeleteProvider(p.id)}
-                        className="rounded border border-red-900/60 px-2 py-1 text-xs text-red-400 hover:bg-red-950/50 disabled:opacity-40"
+                        className="rounded border border-red-500/40 px-2 py-1 text-xs text-[var(--red)] hover:bg-red-500/10 disabled:opacity-40"
                       >
                         Delete
                       </button>
@@ -326,36 +379,36 @@ export const LLMSettingsModal: React.FC<Props> = ({ open, onClose }) => {
 
               <form
                 onSubmit={handleSaveProvider}
-                className="space-y-3 rounded-lg border border-zinc-800 bg-zinc-950/40 p-4"
+                className="min-w-0 space-y-4 rounded-lg border border-[var(--border)] bg-[var(--elevated)]/50 p-4"
               >
                 <div className="flex items-center justify-between">
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--muted)]">
                     {editingId !== null ? "Edit Provider" : "Add OpenAI-Compatible Provider"}
                   </h3>
                   {editingId !== null && (
                     <button
                       type="button"
                       onClick={resetForm}
-                      className="text-xs text-zinc-400 hover:text-zinc-200"
+                      className="text-xs text-[var(--muted)] hover:text-[var(--text)]"
                     >
                       Cancel Edit
                     </button>
                   )}
                 </div>
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2">
                   <input
                     required
                     placeholder="Name (e.g. OpenRouter)"
                     value={name}
                     onChange={(e) => setName(e.target.value)}
-                    className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs"
+                    className="w-full min-w-0 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm"
                   />
                   <input
                     required
                     placeholder="Base URL (e.g. https://openrouter.ai/api/v1)"
                     value={baseUrl}
                     onChange={(e) => setBaseUrl(e.target.value)}
-                    className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs"
+                    className="w-full min-w-0 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm"
                   />
                   <input
                     type="password"
@@ -366,13 +419,13 @@ export const LLMSettingsModal: React.FC<Props> = ({ open, onClose }) => {
                     }
                     value={apiKey}
                     onChange={(e) => setApiKey(e.target.value)}
-                    className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs"
+                    className="w-full min-w-0 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm"
                   />
                   <input
                     placeholder="Default Model (e.g. anthropic/claude-3.5-sonnet)"
                     value={defaultModel}
                     onChange={(e) => setDefaultModel(e.target.value)}
-                    className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs"
+                    className="w-full min-w-0 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm"
                   />
                   <input
                     type="number"
@@ -380,9 +433,9 @@ export const LLMSettingsModal: React.FC<Props> = ({ open, onClose }) => {
                     placeholder="Context Size (e.g. 16384)"
                     value={ctxSize}
                     onChange={(e) => setCtxSize(e.target.value)}
-                    className="rounded border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs"
+                    className="w-full min-w-0 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm"
                   />
-                  <label className="flex items-center gap-2 text-xs text-zinc-300">
+                  <label className="flex min-w-0 items-center gap-2 text-sm text-[var(--text)]">
                     <input
                       type="checkbox"
                       checked={isDefault}
@@ -394,14 +447,15 @@ export const LLMSettingsModal: React.FC<Props> = ({ open, onClose }) => {
                 <button
                   type="submit"
                   disabled={savingProvider}
-                  className="rounded bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+                  className="primary rounded px-4 py-2 text-sm font-medium disabled:opacity-50"
                 >
                   {savingProvider ? "Saving..." : editingId !== null ? "Update Provider" : "Add Provider"}
                 </button>
               </form>
             </>
           ) : (
-            <div className="space-y-2">
+            <div className="space-y-3">
+              {knownKeys.length === 0 && <p className="rounded-lg border border-dashed border-[var(--border)] p-4 text-sm text-[var(--muted)]">No routing options are available.</p>}
               {knownKeys.map((key) => {
                 const draft = routeDrafts[key];
                 const isOverridden = routes.some((r) => r.route_key === key);
@@ -409,12 +463,12 @@ export const LLMSettingsModal: React.FC<Props> = ({ open, onClose }) => {
                 return (
                   <div
                     key={key}
-                    className="flex flex-wrap items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-950/60 p-3"
+                    className="grid min-w-0 grid-cols-1 items-center gap-3 rounded-lg border border-[var(--border)] bg-[var(--bg)] p-3 sm:grid-cols-2 lg:grid-cols-[minmax(10rem,1fr)_minmax(10rem,1fr)_minmax(8rem,1.4fr)_minmax(6rem,0.65fr)_auto]"
                   >
-                    <div className="w-40 text-xs font-medium">
+                    <div className="min-w-0 text-sm font-medium">
                       {ROUTE_LABELS[key] || key}
                       {!isOverridden && (
-                        <span className="ml-1.5 text-[10px] text-zinc-500">(inherited)</span>
+                        <span className="ml-1.5 text-xs text-[var(--muted)]">(inherited)</span>
                       )}
                     </div>
                     {draft && (
@@ -435,7 +489,7 @@ export const LLMSettingsModal: React.FC<Props> = ({ open, onClose }) => {
                               },
                             }));
                           }}
-                          className="rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs"
+                          className="w-full min-w-0 rounded-lg border border-[var(--border)] bg-[var(--panel)] px-3 py-2 text-sm"
                         >
                           {providers.map((p) => (
                             <option key={p.id} value={p.id}>
@@ -455,7 +509,7 @@ export const LLMSettingsModal: React.FC<Props> = ({ open, onClose }) => {
                               [key]: { ...prev[key], model_name: e.target.value },
                             }))
                           }
-                          className="min-w-[180px] flex-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs"
+                          className="w-full min-w-0 rounded-lg border border-[var(--border)] bg-[var(--panel)] px-3 py-2 text-sm"
                         />
                         <datalist id={`models-${key}-${draft.provider_id}`}>
                           {models.map((m) => (
@@ -472,12 +526,12 @@ export const LLMSettingsModal: React.FC<Props> = ({ open, onClose }) => {
                               [key]: { ...prev[key], ctx_size: e.target.value },
                             }))
                           }
-                          className="w-24 rounded border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs"
+                          className="w-full min-w-0 rounded-lg border border-[var(--border)] bg-[var(--panel)] px-3 py-2 text-sm"
                         />
                         <button
                           type="button"
                           onClick={() => handleSaveRoute(key)}
-                          className="rounded bg-indigo-600 px-2.5 py-1 text-xs text-white hover:bg-indigo-500"
+                          className="primary rounded px-3 py-2 text-sm"
                         >
                           Save
                         </button>
@@ -485,7 +539,7 @@ export const LLMSettingsModal: React.FC<Props> = ({ open, onClose }) => {
                           <button
                             type="button"
                             onClick={() => handleResetRoute(key)}
-                            className="rounded border border-zinc-700 px-2 py-1 text-xs text-zinc-400 hover:bg-zinc-800"
+                            className="rounded border border-[var(--border)] px-3 py-2 text-sm text-[var(--muted)] hover:bg-[var(--elevated)]"
                           >
                             Reset
                           </button>
@@ -498,7 +552,7 @@ export const LLMSettingsModal: React.FC<Props> = ({ open, onClose }) => {
             </div>
           )}
         </div>
-      </div>
+      </section>
     </div>
   );
 };
