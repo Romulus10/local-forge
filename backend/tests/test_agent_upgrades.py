@@ -136,6 +136,12 @@ async def test_kanban_ready_only_execution_retry_worktree_and_parent_auto_advanc
 
     assert any("[deterministic verify: FAIL]" in m for m in msgs)
     assert any("[deterministic verify: PASS]" in m for m in msgs)
+    with get_conn() as conn:
+        verify_memories = conn.execute(
+            "SELECT content FROM memories WHERE source_card_id = ? AND tags LIKE '%verify,failure,gotcha%'",
+            (ready_card["id"],),
+        ).fetchall()
+    assert verify_memories == []
     assert updated_child["status"] == "reviewing"
     assert updated_parent["status"] == "reviewing"
 

@@ -464,13 +464,13 @@ async def execute_kanban_card(card: Any) -> None:
             retry_transcript = await run_agent_turn(project_id, card_id, fix_prompt, used_skill_ids=used_skills)
             transcript += "\n" + retry_transcript
             verify_passed, v_res2 = await _run_deterministic_verify(project_id, card_id, verify_cmd)
-            try:  # learn from the failure (zero LLM): what broke, and whether the retry fixed it
-                paths = extract_existing_paths(first_fail or "", repo_path)
-                outcome = "then fixed on retry" if verify_passed else "and was NOT fixed on retry"
-                add_memory(project_id, f"Verify `{verify_cmd}` failed ({outcome}) while doing '{card['title']}'. "
-                           f"Output tail: {(first_fail or '')[-300:]}", "verify,failure,gotcha", card_id, paths, repo_path)
-            except Exception:
-                pass
+            if not verify_passed:
+                try:  # learn from failures only when verification remains broken
+                    paths = extract_existing_paths(first_fail or "", repo_path)
+                    add_memory(project_id, f"Verify `{verify_cmd}` failed and was NOT fixed on retry while doing '{card['title']}'. "
+                               f"Output tail: {(first_fail or '')[-300:]}", "verify,failure,gotcha", card_id, paths, repo_path)
+                except Exception:
+                    pass
 
     # Auto-commit completed subtask changes onto the parent worktree branch
     commit_sha = await asyncio.to_thread(auto_commit_subtask, card_id, card["title"])
