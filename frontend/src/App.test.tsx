@@ -633,11 +633,12 @@ describe("Local Forge UI", () => {
     const reviewingSubtask = screen.getByText("Atomic Step 1").closest("[draggable='true']") as HTMLElement;
     expect(within(reviewingSubtask).queryByRole("button", { name: "Ship" })).toBeNull();
 
-    // Parent card #100 (no in_progress children) can move to both Triage and Breakdown
+    // Parent card #100 can move to Triage and Breakdown, but cannot ship before its child is done.
     const parentCard = screen.getByText("Decomposed Epic").closest("[draggable='true']") as HTMLElement;
     const parentSelect = parentCard.querySelector("select[aria-label='Card status']") as HTMLSelectElement;
     expect((parentSelect.querySelector("option[value='triage']") as HTMLOptionElement).disabled).toBe(false);
     expect((parentSelect.querySelector("option[value='breakdown']") as HTMLOptionElement).disabled).toBe(false);
+    expect(within(parentCard).getByRole("button", { name: "Ship" }).hasAttribute("disabled")).toBe(true);
 
     // Failed move reverts status and surfaces the 409 detail in the alert banner
     fireEvent.change(subtaskSelect, { target: { value: "triage" } });
