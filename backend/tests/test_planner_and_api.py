@@ -303,8 +303,37 @@ def test_subtask_cannot_be_shipped_but_top_level_task_can() -> None:
 
     assert child_ship.status_code == 409
     assert "only top-level tasks can be shipped" in child_ship.json()["detail"].lower()
-    assert parent_ship.status_code == 200
-    assert parent_ship.json()["status"] == "shipping"
+    assert parent_ship.status_code == 409
+    assert "until all subtasks are done" in parent_ship.json()["detail"].lower()
+
+    with get_conn() as conn:
+        conn.execute("UPDATE cards SET status = 'done' WHERE id = ?", (child_id,))
+    completed_parent_ship = client.patch(f"/api/cards/{parent_id}", json={"status": "shipping"})
+    assert completed_parent_ship.status_code == 200
+    assert completed_parent_ship.json()["status"] == "shipping"
+
+    leaf_ship = client.patch(f"/api/cards/{child_id}", json={"status": "shipping"})
+    assert leaf_ship.status_code == 409
+
+
+def test_parent_cannot_ship_while_any_subtask_is_incomplete() -> None:
+    from app.db import get_conn, utc_now
+
+    client = TestClient(app)
+    now = utc_now()
+    with get_conn() as conn:
+        parent_id = conn.execute(
+            "INSERT INTO cards (project_id, title, status, created_at, updated_at) VALUES (1, 'Parent', 'reviewing', ?, ?)",
+            (now, now),
+        ).lastrowid
+        conn.executemany(
+            "INSERT INTO cards (project_id, parent_card_id, title, status, created_at, updated_at) VALUES (1, ?, ?, ?, ?, ?)",
+            [(parent_id, "Done child", "done", now, now), (parent_id, "Open child", "reviewing", now, now)],
+        )
+
+    response = client.patch(f"/api/cards/{parent_id}", json={"status": "shipping"})
+    assert response.status_code == 409
+    assert "open child" in response.json()["detail"].lower()
 
 
 def test_work_queue_orders_single_file(tmp_path, monkeypatch):

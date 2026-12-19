@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 import { ReviewModal } from "./components/ReviewModal";
@@ -630,20 +630,15 @@ describe("Local Forge UI", () => {
     expect(subtaskBreakdownOpt.disabled).toBe(true);
     expect(subtaskTriageOpt.disabled).toBe(false);
     expect((subtaskSelect.querySelector("option[value='shipping']") as HTMLOptionElement).disabled).toBe(true);
-    const reviewingSubtask = screen.getByText("Atomic Step 1").closest("[draggable='true']") as HTMLElement;
-    expect(within(reviewingSubtask).queryByRole("button", { name: "Ship" })).toBeNull();
-
-    // Parent card #100 (no in_progress children) can move to both Triage and Breakdown
+    // Parent card #100 can move to both Triage and Breakdown.
     const parentCard = screen.getByText("Decomposed Epic").closest("[draggable='true']") as HTMLElement;
     const parentSelect = parentCard.querySelector("select[aria-label='Card status']") as HTMLSelectElement;
     expect((parentSelect.querySelector("option[value='triage']") as HTMLOptionElement).disabled).toBe(false);
     expect((parentSelect.querySelector("option[value='breakdown']") as HTMLOptionElement).disabled).toBe(false);
 
-    // Failed move reverts status and surfaces the 409 detail in the alert banner
+    // Failed move reverts status and surfaces the 409 detail in the alert banner.
     fireEvent.change(subtaskSelect, { target: { value: "triage" } });
-    await waitFor(() =>
-      expect(screen.getByRole("alert").textContent).toContain("Subtask #101 cannot move to Breakdown.")
-    );
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("Subtask #101 cannot move to Breakdown."));
     const revertedCard = screen.getByText("Atomic Step 1").closest("[draggable='true']") as HTMLElement;
     const revertedSelect = revertedCard.querySelector("select[aria-label='Card status']") as HTMLSelectElement;
     expect(revertedSelect.value).toBe("reviewing");

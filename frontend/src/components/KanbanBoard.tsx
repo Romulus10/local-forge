@@ -336,7 +336,8 @@ export default function KanbanBoard({
             {colCards
               .map((c) => {
                 const children = cards.filter((ch) => ch.parent_card_id === c.id);
-                const doneChildren = children.filter((ch) => ch.status === "done" || ch.status === "reviewing").length;
+                const doneChildren = children.filter((ch) => ch.status === "done").length;
+                const incompleteChildren = children.filter((ch) => ch.status !== "done");
                 const onDeckChildren = children.filter((ch) => ch.status === "on_deck");
                 const projectName = c.project_name || projectNamesById.get(c.project_id) || `Project #${c.project_id}`;
                 const tagColor = projectTagColor(c.project_id);
@@ -555,6 +556,8 @@ export default function KanbanBoard({
                       {c.status === "reviewing" && c.parent_card_id === null && (
                         <button
                           className="primary"
+                          disabled={incompleteChildren.length > 0}
+                          title={incompleteChildren.length > 0 ? "Complete all subtasks before shipping" : "Ship task"}
                           onClick={async (e) => {
                             e.stopPropagation();
                             const prevStatus = c.status;
