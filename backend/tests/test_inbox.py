@@ -128,7 +128,7 @@ async def test_triage_breakdown_and_execution_emit_inbox_reports(monkeypatch: py
     assert "breakdown" in cats_plan
 
     # Promote and execute child -> it completes on the shared parent worktree.
-    # Ship is only available from the top-level task.
+    # Shipping any card pushes the shared worktree's current branch.
     client.post(f"/api/cards/{epic['id']}/promote-subtasks")
     cards = client.get("/api/projects/1/cards").json()
     ready_child = next(c for c in cards if c["id"] == children[0]["id"])
@@ -139,9 +139,9 @@ async def test_triage_breakdown_and_execution_emit_inbox_reports(monkeypatch: py
     )
     assert child_review.status_code == 200
     child_ship = client.patch(f"/api/cards/{ready_child['id']}", json={"status": "shipping"})
-    assert child_ship.status_code == 409
+    assert child_ship.status_code == 200
     child_card = client.get("/api/projects/1/cards").json()
-    assert next(c for c in child_card if c["id"] == ready_child["id"])["status"] == "reviewing"
+    assert next(c for c in child_card if c["id"] == ready_child["id"])["status"] == "shipping"
     assert next(c for c in child_card if c["id"] == epic["id"])["status"] == "reviewing"
     inbox_final = client.get("/api/inbox").json()
     categories = {i["category"] for i in inbox_final}

@@ -629,7 +629,7 @@ describe("Local Forge UI", () => {
     const subtaskTriageOpt = subtaskSelect.querySelector("option[value='triage']") as HTMLOptionElement;
     expect(subtaskBreakdownOpt.disabled).toBe(true);
     expect(subtaskTriageOpt.disabled).toBe(false);
-    expect((subtaskSelect.querySelector("option[value='shipping']") as HTMLOptionElement).disabled).toBe(true);
+    expect((subtaskSelect.querySelector("option[value='shipping']") as HTMLOptionElement).disabled).toBe(false);
     // Parent card #100 can move to both Triage and Breakdown.
     const parentCard = screen.getByText("Decomposed Epic").closest("[draggable='true']") as HTMLElement;
     const parentSelect = parentCard.querySelector("select[aria-label='Card status']") as HTMLSelectElement;

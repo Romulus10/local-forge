@@ -44,26 +44,25 @@ function renderBoard(cards: Card[]) {
   );
 }
 
-describe("KanbanBoard parent shipping eligibility", () => {
+describe("KanbanBoard shipping", () => {
   afterEach(cleanup);
 
-  it("disables parent shipping while a child is incomplete", () => {
+  it("allows shipping a parent while a child is incomplete", () => {
     renderBoard([parent, child]);
-    const shipButton = screen.getByTitle("Complete all subtasks before shipping");
-    expect((shipButton as HTMLButtonElement).disabled).toBe(true);
+    const shipButton = screen.getAllByTitle("Ship task")[0];
+    expect((shipButton as HTMLButtonElement).disabled).toBe(false);
   });
 
-  it("allows parent shipping when every child is done", () => {
-    renderBoard([parent, { ...child, status: "done" }]);
-    const shipButton = screen.getByTitle("Ship task");
-    expect((shipButton as HTMLButtonElement).disabled).toBe(false);
+  it("shows a ship action for subtasks", () => {
+    renderBoard([parent, child]);
+    expect(screen.getAllByTitle("Ship task")).toHaveLength(2);
   });
 
   it("ships an eligible parent when clicked", async () => {
     const { api } = await import("../api");
     vi.mocked(api.updateCard).mockResolvedValue({ ...parent, status: "shipping" });
-    renderBoard([parent, { ...child, status: "done" }]);
-    fireEvent.click(screen.getByTitle("Ship task"));
-    await waitFor(() => expect(api.updateCard).toHaveBeenCalledWith(parent.id, { status: "shipping" }));
+    renderBoard([parent, child]);
+    fireEvent.click(screen.getAllByTitle("Ship task")[1]);
+    await waitFor(() => expect(api.updateCard).toHaveBeenCalledWith(child.id, { status: "shipping" }));
   });
 });

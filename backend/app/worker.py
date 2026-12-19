@@ -198,13 +198,6 @@ def _next_eligible_jobs_sync() -> list[dict[str, Any]]:
         ).fetchall()
         for row in rows:
             status = row["status"]
-            if status == "shipping" and row["parent_card_id"] is not None:
-                logger.warning("Skipping subtask #%s queued for shipping", row["id"])
-                conn.execute(
-                    "UPDATE cards SET status = 'reviewing', updated_at = ? WHERE id = ? AND status = 'shipping'",
-                    (utc_now(), row["id"]),
-                )
-                continue
             if is_card_active(row["id"]):
                 continue
             if status in ("ready", "in_progress") and not execution_enabled:
