@@ -7,6 +7,7 @@ from app.agent import execute_kanban_card
 from app.main import app
 from app.planner import decompose_breakdown_card, run_triage_discovery
 from app.tools import execute_tool
+from app.db import get_conn
 
 
 def test_send_inbox_report_tool_and_rest_lifecycle(tmp_path: Path) -> None:
@@ -126,15 +127,25 @@ async def test_triage_breakdown_and_execution_emit_inbox_reports(monkeypatch: py
     assert "triage" in cats_plan
     assert "breakdown" in cats_plan
 
-    # Promote and execute child -> generates both task 'review' report and parent 'epic' report
+    # Promote and execute child -> it completes on the shared parent worktree.
+    # Ship is only available from the top-level task.
     client.post(f"/api/cards/{epic['id']}/promote-subtasks")
     cards = client.get("/api/projects/1/cards").json()
     ready_child = next(c for c in cards if c["id"] == children[0]["id"])
     await execute_kanban_card(ready_child)
-
+    child_review = client.post(
+        f"/api/cards/{ready_child['id']}/review",
+        json={"comments": [], "approve": True},
+    )
+    assert child_review.status_code == 200
+    child_ship = client.patch(f"/api/cards/{ready_child['id']}", json={"status": "shipping"})
+    assert child_ship.status_code == 409
+    child_card = client.get("/api/projects/1/cards").json()
+    assert next(c for c in child_card if c["id"] == ready_child["id"])["status"] == "reviewing"
+    assert next(c for c in child_card if c["id"] == epic["id"])["status"] == "reviewing"
     inbox_final = client.get("/api/inbox").json()
     categories = {i["category"] for i in inbox_final}
-    assert {"triage", "breakdown", "review", "epic"}.issubset(categories)
+    assert {"triage", "breakdown"}.issubset(categories)
 
 
 def test_archive_read_and_unarchive_inbox_items() -> None:

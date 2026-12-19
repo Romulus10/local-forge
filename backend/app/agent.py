@@ -642,6 +642,8 @@ async def ship_kanban_card(card: dict[str, Any]) -> None:
     project_id = card["project_id"]
 
     try:
+        if card.get("parent_card_id") is not None:
+            raise RuntimeError("Subtasks cannot be shipped directly; ship the top-level task to push the whole worktree.")
         root_info = await asyncio.to_thread(get_root_card, card_id)
         repo_path = await asyncio.to_thread(ensure_parent_branch, card_id)
         root_info = await asyncio.to_thread(get_root_card, card_id)
