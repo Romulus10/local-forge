@@ -909,34 +909,91 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
         )
 
     # ------------------------------------------------------------------
-    # Pass 4/4: Final Plan Refinement & Enrichment (tool-free)
+    # Pass 4/5: Devil's Advocate Review (edge cases, breaking changes, deps)
     # ------------------------------------------------------------------
-    await _update_triage_stage(card_id, "Triage 4/4: Refining Plan")
+    await _update_triage_stage(card_id, "Triage 4/5: Devil's Advocate")
     await _emit_card_message(
         project_id,
         card_id,
         "user",
-        "[Triage Pass 4/4 · Finalizing Implementation Notes]\nMerging draft plan, review critique, and follow-up code findings.",
+        "[Triage Pass 4/5 · Devil's Advocate Review]\nStress-testing the plan for edge cases, breaking changes, and missing dependencies.",
+    )
+    pass4_da_system = (
+        f"You are an adversarial Staff Engineer playing Devil's Advocate on a proposed implementation plan for project '{proj['name']}' (Triage Pass 4 of 5).\n"
+        "Your job is to try to BREAK this plan before it is finalized. Specifically check for:\n"
+        "1. Edge cases & failure modes (null/empty inputs, concurrency/race conditions, partial failures, state transitions, error paths).\n"
+        "2. Breaking changes (API contracts, DB schemas/migrations, existing callers, backward compatibility, UI regressions).\n"
+        "3. Missing dependencies or ordering hazards (packages, env vars, config, cross-module assumptions, circular imports).\n"
+        "You have read-only tools (search_code, read_file, list_files) to verify any risky assumptions. "
+        "Call finish_task(summary) with a concise, bulleted list of concrete risks, edge cases, and required mitigations."
+    )
+    pass4_da_user = (
+        f"Ticket: {title}\n"
+        f"Initial Details: {base_desc or '(none provided)'}\n\n"
+        f"{prior_context_block}"
+        f"Draft Implementation Plan (Pass 2):\n{(draft_plan or discovery_notes or '(empty draft)')[:6500]}\n\n"
+        f"Gap Review Critique (Pass 3):\n{critique_notes or '(none)'}\n\n"
+        "Stress-test this plan for edge cases, breaking changes, and missing dependencies, then call finish_task(summary)."
+    )
+    devils_advocate_notes = ""
+    try:
+        devils_advocate_notes = await _run_readonly_pass(
+            project_id=project_id,
+            card_id=card_id,
+            project_path=workspace_path,
+            pass_tag="pass4",
+            system_msg=pass4_da_system,
+            user_msg=pass4_da_user,
+            max_tool_steps=max(1, settings.triage_followup_steps),
+            ledger=ledger,
+            on_token=_on_token,
+            require_inspection=False,
+            finalize_prompt=(
+                "Stop using tools. Write a concise bulleted list of edge cases, breaking changes, "
+                "missing dependencies, and concrete mitigations to fold into the final plan."
+            ),
+        )
+    except Exception as exc:
+        await _emit_card_message(project_id, card_id, "assistant", f"[Triage Pass 4/5 warning] Devil's Advocate pass skipped: {exc}")
+
+    if devils_advocate_notes:
+        await _emit_card_message(
+            project_id,
+            card_id,
+            "assistant",
+            f"[Triage Pass 4/5 Devil's Advocate]\n{devils_advocate_notes[:1800]}",
+        )
+
+    # ------------------------------------------------------------------
+    # Pass 5/5: Final Plan Refinement & Enrichment (tool-free)
+    # ------------------------------------------------------------------
+    await _update_triage_stage(card_id, "Triage 5/5: Refining Plan")
+    await _emit_card_message(
+        project_id,
+        card_id,
+        "user",
+        "[Triage Pass 5/5 · Finalizing Implementation Notes]\nMerging draft plan, gap critique, devil's advocate risks, and follow-up code findings.",
     )
     pass3_evidence = ledger.format_for_prompt(max_chars=6000, pass_filter="pass3")
+    pass4_evidence = ledger.format_for_prompt(max_chars=4000, pass_filter="pass4")
     has_pass3_reads = any(e["pass"] == "pass3" for e in ledger.entries)
-    extra_evidence_block = (
-        f"Newly Inspected Code Evidence (Pass 3):\n{pass3_evidence}\n\n"
-        if has_pass3_reads
-        else (
-            f"Key Inspected Code Evidence (Pass 1):\n{ledger.format_for_prompt(max_chars=6000)}\n\n"
-            if not _is_substantive_plan(draft_plan, title)
-            else ""
-        )
-    )
+    has_pass4_reads = any(e["pass"] == "pass4" for e in ledger.entries)
+    extra_evidence_parts: list[str] = []
+    if has_pass3_reads:
+        extra_evidence_parts.append(f"Newly Inspected Code Evidence (Pass 3):\n{pass3_evidence}\n\n")
+    if has_pass4_reads:
+        extra_evidence_parts.append(f"Newly Inspected Code Evidence (Pass 4):\n{pass4_evidence}\n\n")
+    if not extra_evidence_parts and not _is_substantive_plan(draft_plan, title):
+        extra_evidence_parts.append(f"Key Inspected Code Evidence (Pass 1):\n{ledger.format_for_prompt(max_chars=6000)}\n\n")
+    extra_evidence_block = "".join(extra_evidence_parts)
     pass4_goal = (
         "focused, directly executable technical specification for this atomic subtask (it will return to On Deck without further splitting)."
         if is_subtask
         else "deeply filled-out technical specification ready for Breakdown into atomic coding subtasks."
     )
     pass4_system = (
-        f"You are a Senior Staff Software Architect producing the FINAL authoritative Implementation Notes for project '{proj['name']}' (Triage Pass 4 of 4).\n"
-        f"Merge the Draft Plan, the Principal Engineer's Review Critique, and any newly inspected code into a single cohesive, {pass4_goal}\n"
+        f"You are a Senior Staff Software Architect producing the FINAL authoritative Implementation Notes for project '{proj['name']}' (Triage Pass 5 of 5).\n"
+        f"Merge the Draft Plan, the Principal Engineer's Gap Critique, the Devil's Advocate Risks, and any newly inspected code into a single cohesive, {pass4_goal}\n"
         "Strict rules:\n"
         "- Respond ONLY in clean Markdown with no preamble ('Here is the updated plan...') and NO tool calls.\n"
         "- Every section must be concrete and substantive: cite exact file paths, function/class/component names, "
@@ -949,7 +1006,8 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
         f"Initial Details: {base_desc or '(none provided)'}\n\n"
         f"{prior_context_block}"
         f"Draft Implementation Plan (Pass 2):\n{(draft_plan or discovery_notes or '(no draft produced)')[:8000]}\n\n"
-        f"Review Critique & Additions (Pass 3):\n{critique_notes or '(no additional critique notes)'}\n\n"
+        f"Gap Review Critique & Additions (Pass 3):\n{critique_notes or '(no additional critique notes)'}\n\n"
+        f"Devil's Advocate Risks & Mitigations (Pass 4):\n{devils_advocate_notes or '(no additional risks identified)'}\n\n"
         f"{extra_evidence_block}"
         "Produce the final, complete, thoroughly filled-out Implementation Plan in clean Markdown."
     )
@@ -968,7 +1026,7 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
                 on_token=_on_token,
             )
     except Exception as exc:
-        await _emit_card_message(project_id, card_id, "assistant", f"[Triage Pass 4/4 warning] Refinement pass failed: {exc}")
+        await _emit_card_message(project_id, card_id, "assistant", f"[Triage Pass 5/5 warning] Refinement pass failed: {exc}")
 
     # ------------------------------------------------------------------
     # Select the richest valid plan (never regress from a good draft!)
@@ -1117,6 +1175,51 @@ async def decompose_breakdown_card(card_id: int) -> list[dict[str, Any]]:
             parsed_items = None
 
     items: list[dict[str, Any]] = [it for it in parsed_items if isinstance(it, dict)] if isinstance(parsed_items, list) else []
+    if items:
+        await _emit_card_message(
+            project_id,
+            card_id,
+            "user",
+            "[Breakdown Pass 2/2 · Subtask Plan Review]\nReviewing proposed subtasks for completeness, dependency ordering, scope overlap, and alignment with the Triage plan.",
+        )
+        review_prompt = (
+            "You are a Staff Engineer reviewing a proposed subtask breakdown before subtasks are created.\n"
+            "Check the proposed JSON subtask list against the Fleshed-Out Plan and Preserved Subtasks for:\n"
+            "1. Completeness: every requirement, edge-case mitigation, and test from the Fleshed-Out Plan is covered.\n"
+            "2. Dependency ordering: `depends_on` indices are valid 0-based integers referencing earlier/other subtasks, acyclic, and logically ordered.\n"
+            "3. Scope & atomicity: no duplicate or overlapping subtasks, and no overly broad subtasks that should be split.\n"
+            "4. Alignment: no duplication of any Preserved Subtasks.\n\n"
+            f"{preserved_block}"
+            f"Parent Ticket: {title}\n"
+            f"Fleshed-Out Plan:\n{description}\n\n"
+            f"Proposed Subtasks (Pass 1):\n{json.dumps(items, indent=2)}\n\n"
+            "Return the final, refined JSON array (same schema). If no changes are needed, return the array as-is.\n"
+            "Respond ONLY with a JSON array."
+        )
+        try:
+            review_resp = await chat_completion(
+                [{"role": "user", "content": review_prompt}],
+                temperature=0.1,
+                max_tokens=2560,
+                priority=Priority.NORMAL,
+                route_key="breakdown",
+            )
+            review_raw = _strip_thinking(review_resp["choices"][0]["message"]["content"] or "")
+            review_match = re.search(r"\[.*\]", review_raw, re.DOTALL)
+            if review_match:
+                reviewed_items = json.loads(review_match.group(0))
+                if isinstance(reviewed_items, list):
+                    valid_reviewed = [it for it in reviewed_items if isinstance(it, dict)]
+                    if valid_reviewed:
+                        items = valid_reviewed
+        except Exception as exc:
+            await _emit_card_message(
+                project_id,
+                card_id,
+                "assistant",
+                f"[Breakdown Pass 2/2 warning] Subtask review pass skipped: {exc}",
+            )
+
     if not items and not preserved_children:
         items = [{"title": title, "target_files": [], "instructions": description or title, "verify_cmd": ""}]
 
