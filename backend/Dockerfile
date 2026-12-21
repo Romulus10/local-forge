@@ -47,5 +47,9 @@ RUN pip install --no-cache-dir -r requirements.txt -r requirements-dev.txt
 COPY app ./app
 RUN python -m compileall -q app
 
+COPY entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh
+
 EXPOSE 8000
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

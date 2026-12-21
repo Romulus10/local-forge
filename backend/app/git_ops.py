@@ -49,7 +49,7 @@ def _git_failure(operation: str, proc: subprocess.CompletedProcess[str]) -> Runt
     elif "permission denied (publickey)" in lowered or "host key verification failed" in lowered:
         advice = (
             " SSH authentication or host key verification failed. Ensure your SSH keys are mounted "
-            "(e.g. ~/.ssh:/root/.ssh:ro in compose.yaml) and authorized for this remote, or use HTTPS."
+            "(e.g. ~/.ssh:/root/.ssh-host:ro in compose.yaml) and authorized for this remote, or use HTTPS."
         )
     elif "pathspec" in lowered and ("did not match" in lowered or "no such" in lowered):
         advice = (
