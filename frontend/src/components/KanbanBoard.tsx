@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Archive, ArchiveRestore, ArrowUpRight, Copy, Eye, FolderGit2, GitBranch, Pencil, Save, Trash2 } from "lucide-react";
+import { Archive, ArchiveRestore, ArrowUpRight, Copy, Eye, FolderGit2, GitBranch, Pencil, RotateCcw, Save, Trash2 } from "lucide-react";
 import { api } from "../api";
 import { Card, CardStatus, Project } from "../types";
 import { PRIORITY_OPTIONS, getPriorityMeta } from "../priority";
@@ -118,6 +118,9 @@ export default function KanbanBoard({
   const [dragOverCol, setDragOverCol] = useState<CardStatus | null>(null);
   const [showArchived, setShowArchived] = useState(false);
   const [expandedCardId, setExpandedCardId] = useState<number | null>(null);
+  const [retriageTarget, setRetriageTarget] = useState<Card | null>(null);
+  const [retriageFeedback, setRetriageFeedback] = useState("");
+  const [retriageSubmitting, setRetriageSubmitting] = useState(false);
   const [editingDescriptionId, setEditingDescriptionId] = useState<number | null>(null);
   const [descriptionDraft, setDescriptionDraft] = useState("");
 
@@ -552,6 +555,21 @@ export default function KanbanBoard({
                           Code Review
                         </button>
                       )}
+                      {(c.status === "reviewing" || c.status === "on_deck" || c.status === "done") && (
+                        <button
+                          className="ghost"
+                          title="Send back to Triage with feedback"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setRetriageTarget(c);
+                            setRetriageFeedback(c.retriage_feedback || "");
+                          }}
+                          style={{ fontSize: 11, padding: "2px 8px" }}
+                        >
+                          <RotateCcw size={11} style={{ verticalAlign: "middle", marginRight: 3 }} />
+                          Send Back
+                        </button>
+                      )}
                       {c.status === "reviewing" && (
                         <button
                           className="primary"
@@ -647,6 +665,70 @@ export default function KanbanBoard({
           );
         })}
       </div>
+      {retriageTarget && (
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            background: "rgba(0, 0, 0, 0.6)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            zIndex: 1000,
+          }}
+          onClick={() => !retriageSubmitting && setRetriageTarget(null)}
+        >
+          <div
+            className="card"
+            style={{ width: 460, maxWidth: "92vw", padding: 16 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 style={{ margin: "0 0 8px 0", fontSize: 15 }}>
+              Send Back for Re-triage: #{retriageTarget.id} {retriageTarget.title}
+            </h3>
+            <p style={{ margin: "0 0 10px 0", fontSize: 12, color: "var(--muted)" }}>
+              Describe what went wrong or what needs to change. The task will move to Triage to revise its plan and stop at On Deck for your approval.
+            </p>
+            <textarea
+              rows={4}
+              value={retriageFeedback}
+              onChange={(e) => setRetriageFeedback(e.target.value)}
+              placeholder="Explain the issue or required changes..."
+              style={{ width: "100%", boxSizing: "border-box", marginBottom: 12 }}
+              autoFocus
+            />
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button
+                className="ghost"
+                disabled={retriageSubmitting}
+                onClick={() => setRetriageTarget(null)}
+              >
+                Cancel
+              </button>
+              <button
+                className="primary"
+                disabled={retriageSubmitting || !retriageFeedback.trim()}
+                onClick={async () => {
+                  setRetriageSubmitting(true);
+                  try {
+                    const updated = await api.retriageCard(retriageTarget.id, retriageFeedback.trim());
+                    setCards((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+                    onCardStatusUpdated?.(updated.id, "triage");
+                    setRetriageTarget(null);
+                    setRetriageFeedback("");
+                  } catch (err) {
+                    onError?.(extractErrorMessage(err));
+                  } finally {
+                    setRetriageSubmitting(false);
+                  }
+                }}
+              >
+                {retriageSubmitting ? "Sending..." : "Send Back to Triage"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   );
 }

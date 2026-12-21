@@ -111,6 +111,10 @@ class CardUpdate(BaseModel):
     priority: int | None = None
 
 
+class RetriageRequest(BaseModel):
+    feedback: str
+
+
 class ChatRequest(BaseModel):
     message: str
     card_id: int | None = None
@@ -389,10 +393,16 @@ async def update_card(card_id: int, body: CardUpdate) -> dict[str, Any]:
                         detail=f"Card #{card_id} cannot move to {target_label} while subtask(s) are In Progress: {names}",
                     )
         priority = body.priority if body.priority is not None else existing["priority"]
-        conn.execute(
-            "UPDATE cards SET title = ?, description = ?, status = ?, priority = ?, updated_at = ? WHERE id = ?",
-            (title, desc, status, priority, now, card_id),
-        )
+        if status == "done":
+            conn.execute(
+                "UPDATE cards SET title = ?, description = ?, status = ?, priority = ?, retriage_feedback = '', updated_at = ? WHERE id = ?",
+                (title, desc, status, priority, now, card_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE cards SET title = ?, description = ?, status = ?, priority = ?, updated_at = ? WHERE id = ?",
+                (title, desc, status, priority, now, card_id),
+            )
         if existing["parent_card_id"] is None and status in ("triage", "breakdown") and existing["status"] != status:
             ready_children = conn.execute(
                 "SELECT * FROM cards WHERE parent_card_id = ? AND status = 'ready' ORDER BY id ASC",
@@ -413,6 +423,62 @@ async def update_card(card_id: int, body: CardUpdate) -> dict[str, Any]:
                     "UPDATE cards SET status = 'reviewing', updated_at = ? WHERE id = ? AND status = 'on_deck'",
                     (now, parent_id),
                 )
+        card = enrich_card_dependencies(
+            conn,
+            dict(conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()),
+        )
+    clear_failed_card(card_id)
+    for child in paused_children:
+        clear_failed_card(child["id"])
+        await emit({"type": "card_updated", "data": child})
+    await emit({"type": "card_updated", "data": card})
+    await emit({"type": "queue_updated", "data": {}})
+    return card
+
+
+@app.post("/api/cards/{card_id}/retriage")
+async def retriage_card(card_id: int, body: RetriageRequest) -> dict[str, Any]:
+    feedback = body.feedback.strip()
+    if not feedback:
+        raise HTTPException(status_code=400, detail="Feedback is required to send a card back for re-triage.")
+    now = utc_now()
+    paused_children: list[dict[str, Any]] = []
+    with get_conn() as conn:
+        existing = conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Card not found")
+        if existing["status"] in ("in_progress", "shipping"):
+            raise HTTPException(
+                status_code=409,
+                detail=f"Card #{card_id} cannot be sent back for re-triage while it is {existing['status']}.",
+            )
+        if existing["parent_card_id"] is None:
+            active_children = conn.execute(
+                "SELECT id, title FROM cards WHERE parent_card_id = ? AND status = 'in_progress' ORDER BY id ASC",
+                (card_id,),
+            ).fetchall()
+            if active_children:
+                names = ", ".join(f"#{r['id']} ({r['title']})" for r in active_children)
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Card #{card_id} cannot be sent back for re-triage while subtask(s) are In Progress: {names}",
+                )
+        conn.execute(
+            "UPDATE cards SET status = 'triage', retriage_feedback = ?, updated_at = ? WHERE id = ?",
+            (feedback, now, card_id),
+        )
+        if existing["parent_card_id"] is None:
+            ready_children = conn.execute(
+                "SELECT * FROM cards WHERE parent_card_id = ? AND status = 'ready' ORDER BY id ASC",
+                (card_id,),
+            ).fetchall()
+            for child in ready_children:
+                if is_replaceable_subtask(child):
+                    conn.execute(
+                        "UPDATE cards SET status = 'on_deck', updated_at = ? WHERE id = ?",
+                        (now, child["id"]),
+                    )
+                    paused_children.append({"id": child["id"], "status": "on_deck"})
         card = enrich_card_dependencies(
             conn,
             dict(conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()),

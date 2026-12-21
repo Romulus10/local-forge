@@ -76,6 +76,8 @@ export const api = {
     }),
   updateCard: (cardId: number, patch: Partial<Card>) =>
     req<Card>(`/api/cards/${cardId}`, { method: "PATCH", body: JSON.stringify(patch) }),
+  retriageCard: (cardId: number, feedback: string) =>
+    req<Card>(`/api/cards/${cardId}/retriage`, { method: "POST", body: JSON.stringify({ feedback }) }),
   deleteCard: (cardId: number) => req<{ ok: boolean }>(`/api/cards/${cardId}`, { method: "DELETE" }),
   archiveCard: (cardId: number) =>
     req<{ ok: boolean; archived_ids: number[] }>(`/api/cards/${cardId}/archive`, { method: "POST" }),

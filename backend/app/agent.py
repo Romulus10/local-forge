@@ -396,7 +396,14 @@ async def execute_kanban_card(card: Any) -> None:
             "some of its edits. Inspect current file contents before changing anything and do NOT redo finished work. "
             f"Most recent activity:\n{recap}"
         )
-    prompt = f"Execute Kanban task: {card['title']}\n\nDetails:\n{desc}{preflight_ctx}{resume_ctx}"
+    retriage_feedback = (card.get("retriage_feedback") if isinstance(card, dict) else (card["retriage_feedback"] if "retriage_feedback" in card.keys() else "")) or ""
+    retriage_ctx = ""
+    if retriage_feedback.strip():
+        retriage_ctx = (
+            "\n\nUser Re-triage Feedback (WHY a previous attempt was sent back — make sure your implementation addresses this):\n"
+            f"{retriage_feedback.strip()}"
+        )
+    prompt = f"Execute Kanban task: {card['title']}\n\nDetails:\n{desc}{retriage_ctx}{preflight_ctx}{resume_ctx}"
     transcript = await run_agent_turn(project_id, card_id, prompt, used_skill_ids=used_skills)
 
     max_review_passes = max(0, settings.execution_review_passes)
