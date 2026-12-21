@@ -39,8 +39,9 @@ def test_push_falls_back_to_local_forge_when_origin_missing(tmp_path: Path, monk
 
     bare_repo = tmp_path / ".local-forge-remotes" / "my-app.git"
     assert (bare_repo / "HEAD").exists()
-    assert _git(repo, "remote", "get-url", "local-forge") == str(bare_repo)
+    assert _git(repo, "remote", "get-url", "local-forge") == "../.local-forge-remotes/my-app.git"
     assert _git(bare_repo, "rev-parse", "--verify", "refs/heads/feat/test")
+    assert _git(repo, "rev-parse", "--verify", "refs/remotes/local-forge/feat/test")
 
 
 def test_push_falls_back_to_local_forge_when_origin_unreachable(tmp_path: Path, monkeypatch) -> None:
@@ -54,5 +55,6 @@ def test_push_falls_back_to_local_forge_when_origin_unreachable(tmp_path: Path, 
 
     bare_repo = tmp_path / ".local-forge-remotes" / "my-app.git"
     assert _git(repo, "remote", "get-url", "origin") == "/nonexistent/path/repo.git"
-    assert _git(repo, "remote", "get-url", "local-forge") == str(bare_repo)
+    assert _git(repo, "remote", "get-url", "local-forge") == "../.local-forge-remotes/my-app.git"
     assert _git(bare_repo, "rev-parse", "--verify", "refs/heads/feat/fallback")
+    assert _git(repo, "rev-parse", "--verify", "refs/remotes/local-forge/feat/fallback")

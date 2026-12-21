@@ -821,23 +821,25 @@ def merge_upstream_branch(repo_root: Path, upstream_ref: str) -> list[str]:
 def ensure_local_forge_remote(repo_root: Path) -> Path:
     """Ensure a bare local-forge remote exists under projects_dir/.local-forge-remotes and is configured."""
     env = _git_env()
+    resolved_root = repo_root.resolve()
     remotes_dir = settings.projects_dir.resolve() / ".local-forge-remotes"
-    bare_repo = remotes_dir / f"{repo_root.resolve().name}.git"
+    bare_repo = remotes_dir / f"{resolved_root.name}.git"
     if not (bare_repo / "HEAD").exists():
         remotes_dir.mkdir(parents=True, exist_ok=True)
         init_proc = _run_git(remotes_dir, ["init", "--bare", str(bare_repo)], env=env)
         if init_proc.returncode != 0:
             raise _git_failure(f"git init --bare {bare_repo}", init_proc)
 
+    remote_url = os.path.relpath(bare_repo, resolved_root)
     get_url = _run_git(repo_root, ["remote", "get-url", "local-forge"], env=env)
     if get_url.returncode != 0:
-        add_proc = _run_git(repo_root, ["remote", "add", "local-forge", str(bare_repo)], env=env)
+        add_proc = _run_git(repo_root, ["remote", "add", "local-forge", remote_url], env=env)
         if add_proc.returncode != 0:
-            raise _git_failure(f"git remote add local-forge {bare_repo}", add_proc)
-    elif get_url.stdout.strip() != str(bare_repo):
-        set_proc = _run_git(repo_root, ["remote", "set-url", "local-forge", str(bare_repo)], env=env)
+            raise _git_failure(f"git remote add local-forge {remote_url}", add_proc)
+    elif get_url.stdout.strip() != remote_url:
+        set_proc = _run_git(repo_root, ["remote", "set-url", "local-forge", remote_url], env=env)
         if set_proc.returncode != 0:
-            raise _git_failure(f"git remote set-url local-forge {bare_repo}", set_proc)
+            raise _git_failure(f"git remote set-url local-forge {remote_url}", set_proc)
     return bare_repo
 
 
@@ -857,4 +859,7 @@ def push_branch_to_origin(repo_root: Path, branch_name: str) -> None:
     fallback_proc = _run_git(repo_root, ["push", "-u", "local-forge", f"HEAD:refs/heads/{branch_name}"], env=env)
     if fallback_proc.returncode != 0:
         raise _git_failure(f"git push -u local-forge HEAD:refs/heads/{branch_name}", fallback_proc)
+    fetch_proc = _run_git(repo_root, ["fetch", "local-forge"], env=env)
+    if fetch_proc.returncode != 0:
+        logger.warning("Fetch from local-forge failed for %s: %s", repo_root, fetch_proc.stderr.strip())
 
