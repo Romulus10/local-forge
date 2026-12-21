@@ -203,3 +203,274 @@ input:focus, textarea:focus, select:focus {
 .queue-retry-badge { font-size: 9px; padding: 1px 5px; border-radius: 3px; border: 1px solid rgba(245, 166, 35, 0.45); background: rgba(245, 166, 35, 0.14); color: var(--amber); font-weight: 600; }
 .pulse { animation: qpulse 1.2s ease-in-out infinite; }
 @keyframes qpulse { 50% { opacity: 0.35; } }
+
+/* LLM Settings Modal */
+.llm-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.75);
+  padding: 16px;
+}
+.llm-modal {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 880px;
+  max-height: 90dvh;
+  overflow: hidden;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 24px 48px rgba(0, 0, 0, 0.6);
+}
+.llm-modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 24px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.llm-modal-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+.llm-modal-subtitle {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+.llm-modal-tabs {
+  display: flex;
+  gap: 8px;
+  padding: 8px 24px 0;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.llm-modal-tab {
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  padding: 8px 12px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.llm-modal-tab:hover {
+  color: var(--text);
+  border-color: transparent;
+}
+.llm-modal-tab.active {
+  border-bottom-color: var(--amber);
+  color: var(--amber);
+}
+.llm-modal-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 20px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.llm-alert {
+  border-radius: 8px;
+  border: 1px solid rgba(255, 107, 107, 0.4);
+  background: rgba(255, 107, 107, 0.1);
+  padding: 10px 12px;
+  font-size: 13px;
+  color: var(--red);
+  word-break: break-word;
+}
+.llm-empty {
+  border-radius: 8px;
+  border: 1px dashed var(--border);
+  padding: 16px;
+  font-size: 13px;
+  color: var(--muted);
+  margin: 0;
+}
+.llm-provider-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.llm-provider-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 16px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+.llm-provider-info {
+  min-width: 0;
+  flex: 1;
+}
+.llm-provider-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.llm-provider-name {
+  font-size: 14px;
+  font-weight: 600;
+  word-break: break-word;
+}
+.llm-provider-meta {
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--muted);
+  word-break: break-all;
+}
+.llm-provider-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.llm-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.llm-badge-default {
+  background: rgba(255, 159, 67, 0.15);
+  color: var(--amber);
+}
+.llm-badge-key {
+  background: var(--elevated);
+  color: var(--muted);
+}
+.llm-test-msg {
+  margin-top: 6px;
+  font-size: 12px;
+}
+.llm-test-msg.ok { color: var(--green); }
+.llm-test-msg.err { color: var(--red); }
+.llm-btn-danger {
+  border-color: rgba(255, 107, 107, 0.4);
+  color: var(--red);
+}
+.llm-btn-danger:hover {
+  background: rgba(255, 107, 107, 0.1);
+  border-color: var(--red);
+}
+.llm-btn-danger:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.llm-form-toggle-row {
+  display: flex;
+  justify-content: flex-start;
+}
+.llm-form-card {
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: rgba(24, 28, 41, 0.6);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.llm-form-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.llm-form-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+.llm-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 16px;
+}
+.llm-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.llm-field-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+}
+.llm-checkbox-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text);
+  align-self: end;
+  padding-bottom: 8px;
+}
+.llm-form-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.llm-route-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.llm-route-row {
+  display: grid;
+  grid-template-columns: minmax(140px, 1fr) minmax(130px, 1fr) minmax(140px, 1.3fr) 90px auto;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+.llm-route-label {
+  font-size: 13px;
+  font-weight: 500;
+  min-width: 0;
+}
+.llm-route-inherited {
+  margin-left: 6px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.llm-route-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+@media (max-width: 720px) {
+  .llm-provider-card {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .llm-form-grid {
+    grid-template-columns: 1fr;
+  }
+  .llm-route-row {
+    grid-template-columns: 1fr;
+  }
+}
+
