@@ -509,32 +509,50 @@ async def execute_kanban_card(card: Any) -> None:
         c_msg = _save_message(project_id, card_id, "tool", f"[git worktree commit] {commit_sha} — task(#{card_id}): {card['title']}")
         await emit({"type": "message", "data": c_msg})
 
+    def _detect_no_change_failure(full_transcript: str, did_verify_pass: bool) -> tuple[bool, str | None]:
+        if "Reached maximum agent steps for this turn." in full_transcript:
+            return True, "Execution hit the step budget limit without modifying any files"
+        if not did_verify_pass:
+            return True, "Deterministic verification failed without modifying any files"
+        last_asst = next(
+            (line.removeprefix("Assistant: ") for line in reversed(full_transcript.splitlines()) if line.startswith("Assistant: ")),
+            "",
+        ).lower()
+        blocker_markers = ("blocked", "cannot complete", "unable to complete", "failed to", "blocker:")
+        if last_asst and "lgtm" not in last_asst and any(m in last_asst for m in blocker_markers):
+            return True, "Agent reported a blocker or failure without modifying any files"
+        return False, None
+
     after_head = await asyncio.to_thread(_get_head_sha, repo_path)
     made_changes = bool(commit_sha) or (
         before_head is not None and after_head is not None and after_head != before_head
     )
     if not made_changes:
-        requeue_now = utc_now()
-        with get_conn() as conn:
-            cur = conn.execute(
-                "UPDATE cards SET status = 'on_deck', updated_at = ? WHERE id = ? AND status = 'in_progress'",
-                (requeue_now, card_id),
-            )
-            moved = cur.rowcount > 0
-        if moved:
-            hit_limit = "Reached maximum agent steps for this turn." in transcript
-            reason = (
-                "Execution hit the step budget limit without modifying any files"
-                if hit_limit
-                else "Execution finished without modifying any files"
-            )
-            noop_msg = _save_message(
-                project_id, card_id, "tool",
-                f"[no changes] {reason}; returning ticket to On Deck.",
-            )
-            await emit({"type": "message", "data": noop_msg})
-            await emit({"type": "card_updated", "data": {"id": card_id, "status": "on_deck"}})
-        return
+        is_failure, failure_reason = _detect_no_change_failure(transcript, verify_passed)
+        if is_failure:
+            requeue_now = utc_now()
+            with get_conn() as conn:
+                cur = conn.execute(
+                    "UPDATE cards SET status = 'on_deck', updated_at = ? WHERE id = ? AND status = 'in_progress'",
+                    (requeue_now, card_id),
+                )
+                moved = cur.rowcount > 0
+            if moved:
+                noop_msg = _save_message(
+                    project_id, card_id, "tool",
+                    f"[no changes] {failure_reason}; returning ticket to On Deck.",
+                )
+                await emit({"type": "message", "data": noop_msg})
+                await emit({"type": "card_updated", "data": {"id": card_id, "status": "on_deck"}})
+                blocker_item = create_inbox_item(
+                    project_id,
+                    card_id,
+                    "blocker",
+                    f"Blocked (No Changes): {card['title']}",
+                    f"Ticket #{card_id} ({card['title']}) was returned to On Deck.\n\nReason: {failure_reason}.",
+                )
+                await emit({"type": "inbox_updated", "data": blocker_item})
+            return
 
     disabled = record_skill_outcome(used_skills, passed=verify_passed)
     if disabled:
