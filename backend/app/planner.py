@@ -1083,6 +1083,7 @@ async def decompose_breakdown_card(card_id: int) -> list[dict[str, Any]]:
         "- Each subtask must touch at most 1-2 files and have 1 clear, single-responsibility goal.\n"
         "- Order subtasks sequentially (dependencies first).\n"
         "- Include exact target file paths and a deterministic shell verify_cmd whenever possible.\n"
+        "- Where applicable (whenever a subtask adds or modifies testable logic, APIs, utilities, or components — skipping pure docs, styling, or static config), add a dedicated unit test subtask that depends on the implementation subtask via \"depends_on\" and includes a test runner \"verify_cmd\" (e.g. pytest or vitest).\n"
         "- If a subtask depends on earlier subtasks, list their 0-based indices in \"depends_on\" (e.g. [0]).\n"
         + (
             "- If existing preserved subtasks already cover all remaining work, respond with an empty JSON array `[]`.\n"
