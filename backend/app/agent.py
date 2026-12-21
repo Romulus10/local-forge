@@ -454,6 +454,33 @@ async def execute_kanban_card(card: Any) -> None:
             if (after_status, after_diff) == (before_status, before_diff):
                 break
 
+        # Dedicated Codebase Consistency review pass
+        cons_status, cons_diff = await asyncio.to_thread(_get_worktree_diff, repo_path)
+        if cons_status or cons_diff:
+            await update_current_job_label(card_id, "Execution (Codebase Consistency Review)")
+            c_msg = _save_message(
+                project_id, card_id, "tool",
+                "[codebase-consistency-review] Checking changes against existing patterns, imports, types, and conventions..."
+            )
+            await emit({"type": "message", "data": c_msg})
+
+            cons_diff_section = cons_diff[:6000] if cons_diff else "(no tracked diff)"
+            if cons_status:
+                cons_diff_section = f"Git status:\n{cons_status[:1500]}\n\nGit diff:\n{cons_diff_section}"
+
+            consistency_prompt = (
+                f"Codebase Consistency Review for Kanban task: {card['title']}\n\n"
+                f"Current worktree changes:\n{cons_diff_section}\n\n"
+                "Double-check that the solution is consistent with the reality of the codebase:\n"
+                "1. Verify all imports, symbol names, function signatures, and types match actual definitions in the repo.\n"
+                "2. Check that error handling, naming, logging, and architectural patterns match surrounding code.\n"
+                "3. Ensure no stale references, unused imports, or unintended side effects remain.\n"
+                "Use your read/search tools to verify against the codebase if needed, and fix any inconsistencies directly. "
+                "If everything is consistent with the codebase, reply with LGTM and make no edits."
+            )
+            cons_transcript = await run_agent_turn(project_id, card_id, consistency_prompt, used_skill_ids=used_skills)
+            transcript += "\n" + cons_transcript
+
     verify_passed = True
     m_verify = re.search(r"Verify:\s*(.+)", desc)
     if m_verify and m_verify.group(1).strip():
