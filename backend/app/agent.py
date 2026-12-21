@@ -569,7 +569,7 @@ async def execute_kanban_card(card: Any) -> None:
     parent_title = ""
     with get_conn() as conn:
         conn.execute(
-            "UPDATE cards SET status = 'reviewing', updated_at = ? WHERE id = ?",
+            "UPDATE cards SET status = 'reviewing', updated_at = ? WHERE id = ? AND status = 'in_progress'",
             (finish_now, card_id),
         )
         if parent_card_id is not None:
