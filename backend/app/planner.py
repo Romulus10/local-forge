@@ -286,13 +286,18 @@ async def _update_triage_stage(card_id: int, label: str) -> None:
 
 
 def _memory_block(project_id: int, query: str) -> str:
-    """Relevant project memories (incl. past review feedback) for planning."""
+    """Relevant project brief & memories (incl. past review feedback) for planning."""
+    from .knowledge import get_project_brief
     from .memory import retrieve_context
+    parts: list[str] = []
+    brief = get_project_brief(project_id, max_chars=1200)
+    if brief:
+        parts.append(f"Project Brief:\n{brief}")
     ctx = retrieve_context(project_id, query, limit_memories=6, limit_skills=0, max_chars=1600)
     mems = ctx["memories"]
-    if not mems:
-        return ""
-    return "Known project knowledge:\n" + "\n".join(f"- {m['content']}" for m in mems) + "\n\n"
+    if mems:
+        parts.append("Known project knowledge:\n" + "\n".join(f"- {m['content']}" for m in mems))
+    return ("\n\n".join(parts) + "\n\n") if parts else ""
 
 
 async def _run_readonly_pass(

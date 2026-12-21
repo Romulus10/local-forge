@@ -241,6 +241,8 @@ async def reflect_and_learn(project_id: int, card_id: int | None, task_title: st
                      anchor_signature(root, paths) if (root and paths) else "", now),
                 )
                 saved["memory"] = clean_mem
+                from .knowledge import merge_reflection_into_brief
+                merge_reflection_into_brief(project_id, clean_mem)
 
         skill = data.get("skill")
         if isinstance(skill, dict) and skill.get("name") and skill.get("instructions"):
