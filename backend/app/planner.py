@@ -666,6 +666,7 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
         is_subtask = parent_card_id is not None
         title = card["title"]
         raw_desc = (card["description"] or "").strip()
+        retriage_feedback = (card["retriage_feedback"] if "retriage_feedback" in card.keys() else "" or "").strip()
         proj = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
         if not proj:
             return None
@@ -728,6 +729,12 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
         ]
         child_lines.extend(_format_subtask_summary(c) for c in preserved_children[:20])
         context_sections.append("\n".join(child_lines))
+
+    if retriage_feedback:
+        context_sections.append(
+            "User Re-triage Feedback (WHY this task was sent back — address every point in your revised plan):\n"
+            f"{retriage_feedback}"
+        )
 
     if prev_plan:
         context_sections.append(

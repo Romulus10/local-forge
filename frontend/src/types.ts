@@ -51,6 +51,7 @@ export interface Card {
   blocked_by?: CardDependencyRef[];
   blocking?: CardDependencyRef[];
   is_blocked?: boolean;
+  retriage_feedback?: string;
   created_at: string;
   updated_at: string;
 }
