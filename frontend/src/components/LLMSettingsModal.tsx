@@ -49,6 +49,7 @@ export const LLMSettingsModal: React.FC<Props> = ({ open, onClose }) => {
   const [ctxSize, setCtxSize] = useState("16384");
   const [isDefault, setIsDefault] = useState(false);
   const [savingProvider, setSavingProvider] = useState(false);
+  const [showForm, setShowForm] = useState(false);
 
   // Route draft state
   const [routeDrafts, setRouteDrafts] = useState<
@@ -147,6 +148,7 @@ export const LLMSettingsModal: React.FC<Props> = ({ open, onClose }) => {
     setDefaultModel("");
     setCtxSize("16384");
     setIsDefault(false);
+    setShowForm(false);
   };
 
   const handleEditProvider = (p: LLMProvider) => {
@@ -157,6 +159,7 @@ export const LLMSettingsModal: React.FC<Props> = ({ open, onClose }) => {
     setDefaultModel(p.default_model);
     setCtxSize(String(p.ctx_size));
     setIsDefault(p.is_default);
+    setShowForm(true);
   };
 
   const handleSaveProvider = async (e: React.FormEvent) => {
@@ -267,108 +270,82 @@ export const LLMSettingsModal: React.FC<Props> = ({ open, onClose }) => {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3 sm:p-6">
-      <section ref={dialogRef} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="llm-settings-title" className="flex max-h-[92dvh] w-full max-w-5xl min-w-0 flex-col overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--panel)] text-[var(--text)] shadow-2xl">
-        <div className="flex shrink-0 items-center justify-between gap-4 border-b border-[var(--border)] px-4 py-3 sm:px-6">
-          <div className="min-w-0">
-            <h2 id="llm-settings-title" className="text-base font-semibold">LLM Providers &amp; Routing</h2>
-            <p className="mt-0.5 text-xs text-[var(--muted)]">Manage model connections and per-workflow defaults.</p>
+    <div className="llm-modal-backdrop">
+      <section ref={dialogRef} tabIndex={-1} role="dialog" aria-modal="true" aria-labelledby="llm-settings-title" className="llm-modal">
+        <div className="llm-modal-header">
+          <div>
+            <h2 id="llm-settings-title" className="llm-modal-title">LLM Providers &amp; Routing</h2>
+            <p className="llm-modal-subtitle">Manage model connections and per-workflow defaults.</p>
           </div>
-          <button
-            onClick={onClose}
-            className="shrink-0 rounded border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--muted)] hover:bg-[var(--elevated)] hover:text-[var(--text)]"
-          >
+          <button type="button" onClick={onClose}>
             Close
           </button>
         </div>
 
-        <div className="flex shrink-0 gap-2 border-b border-[var(--border)] px-4 pt-2 sm:px-6">
+        <div className="llm-modal-tabs">
           <button
+            type="button"
             onClick={() => setTab("providers")}
-            className={`border-b-2 px-3 py-1.5 text-xs font-medium ${
-              tab === "providers"
-                ? "border-[var(--amber)] text-[var(--amber)]"
-                : "border-transparent text-[var(--muted)] hover:text-[var(--text)]"
-            }`}
+            className={`llm-modal-tab ${tab === "providers" ? "active" : ""}`}
           >
             Providers ({providers.length})
           </button>
           <button
+            type="button"
             onClick={() => setTab("routing")}
-            className={`border-b-2 px-3 py-1.5 text-xs font-medium ${
-              tab === "routing"
-                ? "border-[var(--amber)] text-[var(--amber)]"
-                : "border-transparent text-[var(--muted)] hover:text-[var(--text)]"
-            }`}
+            className={`llm-modal-tab ${tab === "routing" ? "active" : ""}`}
           >
             Column Routing ({routes.length})
           </button>
         </div>
 
-        <div className="min-h-0 flex-1 space-y-4 overflow-x-hidden overflow-y-auto p-4 sm:p-6">
+        <div className="llm-modal-body">
           {error && (
-            <div role="alert" className="break-words rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-sm text-[var(--red)]">
+            <div role="alert" className="llm-alert">
               {error}
             </div>
           )}
 
           {tab === "providers" ? (
             <>
-              <div className="space-y-2">
-                {providers.length === 0 && <p className="rounded-lg border border-dashed border-[var(--border)] p-4 text-sm text-[var(--muted)]">No providers configured yet. Add one below to get started.</p>}
+              <div className="llm-provider-list">
+                {providers.length === 0 && (
+                  <p className="llm-empty">No providers configured yet. Add one below to get started.</p>
+                )}
                 {providers.map((p) => (
-                  <div
-                    key={p.id}
-                    className="flex min-w-0 flex-col justify-between gap-3 rounded-lg border border-[var(--border)] bg-[var(--bg)] p-3 sm:flex-row sm:items-center"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex min-w-0 flex-wrap items-center gap-2">
-                        <span className="break-words text-sm font-medium">{p.name}</span>
+                  <div key={p.id} className="llm-provider-card">
+                    <div className="llm-provider-info">
+                      <div className="llm-provider-title-row">
+                        <span className="llm-provider-name">{p.name}</span>
                         {p.is_default && (
-                          <span className="rounded bg-[var(--amber)]/15 px-1.5 py-0.5 text-[10px] text-[var(--amber)]">
-                            Default
-                          </span>
+                          <span className="llm-badge llm-badge-default">Default</span>
                         )}
                         {p.has_api_key && (
-                          <span className="max-w-full truncate rounded bg-[var(--elevated)] px-1.5 py-0.5 text-[10px] text-[var(--muted)]">
-                            Key: {p.api_key_masked}
-                          </span>
+                          <span className="llm-badge llm-badge-key">Key: {p.api_key_masked}</span>
                         )}
                       </div>
-                      <div className="mt-1 break-all text-xs leading-relaxed text-[var(--muted)]">
-                        <span className="block">{p.base_url}</span>
-                        <span className="block">Model: {p.default_model || "(none)"} · Context: {p.ctx_size}</span>
+                      <div className="llm-provider-meta">
+                        <div>{p.base_url}</div>
+                        <div>Model: {p.default_model || "(none)"} · Context: {p.ctx_size}</div>
                       </div>
                       {testResults[p.id] && (
-                        <div
-                          className={`mt-1 text-[11px] ${
-                            testResults[p.id].ok ? "text-[var(--green)]" : "text-[var(--red)]"
-                          }`}
-                        >
+                        <div className={`llm-test-msg ${testResults[p.id].ok ? "ok" : "err"}`}>
                           {testResults[p.id].msg}
                         </div>
                       )}
                     </div>
-                    <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => handleTestProvider(p.id)}
-                        className="rounded border border-[var(--border)] px-2 py-1 text-xs hover:bg-[var(--elevated)]"
-                      >
+                    <div className="llm-provider-actions">
+                      <button type="button" onClick={() => handleTestProvider(p.id)}>
                         Test
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => handleEditProvider(p)}
-                        className="rounded border border-[var(--border)] px-2 py-1 text-xs hover:bg-[var(--elevated)]"
-                      >
+                      <button type="button" onClick={() => handleEditProvider(p)}>
                         Edit
                       </button>
                       <button
                         type="button"
                         disabled={providers.length <= 1}
                         onClick={() => handleDeleteProvider(p.id)}
-                        className="rounded border border-red-500/40 px-2 py-1 text-xs text-[var(--red)] hover:bg-red-500/10 disabled:opacity-40"
+                        className="llm-btn-danger"
                       >
                         Delete
                       </button>
@@ -377,98 +354,104 @@ export const LLMSettingsModal: React.FC<Props> = ({ open, onClose }) => {
                 ))}
               </div>
 
-              <form
-                onSubmit={handleSaveProvider}
-                className="min-w-0 space-y-4 rounded-lg border border-[var(--border)] bg-[var(--elevated)]/50 p-4"
-              >
-                <div className="flex items-center justify-between">
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--muted)]">
-                    {editingId !== null ? "Edit Provider" : "Add OpenAI-Compatible Provider"}
-                  </h3>
-                  {editingId !== null && (
-                    <button
-                      type="button"
-                      onClick={resetForm}
-                      className="text-xs text-[var(--muted)] hover:text-[var(--text)]"
-                    >
-                      Cancel Edit
+              {!showForm && editingId === null ? (
+                <div className="llm-form-toggle-row">
+                  <button type="button" className="primary" onClick={() => setShowForm(true)}>
+                    + Add Provider
+                  </button>
+                </div>
+              ) : (
+                <form onSubmit={handleSaveProvider} className="llm-form-card">
+                  <div className="llm-form-header">
+                    <h3 className="llm-form-title">
+                      {editingId !== null ? "Edit Provider" : "Add OpenAI-Compatible Provider"}
+                    </h3>
+                    <button type="button" onClick={resetForm}>
+                      Cancel
                     </button>
-                  )}
-                </div>
-                <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2">
-                  <input
-                    required
-                    placeholder="Name (e.g. OpenRouter)"
-                    value={name}
-                    onChange={(e) => setName(e.target.value)}
-                    className="w-full min-w-0 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm"
-                  />
-                  <input
-                    required
-                    placeholder="Base URL (e.g. https://openrouter.ai/api/v1)"
-                    value={baseUrl}
-                    onChange={(e) => setBaseUrl(e.target.value)}
-                    className="w-full min-w-0 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm"
-                  />
-                  <input
-                    type="password"
-                    placeholder={
-                      editingId !== null
-                        ? "API Key (leave blank to keep existing, or $ENV_VAR)"
-                        : "API Key (optional, or $ENV_VAR)"
-                    }
-                    value={apiKey}
-                    onChange={(e) => setApiKey(e.target.value)}
-                    className="w-full min-w-0 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm"
-                  />
-                  <input
-                    placeholder="Default Model (e.g. anthropic/claude-3.5-sonnet)"
-                    value={defaultModel}
-                    onChange={(e) => setDefaultModel(e.target.value)}
-                    className="w-full min-w-0 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm"
-                  />
-                  <input
-                    type="number"
-                    min={1024}
-                    placeholder="Context Size (e.g. 16384)"
-                    value={ctxSize}
-                    onChange={(e) => setCtxSize(e.target.value)}
-                    className="w-full min-w-0 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm"
-                  />
-                  <label className="flex min-w-0 items-center gap-2 text-sm text-[var(--text)]">
-                    <input
-                      type="checkbox"
-                      checked={isDefault}
-                      onChange={(e) => setIsDefault(e.target.checked)}
-                    />
-                    Set as default provider
-                  </label>
-                </div>
-                <button
-                  type="submit"
-                  disabled={savingProvider}
-                  className="primary rounded px-4 py-2 text-sm font-medium disabled:opacity-50"
-                >
-                  {savingProvider ? "Saving..." : editingId !== null ? "Update Provider" : "Add Provider"}
-                </button>
-              </form>
+                  </div>
+                  <div className="llm-form-grid">
+                    <label className="llm-field">
+                      <span className="llm-field-label">Provider Name</span>
+                      <input
+                        required
+                        placeholder="Name (e.g. OpenRouter)"
+                        value={name}
+                        onChange={(e) => setName(e.target.value)}
+                      />
+                    </label>
+                    <label className="llm-field">
+                      <span className="llm-field-label">Base URL</span>
+                      <input
+                        required
+                        placeholder="Base URL (e.g. https://openrouter.ai/api/v1)"
+                        value={baseUrl}
+                        onChange={(e) => setBaseUrl(e.target.value)}
+                      />
+                    </label>
+                    <label className="llm-field">
+                      <span className="llm-field-label">API Key</span>
+                      <input
+                        type="password"
+                        placeholder={
+                          editingId !== null
+                            ? "API Key (leave blank to keep existing, or $ENV_VAR)"
+                            : "API Key (optional, or $ENV_VAR)"
+                        }
+                        value={apiKey}
+                        onChange={(e) => setApiKey(e.target.value)}
+                      />
+                    </label>
+                    <label className="llm-field">
+                      <span className="llm-field-label">Default Model</span>
+                      <input
+                        placeholder="Default Model (e.g. anthropic/claude-3.5-sonnet)"
+                        value={defaultModel}
+                        onChange={(e) => setDefaultModel(e.target.value)}
+                      />
+                    </label>
+                    <label className="llm-field">
+                      <span className="llm-field-label">Context Size</span>
+                      <input
+                        type="number"
+                        min={1024}
+                        placeholder="Context Size (e.g. 16384)"
+                        value={ctxSize}
+                        onChange={(e) => setCtxSize(e.target.value)}
+                      />
+                    </label>
+                    <label className="llm-checkbox-field">
+                      <input
+                        type="checkbox"
+                        checked={isDefault}
+                        onChange={(e) => setIsDefault(e.target.checked)}
+                      />
+                      Set as default provider
+                    </label>
+                  </div>
+                  <div className="llm-form-actions">
+                    <button type="submit" disabled={savingProvider} className="primary">
+                      {savingProvider ? "Saving..." : editingId !== null ? "Update Provider" : "Add Provider"}
+                    </button>
+                  </div>
+                </form>
+              )}
             </>
           ) : (
-            <div className="space-y-3">
-              {knownKeys.length === 0 && <p className="rounded-lg border border-dashed border-[var(--border)] p-4 text-sm text-[var(--muted)]">No routing options are available.</p>}
+            <div className="llm-route-list">
+              {knownKeys.length === 0 && (
+                <p className="llm-empty">No routing options are available.</p>
+              )}
               {knownKeys.map((key) => {
                 const draft = routeDrafts[key];
                 const isOverridden = routes.some((r) => r.route_key === key);
                 const models = draft ? modelsByProvider[draft.provider_id] || [] : [];
                 return (
-                  <div
-                    key={key}
-                    className="grid min-w-0 grid-cols-1 items-center gap-3 rounded-lg border border-[var(--border)] bg-[var(--bg)] p-3 sm:grid-cols-2 lg:grid-cols-[minmax(10rem,1fr)_minmax(10rem,1fr)_minmax(8rem,1.4fr)_minmax(6rem,0.65fr)_auto]"
-                  >
-                    <div className="min-w-0 text-sm font-medium">
+                  <div key={key} className="llm-route-row">
+                    <div className="llm-route-label">
                       {ROUTE_LABELS[key] || key}
                       {!isOverridden && (
-                        <span className="ml-1.5 text-xs text-[var(--muted)]">(inherited)</span>
+                        <span className="llm-route-inherited">(inherited)</span>
                       )}
                     </div>
                     {draft && (
@@ -489,7 +472,6 @@ export const LLMSettingsModal: React.FC<Props> = ({ open, onClose }) => {
                               },
                             }));
                           }}
-                          className="w-full min-w-0 rounded-lg border border-[var(--border)] bg-[var(--panel)] px-3 py-2 text-sm"
                         >
                           {providers.map((p) => (
                             <option key={p.id} value={p.id}>
@@ -509,7 +491,6 @@ export const LLMSettingsModal: React.FC<Props> = ({ open, onClose }) => {
                               [key]: { ...prev[key], model_name: e.target.value },
                             }))
                           }
-                          className="w-full min-w-0 rounded-lg border border-[var(--border)] bg-[var(--panel)] px-3 py-2 text-sm"
                         />
                         <datalist id={`models-${key}-${draft.provider_id}`}>
                           {models.map((m) => (
@@ -526,24 +507,17 @@ export const LLMSettingsModal: React.FC<Props> = ({ open, onClose }) => {
                               [key]: { ...prev[key], ctx_size: e.target.value },
                             }))
                           }
-                          className="w-full min-w-0 rounded-lg border border-[var(--border)] bg-[var(--panel)] px-3 py-2 text-sm"
                         />
-                        <button
-                          type="button"
-                          onClick={() => handleSaveRoute(key)}
-                          className="primary rounded px-3 py-2 text-sm"
-                        >
-                          Save
-                        </button>
-                        {isOverridden && (
-                          <button
-                            type="button"
-                            onClick={() => handleResetRoute(key)}
-                            className="rounded border border-[var(--border)] px-3 py-2 text-sm text-[var(--muted)] hover:bg-[var(--elevated)]"
-                          >
-                            Reset
+                        <div className="llm-route-actions">
+                          <button type="button" onClick={() => handleSaveRoute(key)} className="primary">
+                            Save
                           </button>
-                        )}
+                          {isOverridden && (
+                            <button type="button" onClick={() => handleResetRoute(key)}>
+                              Reset
+                            </button>
+                          )}
+                        </div>
                       </>
                     )}
                   </div>

@@ -63,7 +63,7 @@ describe("LLMSettingsModal", () => {
     const dialog = screen.getByRole("dialog", { name: "LLM Providers & Routing" });
     expect(document.activeElement).toBe(dialog);
 
-    const lastFocusable = within(dialog).getByRole("button", { name: "Add Provider" });
+    const lastFocusable = within(dialog).getByRole("button", { name: "+ Add Provider" });
     fireEvent.keyDown(document, { key: "Tab", shiftKey: true });
     expect(document.activeElement).toBe(lastFocusable);
 
@@ -87,6 +87,7 @@ describe("LLMSettingsModal", () => {
 
     expect((await screen.findAllByRole("dialog", { name: "LLM Providers & Routing" })).length).toBeGreaterThan(0);
     expect(await screen.findByText("http://localhost:8080/v1")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "+ Add Provider" }));
     fireEvent.change(screen.getByPlaceholderText("Name (e.g. OpenRouter)"), {
       target: { value: "Remote" },
     });
