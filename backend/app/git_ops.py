@@ -41,6 +41,16 @@ def _git_failure(operation: str, proc: subprocess.CompletedProcess[str]) -> Runt
             "check that no process is using this repository. Remove .git/index.lock only if no Git "
             "process is active; preserve it if a process may still be running. Retry after that."
         )
+    elif "cannot run ssh" in lowered:
+        advice = (
+            " SSH client ('ssh') is not available in this environment. Install openssh-client "
+            "(or rebuild the backend container) or switch the repository's 'origin' remote to HTTPS."
+        )
+    elif "permission denied (publickey)" in lowered or "host key verification failed" in lowered:
+        advice = (
+            " SSH authentication or host key verification failed. Ensure your SSH keys are mounted "
+            "(e.g. ~/.ssh:/root/.ssh:ro in compose.yaml) and authorized for this remote, or use HTTPS."
+        )
     elif "pathspec" in lowered and ("did not match" in lowered or "no such" in lowered):
         advice = (
             " Git could not resolve that branch name. Check `git branch --list` and "
@@ -122,6 +132,7 @@ def _git_env(cfg: dict[str, str] | None = None, extra: dict[str, str] | None = N
     env["GIT_COMMITTER_NAME"] = c["author_name"]
     env["GIT_COMMITTER_EMAIL"] = c["author_email"]
     env["GIT_TERMINAL_PROMPT"] = "0"
+    env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new")
     # Trust mounted repositories regardless of host/container UID mismatch
     # and enable index preloading / untracked cache for bind-mounted filesystems.
     git_configs = [
