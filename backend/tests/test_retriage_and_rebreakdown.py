@@ -185,8 +185,8 @@ async def test_rebreakdown_replaces_unstarted_and_preserves_started_committed_an
     assert len(created) == 2
     assert [c["title"] for c in created] == ["Add unit tests for greet", "Document greet usage"]
 
-    # Prompt included all 4 preserved subtasks
-    assert len(seen_prompts) == 1
+    # Prompt included all 4 preserved subtasks (Pass 1 + Pass 2 review)
+    assert len(seen_prompts) == 2
     for label in ("Add greet parameter", "Update CLI caller", "[Review] app.py:2", "Previously attempted step"):
         assert label in seen_prompts[0]
 

@@ -129,8 +129,8 @@ async def test_triage_discovery_to_breakdown_to_on_deck_and_promote(monkeypatch:
                 ]
             }
 
-        # Pass 4: Final Refined Plan (tool-free, fresh context)
-        if "Triage Pass 4 of 4" in sys_prompt:
+        # Pass 5: Final Refined Plan (tool-free, fresh context)
+        if "Triage Pass 5 of 5" in sys_prompt:
             assert tools is None
             if "Continue the Markdown plan" in user_prompt:
                 assert kwargs["max_tokens"] == 4096
@@ -431,8 +431,8 @@ async def test_triage_stops_immediately_on_finish_task(tmp_path, monkeypatch):
 
     monkeypatch.setattr(planner, "chat_completion", fake_chat)
     res = await planner.run_triage_discovery(cid)
-    # Exactly 1 call per pass (Pass 1, Pass 2, Pass 3, Pass 4) — no wasted extra tool iterations
-    assert calls == 4
+    # Exactly 1 call per pass (Pass 1, Pass 2, Pass 3, Pass 4, Pass 5) — no wasted extra tool iterations
+    assert calls == 5
     assert res is not None
     assert res["status"] == "breakdown"
     assert "1. Do the thing" in res["description"]
