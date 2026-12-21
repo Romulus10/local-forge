@@ -932,11 +932,14 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
     )
     pass4_da_system = (
         f"You are an adversarial Staff Engineer playing Devil's Advocate on a proposed implementation plan for project '{proj['name']}' (Triage Pass 4 of 5).\n"
+        "SCOPE CONSTRAINT: Limit your review strictly to the context of the current task—specifically the files and modules "
+        "referenced in the ticket or Draft Implementation Plan, plus their direct callers/dependents within this project.\n"
+        "Do NOT inspect, cite, or flag unrelated subsystems or any files/paths outside this project.\n"
         "Your job is to try to BREAK this plan before it is finalized. Specifically check for:\n"
         "1. Edge cases & failure modes (null/empty inputs, concurrency/race conditions, partial failures, state transitions, error paths).\n"
         "2. Breaking changes (API contracts, DB schemas/migrations, existing callers, backward compatibility, UI regressions).\n"
         "3. Missing dependencies or ordering hazards (packages, env vars, config, cross-module assumptions, circular imports).\n"
-        "You have read-only tools (search_code, read_file, list_files) to verify any risky assumptions. "
+        "You have read-only tools (search_code, read_file, list_files) to verify any risky assumptions within the task scope. "
         "Call finish_task(summary) with a concise, bulleted list of concrete risks, edge cases, and required mitigations."
     )
     pass4_da_user = (
@@ -945,7 +948,7 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
         f"{prior_context_block}"
         f"Draft Implementation Plan (Pass 2):\n{(draft_plan or discovery_notes or '(empty draft)')[:6500]}\n\n"
         f"Gap Review Critique (Pass 3):\n{critique_notes or '(none)'}\n\n"
-        "Stress-test this plan for edge cases, breaking changes, and missing dependencies, then call finish_task(summary)."
+        "Stress-test this plan for edge cases, breaking changes, and missing dependencies within the scope of this task and project, then call finish_task(summary)."
     )
     devils_advocate_notes = ""
     try:
