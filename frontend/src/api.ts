@@ -232,3 +232,42 @@ export const deleteLLMRoute = (routeKey: string) =>
   req<{ ok: boolean }>(`/api/llm/routes/${encodeURIComponent(routeKey)}`, {
     method: "DELETE",
   });
+
+export interface ProjectKnowledge {
+  project_id: number;
+  brief_markdown: string;
+  static_summary: {
+    file_count?: number;
+    languages?: Record<string, number>;
+    top_dirs?: string[];
+    entrypoints?: string[];
+    manifests?: string[];
+    commands?: string[];
+  };
+  repo_sig: string;
+  status: "pending" | "static_only" | "fresh" | "stale" | "scanning";
+  last_scanned_at: string | null;
+  updated_at: string;
+  module_memories: Array<{
+    id: number;
+    content: string;
+    tags: string;
+    file_paths: string;
+    created_at: string;
+  }>;
+}
+
+export const getProjectKnowledge = (projectId: number) =>
+  req<ProjectKnowledge>(`/api/projects/${projectId}/knowledge`);
+
+export const updateProjectKnowledge = (projectId: number, briefMarkdown: string) =>
+  req<ProjectKnowledge>(`/api/projects/${projectId}/knowledge`, {
+    method: "PUT",
+    body: JSON.stringify({ brief_markdown: briefMarkdown }),
+  });
+
+export const scanProjectKnowledge = (projectId: number) =>
+  req<ProjectKnowledge>(`/api/projects/${projectId}/knowledge/scan`, {
+    method: "POST",
+  });
+

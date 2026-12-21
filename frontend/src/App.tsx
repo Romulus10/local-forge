@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import CommsPanel from "./components/CommsPanel";
 import KanbanBoard, { IN_FLIGHT_STATUSES } from "./components/KanbanBoard";
 import LearningTab from "./components/LearningTab";
+import KnowledgeTab from "./components/KnowledgeTab";
 import QueueBar from "./components/QueueBar";
 import { AlertTriangle, Bot, Brain, ChevronLeft, ChevronRight, Eye, FolderGit2, FolderOpen, GitBranch, Inbox, Kanban, MessageSquare, Network, Pencil, Plus, Send, Sparkles, Trash2, X } from "lucide-react";
 import { api } from "./api";
@@ -36,9 +37,9 @@ export default function App() {
   const [memories, setMemories] = useState<Memory[]>([]);
   const [skills, setSkills] = useState<Skill[]>([]);
   const [inboxItems, setInboxItems] = useState<InboxItem[]>([]);
-  const [tab, setTab] = useState<"mindmap" | "workspace" | "inbox" | "global_kanban" | "learning">("mindmap");
-  const [lastProjectTab, setLastProjectTab] = useState<"mindmap" | "workspace" | "learning">("mindmap");
-  const [mobileTab, setMobileTab] = useState<"projects" | "mindmap" | "kanban" | "chat" | "inbox" | "global_kanban" | "learning">("mindmap");
+  const [tab, setTab] = useState<"mindmap" | "workspace" | "inbox" | "global_kanban" | "learning" | "knowledge">("mindmap");
+  const [lastProjectTab, setLastProjectTab] = useState<"mindmap" | "workspace" | "learning" | "knowledge">("mindmap");
+  const [mobileTab, setMobileTab] = useState<"projects" | "mindmap" | "kanban" | "chat" | "inbox" | "global_kanban" | "learning" | "knowledge">("mindmap");
   const [llmStatus, setLlmStatus] = useState<LLMStatus>({
     state: "starting",
     connected: false,
@@ -189,7 +190,7 @@ export default function App() {
   const inFlightCount = allCards.filter((c) => IN_FLIGHT_STATUSES.includes(c.status)).length;
   const isGlobalTab = tab === "inbox" || tab === "global_kanban";
 
-  const selectProjectTab = (nextTab: "mindmap" | "workspace" | "learning", nextMobile?: "mindmap" | "kanban" | "chat" | "learning") => {
+  const selectProjectTab = (nextTab: "mindmap" | "workspace" | "learning" | "knowledge", nextMobile?: "mindmap" | "kanban" | "chat" | "learning" | "knowledge") => {
     setLastProjectTab(nextTab);
     setTab(nextTab);
     setMobileTab(nextMobile ?? (nextTab === "workspace" ? "kanban" : nextTab));
@@ -636,6 +637,9 @@ export default function App() {
                     <Brain size={13} style={{ verticalAlign: "middle", marginRight: 5 }} />
                     Memories ({memories.length}) & Skills ({skills.length})
                   </button>
+                  <button className={tab === "knowledge" ? "primary" : ""} onClick={() => selectProjectTab("knowledge", "knowledge")}>
+                    Knowledge
+                  </button>
                 </div>
               </>
             )}
@@ -799,6 +803,11 @@ export default function App() {
             onMemoryDeleted={(id) => setMemories((prev) => prev.filter((x) => x.id !== id))}
             onSkillUpdated={(updated) => setSkills((prev) => prev.map((x) => (x.id === updated.id ? updated : x)))}
           />
+        )}
+
+        {/* Project Knowledge */}
+        {tab === "knowledge" && mobileTab !== "projects" && (
+          <KnowledgeTab activeProject={activeProject} />
         )}
 
         {/* Mobile Bottom Pill Bar */}

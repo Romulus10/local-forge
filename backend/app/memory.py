@@ -263,4 +263,8 @@ async def reflect_and_learn(project_id: int, card_id: int | None, task_title: st
             _write_skill_markdown(name, desc, triggers, instr)
             saved["skill"] = name
 
+    if saved.get("memory"):
+        from .knowledge import merge_reflection_into_brief
+        merge_reflection_into_brief(project_id, saved["memory"])
+
     return saved or None

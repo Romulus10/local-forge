@@ -491,6 +491,14 @@ async def _run_worker_iteration() -> bool:
         return False
     jobs = await _next_eligible_jobs()
     if not jobs:
+        with get_conn() as conn:
+            row = conn.execute(
+                "SELECT project_id FROM project_knowledge WHERE status IN ('static_only', 'stale') ORDER BY updated_at ASC LIMIT 1"
+            ).fetchone()
+        if row:
+            from .knowledge import synthesize_project_knowledge
+            await synthesize_project_knowledge(row["project_id"])
+            return True
         return False
     if len(jobs) == 1:
         await _execute_job(jobs[0])

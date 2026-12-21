@@ -194,6 +194,16 @@ def init_db() -> None:
                 ctx_size INTEGER,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS project_knowledge (
+                project_id INTEGER PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+                brief_markdown TEXT NOT NULL DEFAULT '',
+                static_summary_json TEXT NOT NULL DEFAULT '{}',
+                repo_sig TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending',
+                last_scanned_at TEXT,
+                updated_at TEXT NOT NULL
+            );
             """
         )
         existing_providers = conn.execute("SELECT COUNT(*) AS cnt FROM llm_providers").fetchone()["cnt"]

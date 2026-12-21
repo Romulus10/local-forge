@@ -202,8 +202,12 @@ async def run_agent_turn(
             if s["id"] not in used_skill_ids:
                 used_skill_ids.append(s["id"])
 
+    from .knowledge import get_project_brief
+    brief = await asyncio.to_thread(get_project_brief, project_id, 1600)
     system_prompt = _build_static_system_prompt(project_name, str(project_path))
     dynamic_prefix = _format_dynamic_context(ctx)
+    if brief:
+        dynamic_prefix = f"Project Brief:\n{brief}\n\n{dynamic_prefix}"
 
     llm_messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
     for r in reversed(history_rows):

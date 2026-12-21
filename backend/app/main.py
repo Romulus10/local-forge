@@ -902,6 +902,39 @@ def get_project_repomap(project_id: int) -> dict[str, Any]:
     return {"repomap": get_repo_map(project_id, Path(row["path"]))}
 
 
+class KnowledgeUpdateRequest(BaseModel):
+    brief_markdown: str
+
+
+@app.get("/api/projects/{project_id}/knowledge")
+def get_project_knowledge_endpoint(project_id: int) -> dict[str, Any]:
+    from .knowledge import get_project_knowledge
+    data = get_project_knowledge(project_id)
+    if not data:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return data
+
+
+@app.put("/api/projects/{project_id}/knowledge")
+def update_project_knowledge_endpoint(project_id: int, req: KnowledgeUpdateRequest) -> dict[str, Any]:
+    from .knowledge import update_project_brief
+    with get_conn() as conn:
+        if not conn.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone():
+            raise HTTPException(status_code=404, detail="Project not found")
+    return update_project_brief(project_id, req.brief_markdown)
+
+
+@app.post("/api/projects/{project_id}/knowledge/scan")
+async def scan_project_knowledge_endpoint(project_id: int) -> dict[str, Any]:
+    from .knowledge import run_static_scan, synthesize_project_knowledge
+    with get_conn() as conn:
+        if not conn.execute("SELECT id FROM projects WHERE id = ?", (project_id,)).fetchone():
+            raise HTTPException(status_code=404, detail="Project not found")
+    state = await asyncio.to_thread(run_static_scan, project_id)
+    asyncio.create_task(synthesize_project_knowledge(project_id))
+    return state
+
+
 @app.get("/api/queue")
 def get_queue() -> dict[str, Any]:
     return get_work_queue()
