@@ -129,6 +129,23 @@ async def test_triage_discovery_to_breakdown_to_on_deck_and_promote(monkeypatch:
                 ]
             }
 
+        # Pass 4: Devil's Advocate Review
+        if "Triage Pass 4 of 5" in sys_prompt:
+            return {
+                "choices": [{
+                    "message": {
+                        "content": "",
+                        "tool_calls": [{
+                            "id": "tc_da_1",
+                            "function": {
+                                "name": "finish_task",
+                                "arguments": '{"summary": "Checked edge cases and breaking changes; no blockers."}',
+                            },
+                        }],
+                    }
+                }]
+            }
+
         # Pass 5: Final Refined Plan (tool-free, fresh context)
         if "Triage Pass 5 of 5" in sys_prompt:
             assert tools is None
