@@ -60,7 +60,7 @@ services:
       - ./data:/app/data
       - ./projects:/app/projects
       # Optional: uncomment to use host SSH keys for git@github.com:... remotes
-      # - ~/.ssh:/root/.ssh:ro
+      # - ~/.ssh:/root/.ssh-host:ro
     ports:
       - "8000:8000"
     healthcheck:
