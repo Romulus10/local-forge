@@ -241,8 +241,6 @@ async def reflect_and_learn(project_id: int, card_id: int | None, task_title: st
                      anchor_signature(root, paths) if (root and paths) else "", now),
                 )
                 saved["memory"] = clean_mem
-                from .knowledge import merge_reflection_into_brief
-                merge_reflection_into_brief(project_id, clean_mem)
 
         skill = data.get("skill")
         if isinstance(skill, dict) and skill.get("name") and skill.get("instructions"):
@@ -264,5 +262,9 @@ async def reflect_and_learn(project_id: int, card_id: int | None, task_title: st
             )
             _write_skill_markdown(name, desc, triggers, instr)
             saved["skill"] = name
+
+    if saved.get("memory"):
+        from .knowledge import merge_reflection_into_brief
+        merge_reflection_into_brief(project_id, saved["memory"])
 
     return saved or None
