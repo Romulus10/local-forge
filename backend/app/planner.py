@@ -577,8 +577,8 @@ def _build_evidence_fallback(
     parts.append(
         "### Step-by-Step Implementation Plan\n"
         f"1. Inspect the relevant files listed above and implement: {title}\n"
-        "2. Add or update tests covering the new behavior and edge cases.\n"
-        "3. Run the project test suite and build/lint checks to verify."
+        "2. Add or update test code as part of implementation when appropriate; do not create a separate task to execute tests.\n"
+        "3. Perform an additional static code-quality and consistency review by reading the relevant code. Do not create tasks to execute tests, lint, typecheck, or builds."
     )
     if ledger.entries:
         parts.append(f"### Inspected Code Excerpts\n{ledger.format_for_prompt(max_chars=2400)}")
@@ -1155,8 +1155,8 @@ async def decompose_breakdown_card(card_id: int) -> list[dict[str, Any]]:
         "Rules:\n"
         "- Each subtask must touch at most 1-2 files and have 1 clear, single-responsibility goal.\n"
         "- Order subtasks sequentially (dependencies first).\n"
-        "- Include exact target file paths and a deterministic shell verify_cmd whenever possible.\n"
-        "- Where applicable (whenever a subtask adds or modifies testable logic, APIs, utilities, or components — skipping pure docs, styling, or static config), add a dedicated unit test subtask that depends on the implementation subtask via \"depends_on\" and includes a test runner \"verify_cmd\" (e.g. pytest or vitest).\n"
+        "- Include exact target file paths. Use verify_cmd only for deterministic checks that do not run tests, lint, typecheck, or builds. For static-review subtasks, leave verify_cmd empty and name the files, symbols, and consistency/quality questions to inspect.\n"
+        "- Do not create subtasks whose purpose is to run tests, lint, typecheck, or builds. Instead, add an independent static code-quality and consistency review subtask, scoped to reading the relevant implementation and callers, with dependencies on the implementation subtasks it reviews.\n"
         "- If a subtask depends on earlier subtasks, list their 0-based indices in \"depends_on\" (e.g. [0]).\n"
         + (
             "- If existing preserved subtasks already cover all remaining work, respond with an empty JSON array `[]`.\n"
@@ -1200,7 +1200,7 @@ async def decompose_breakdown_card(card_id: int) -> list[dict[str, Any]]:
         review_prompt = (
             "You are a Staff Engineer reviewing a proposed subtask breakdown before subtasks are created.\n"
             "Check the proposed JSON subtask list against the Fleshed-Out Plan and Preserved Subtasks for:\n"
-            "1. Completeness: every requirement, edge-case mitigation, and test from the Fleshed-Out Plan is covered.\n"
+            "1. Completeness: every requirement and edge-case mitigation from the Fleshed-Out Plan is covered, including its requested static code-quality and consistency review. Do not require dedicated test, lint, typecheck, or build execution subtasks.\n"
             "2. Dependency ordering: `depends_on` indices are valid 0-based integers referencing earlier/other subtasks, acyclic, and logically ordered.\n"
             "3. Scope & atomicity: no duplicate or overlapping subtasks, and no overly broad subtasks that should be split.\n"
             "4. Alignment: no duplication of any Preserved Subtasks.\n\n"
