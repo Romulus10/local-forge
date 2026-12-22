@@ -22,12 +22,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && git config --system core.preloadIndex true \
     && git config --system core.untrackedCache true
 
-# Node.js 22 LTS, npm/npx, and global TypeScript compiler (tsc)
+# Node.js 22 LTS, npm/npx, and global TypeScript and ESLint tools
 COPY --from=node_base /usr/local/bin/node /usr/local/bin/node
 COPY --from=node_base /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && ln -sf /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
-    && npm install -g typescript \
+    && npm install -g typescript eslint \
     && npm cache clean --force
 
 # .NET 8.0 LTS + .NET 10.0 LTS SDKs side-by-side (copy 10.0 second so the newer host muxer wins)
