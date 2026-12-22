@@ -426,8 +426,8 @@ export default function KanbanBoard({
                           .join(", ")}
                       </div>
                     )}
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, marginBottom: 4 }}>
-                      <div style={{ fontWeight: 600 }}>{c.title}</div>
+                    <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 6, marginBottom: 4 }}>
+                      <div style={{ fontWeight: 600, minWidth: 0, overflowWrap: "anywhere" }}>{c.title}</div>
                       {(() => {
                         const prio = getPriorityMeta(c.priority);
                         return prio ? (
