@@ -9,8 +9,23 @@ from app import worker
 from app.db import get_conn, utc_now
 from app.git_ops import ensure_parent_branch
 from app.main import app
-from app.planner import decompose_breakdown_card, run_triage_discovery
+from app.planner import _EvidenceLedger, _build_evidence_fallback, decompose_breakdown_card, run_triage_discovery
 from app.repomap import get_repo_map
+
+
+def test_evidence_fallback_requests_static_review_without_test_execution_task() -> None:
+    fallback = _build_evidence_fallback(
+        title="Update greeting",
+        original_desc="",
+        files=["app.py"],
+        ledger=_EvidenceLedger(),
+        discovery_notes="",
+        critique_notes="",
+    )
+
+    assert "Add or update test code as part of implementation when appropriate" in fallback
+    assert "Do not create tasks to execute tests, lint, typecheck, or builds" in fallback
+    assert "additional static code-quality and consistency review" in fallback
 
 
 def _make_triage_fake_chat(plan_text: str, captured_prompts: list[str] | None = None):
@@ -171,9 +186,10 @@ async def test_rebreakdown_replaces_unstarted_and_preserves_started_committed_an
                     "content": json.dumps([
                         # Duplicate of preserved done task -> should be deterministically skipped!
                         {"title": "Add greet parameter", "target_files": ["app.py"], "instructions": "dup", "verify_cmd": ""},
-                        # Two net-new remaining subtasks where index 2 depends on index 1
-                        {"title": "Add unit tests for greet", "target_files": ["test_app.py"], "instructions": "Add tests", "verify_cmd": "pytest"},
-                        {"title": "Document greet usage", "target_files": ["README.md"], "instructions": "Update docs", "verify_cmd": "", "depends_on": [1]},
+                        # Implementation, static review, then docs; review depends on implementation.
+                        {"title": "Handle blank names in greet", "target_files": ["app.py"], "instructions": "Trim names and preserve the no-argument behavior", "verify_cmd": ""},
+                        {"title": "Review greet implementation for code quality and consistency", "target_files": ["app.py", "cli.py"], "instructions": "Read the implementation and caller; report concrete consistency or quality issues", "verify_cmd": "", "depends_on": [1]},
+                        {"title": "Document greet usage", "target_files": ["README.md"], "instructions": "Update docs", "verify_cmd": "", "depends_on": [2]},
                     ])
                 }
             }]
@@ -182,11 +198,18 @@ async def test_rebreakdown_replaces_unstarted_and_preserves_started_committed_an
     monkeypatch.setattr("app.planner.chat_completion", fake_breakdown_chat)
     created = await decompose_breakdown_card(parent_id)
 
-    assert len(created) == 2
-    assert [c["title"] for c in created] == ["Add unit tests for greet", "Document greet usage"]
+    assert len(created) == 3
+    assert [c["title"] for c in created] == [
+        "Handle blank names in greet",
+        "Review greet implementation for code quality and consistency",
+        "Document greet usage",
+    ]
 
     # Prompt included all 4 preserved subtasks (Pass 1 + Pass 2 review)
     assert len(seen_prompts) == 2
+    assert "Do not create subtasks whose purpose is to run tests, lint, typecheck, or builds" in seen_prompts[0]
+    assert "For static-review subtasks, leave verify_cmd empty" in seen_prompts[0]
+    assert "Do not require dedicated test, lint, typecheck, or build execution subtasks" in seen_prompts[1]
     for label in ("Add greet parameter", "Update CLI caller", "[Review] app.py:2", "Previously attempted step"):
         assert label in seen_prompts[0]
 
@@ -194,10 +217,12 @@ async def test_rebreakdown_replaces_unstarted_and_preserves_started_committed_an
         parent = conn.execute("SELECT status FROM cards WHERE id = ?", (parent_id,)).fetchone()
         children = conn.execute("SELECT id, title, status FROM cards WHERE parent_card_id = ? ORDER BY id ASC", (parent_id,)).fetchall()
         child_ids = {c["id"] for c in children}
-        deps = conn.execute(
-            "SELECT blocker_card_id FROM card_dependencies WHERE card_id = ?",
-            (created[1]["id"],),
-        ).fetchall()
+        deps = {
+            row["id"]: [r["blocker_card_id"] for r in conn.execute(
+                "SELECT blocker_card_id FROM card_dependencies WHERE card_id = ?", (row["id"],)
+            ).fetchall()]
+            for row in created[1:]
+        }
 
     assert parent["status"] == "on_deck"
     # Preserved subtasks intact
@@ -206,7 +231,8 @@ async def test_rebreakdown_replaces_unstarted_and_preserves_started_committed_an
     assert old_on_deck_id not in child_ids
     assert old_backlog_id not in child_ids
     # Dependency index remapped cleanly even after dropping index 0 duplicate
-    assert [d["blocker_card_id"] for d in deps] == [created[0]["id"]]
+    assert deps[created[1]["id"]] == [created[0]["id"]]
+    assert deps[created[2]["id"]] == [created[1]["id"]]
 
 
 @pytest.mark.asyncio
