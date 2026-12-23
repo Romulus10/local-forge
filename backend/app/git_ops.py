@@ -818,6 +818,14 @@ def merge_upstream_branch(repo_root: Path, upstream_ref: str) -> list[str]:
     raise _git_failure(f"git merge --no-edit {upstream_ref}", proc)
 
 
+def abort_merge(repo_root: Path) -> None:
+    """Abort an in-progress git merge."""
+    env = _git_env()
+    proc = _run_git(repo_root, ["merge", "--abort"], env=env)
+    if proc.returncode != 0:
+        raise _git_failure("git merge --abort", proc)
+
+
 def ensure_local_forge_remote(repo_root: Path) -> Path:
     """Ensure a bare local-forge remote exists under projects_dir/.local-forge-remotes and is configured."""
     env = _git_env()

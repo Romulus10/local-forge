@@ -8,6 +8,7 @@ from typing import Any, Callable, Coroutine
 from .config import settings
 from .db import get_conn, utc_now
 from .git_ops import (
+    abort_merge,
     auto_commit_subtask,
     ensure_parent_branch,
     fetch_and_detect_upstream,
@@ -704,12 +705,27 @@ async def ship_kanban_card(card: dict[str, Any]) -> None:
         branch_name = root_info.get("branch_name")
         if not branch_name:
             raise RuntimeError("Card has no associated git branch to ship.")
+
+        base_branch = root_info.get("base_branch")
+        await emit({"type": "agent_step", "data": {"card_id": card_id, "message": f"Fetching upstream for {branch_name}"}})
+        upstream_ref = await asyncio.to_thread(fetch_and_detect_upstream, repo_path, base_branch)
+
+        await emit({"type": "agent_step", "data": {"card_id": card_id, "message": f"Merging {upstream_ref} into {branch_name}"}})
+        conflicts = await asyncio.to_thread(merge_upstream_branch, repo_path, upstream_ref)
+        if conflicts:
+            await emit({"type": "agent_step", "data": {"card_id": card_id, "message": f"Resolving merge conflicts ({len(conflicts)} file(s))"}})
+            await _resolve_merge_conflicts_with_agent(repo_path, card_id, branch_name, upstream_ref, conflicts)
+            remaining = await asyncio.to_thread(get_conflicted_files, repo_path)
+            if remaining:
+                await asyncio.to_thread(abort_merge, repo_path)
+                raise RuntimeError(f"Unresolved merge conflicts remain after agent resolution: {', '.join(remaining)}")
+
         await emit({"type": "agent_step", "data": {"card_id": card_id, "message": f"Pushing current commits from {branch_name} to origin"}})
         await asyncio.to_thread(push_branch_to_origin, repo_path, branch_name)
 
         now = utc_now()
         shipped_children: list[int] = []
-        ship_comment = f"[Ship] Pushed current worktree commits on '{branch_name}' to origin."
+        ship_comment = f"[Ship] Merged '{upstream_ref}' and pushed '{branch_name}' to origin."
         with get_conn() as conn:
             conn.execute(
                 "UPDATE cards SET status = 'done', updated_at = ? WHERE id = ? AND status = 'shipping'",
