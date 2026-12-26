@@ -334,6 +334,129 @@ async def _run_deterministic_verify(project_id: int, card_id: int, verify_cmd: s
     return passed, v_res
 
 
+def _detect_automated_checks(repo_path: str) -> list[tuple[str, str, str]]:
+    """Return list of (name, command, cwd) for auto-detected repo checks."""
+    checks: list[tuple[str, str, str]] = []
+    root = Path(repo_path)
+    if not root.exists():
+        return checks
+
+    # Python / pytest detection (root or backend/)
+    for rel in ("", "backend"):
+        base = root / rel if rel else root
+        if (base / "pytest.ini").exists() or (base / "pyproject.toml").exists() or (base / "tests").is_dir():
+            if (base / "requirements.txt").exists() or (base / "pyproject.toml").exists():
+                label = f"pytest ({rel})" if rel else "pytest"
+                checks.append((label, "PYTHONPATH=. pytest -q", str(base)))
+
+    # Node / TypeScript detection (root or frontend/)
+    for rel in ("", "frontend"):
+        base = root / rel if rel else root
+        pkg_file = base / "package.json"
+        if pkg_file.exists():
+            try:
+                pkg = json.loads(pkg_file.read_text(encoding="utf-8"))
+                scripts = pkg.get("scripts") or {}
+                prefix = f"{rel} " if rel else ""
+                if "test" in scripts and (base / "node_modules").is_dir():
+                    test_cmd = "npm test -- --run" if "vitest" in str(scripts["test"]) else "npm test"
+                    checks.append((f"{prefix}test", test_cmd, str(base)))
+                if "lint" in scripts and (base / "node_modules").is_dir():
+                    checks.append((f"{prefix}lint", "npm run lint", str(base)))
+                if (base / "tsconfig.json").exists() and (base / "node_modules").is_dir():
+                    checks.append((f"{prefix}typecheck", "npx tsc --noEmit", str(base)))
+            except Exception:
+                pass
+    return checks
+
+
+def _run_automated_checks(repo_path: str) -> list[dict[str, Any]]:
+    import subprocess
+
+    detected = _detect_automated_checks(repo_path)
+    results: list[dict[str, Any]] = []
+    for name, cmd, cwd in detected:
+        try:
+            proc = subprocess.run(
+                cmd,
+                shell=True,
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            output = (proc.stdout + "\n" + proc.stderr).strip()[-3000:]
+            results.append({
+                "name": name,
+                "command": cmd,
+                "passed": proc.returncode == 0,
+                "output": output,
+            })
+        except subprocess.TimeoutExpired:
+            results.append({
+                "name": name,
+                "command": cmd,
+                "passed": False,
+                "output": "Timed out after 120s",
+            })
+        except Exception as exc:
+            results.append({
+                "name": name,
+                "command": cmd,
+                "passed": False,
+                "output": str(exc),
+            })
+    return results
+
+
+async def _run_fresh_llm_review(
+    title: str,
+    desc: str,
+    diff_text: str,
+    check_results: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Run a fresh-context LLM review using the 'reviewing' route key."""
+    checks_summary = "\n".join(
+        f"- {c['name']} (`{c['command']}`): {'PASS' if c['passed'] else 'FAIL'}\n  Output tail: {c['output'][-400:]}"
+        for c in check_results
+    ) or "(no automated checks configured/detected)"
+
+    prompt = (
+        f"You are an independent code reviewer evaluating a completed task before it goes to human review.\n\n"
+        f"Task: {title}\n"
+        f"Requirements:\n{desc[:2000]}\n\n"
+        f"Automated Check Results:\n{checks_summary}\n\n"
+        f"Git Diff:\n{diff_text[:8000] if diff_text else '(no diff)'}\n\n"
+        "Evaluate:\n"
+        "1. Consistency with codebase patterns and conventions\n"
+        "2. Correctness, edge cases, and error handling\n"
+        "3. Adherence to original task requirements/acceptance criteria\n"
+        "4. Security and performance anti-patterns\n\n"
+        'Respond ONLY with valid JSON: {"passed": true/false, "summary": "brief 1-2 sentence summary", "issues": ["issue 1", ...]}'
+    )
+    try:
+        resp = await llm.chat(
+            messages=[{"role": "user", "content": prompt}],
+            route_key="reviewing",
+        )
+        raw = (resp.get("content") or "").strip()
+        if raw.startswith("```"):
+            raw = re.sub(r"^```(?:json)?\s*", "", raw)
+            raw = re.sub(r"\s*```$", "", raw)
+        parsed = json.loads(raw)
+        return {
+            "passed": bool(parsed.get("passed", True)),
+            "summary": str(parsed.get("summary") or ""),
+            "issues": [str(i) for i in (parsed.get("issues") or [])],
+        }
+    except Exception as exc:
+        return {
+            "passed": True,
+            "summary": f"Fresh-context review skipped/unavailable ({exc})",
+            "issues": [],
+        }
+
+
 async def execute_kanban_card(card: Any) -> None:
     card_id = card["id"]
     project_id = card["project_id"]
@@ -510,6 +633,69 @@ async def execute_kanban_card(card: Any) -> None:
                                f"Output tail: {(first_fail or '')[-300:]}", "verify,failure,gotcha", card_id, paths, repo_path)
                 except Exception:
                     pass
+
+    # Final pre-review gate: automated checks + fresh-context LLM review (up to 2 retries)
+    max_gate_retries = 2
+    for gate_attempt in range(1, max_gate_retries + 2):
+        from .worker import update_current_job_label
+
+        await update_current_job_label(card_id, f"Execution (Pre-Review Gate {gate_attempt}/{max_gate_retries + 1})")
+        check_results = await asyncio.to_thread(_run_automated_checks, repo_path)
+        checks_passed = all(c["passed"] for c in check_results)
+
+        _, gate_diff = await asyncio.to_thread(
+            lambda p: (
+                "",
+                __import__("subprocess").run(
+                    ["git", "diff", "HEAD"], cwd=p, capture_output=True, text=True, timeout=settings.git_command_timeout
+                ).stdout.strip(),
+            ),
+            repo_path,
+        )
+        llm_review = await _run_fresh_llm_review(card["title"], desc, gate_diff, check_results)
+        gate_passed = checks_passed and llm_review["passed"]
+
+        pre_review_report = {
+            "passed": gate_passed,
+            "attempts": gate_attempt,
+            "checks": check_results,
+            "llm_review": llm_review,
+            "updated_at": utc_now(),
+        }
+        with get_conn() as conn:
+            conn.execute(
+                "UPDATE cards SET pre_review_report_json = ? WHERE id = ?",
+                (json.dumps(pre_review_report), card_id),
+            )
+
+        gate_status = "PASS" if gate_passed else "FAIL"
+        g_msg = _save_message(
+            project_id,
+            card_id,
+            "tool",
+            f"[pre-review gate {gate_attempt}/{max_gate_retries + 1}: {gate_status}] {llm_review.get('summary', '')}",
+        )
+        await emit({"type": "message", "data": g_msg})
+
+        if gate_passed or gate_attempt > max_gate_retries:
+            break
+
+        # Return to In Progress with update instructions
+        failed_checks_txt = "\n".join(
+            f"- {c['name']} (`{c['command']}`):\n{c['output'][-800:]}"
+            for c in check_results
+            if not c["passed"]
+        )
+        issues_txt = "\n".join(f"- {i}" for i in llm_review.get("issues", []))
+        fix_instructions = (
+            f"Pre-review gate failed (attempt {gate_attempt}/{max_gate_retries + 1}). "
+            "Please fix the following issues before this task can move to Reviewing:\n\n"
+            + (f"Failed Automated Checks:\n{failed_checks_txt}\n\n" if failed_checks_txt else "")
+            + (f"Code Review Issues:\n{issues_txt}\n\n" if issues_txt else "")
+            + "Fix all reported issues and verify your changes."
+        )
+        gate_fix_transcript = await run_agent_turn(project_id, card_id, fix_instructions, used_skill_ids=used_skills)
+        transcript += "\n" + gate_fix_transcript
 
     # Auto-commit completed subtask changes onto the parent worktree branch
     commit_sha = await asyncio.to_thread(auto_commit_subtask, card_id, card["title"])

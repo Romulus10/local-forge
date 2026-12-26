@@ -109,6 +109,63 @@ export function ReviewModal({ card, onClose, onSubmitted }: Props) {
           </div>
         </div>
 
+        {/* Pre-Review Gate Report */}
+        {(() => {
+          if (!card.pre_review_report_json) return null;
+          let report: import("../types").PreReviewReport | null = null;
+          try {
+            report = JSON.parse(card.pre_review_report_json);
+          } catch {
+            return null;
+          }
+          if (!report) return null;
+          return (
+            <div style={{ padding: "10px 14px", borderBottom: "1px solid var(--border)", background: "var(--surface)", fontSize: 12 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
+                <span
+                  style={{
+                    fontWeight: 600,
+                    fontSize: 11,
+                    padding: "2px 7px",
+                    borderRadius: 4,
+                    background: report.passed ? "rgba(74, 222, 128, 0.15)" : "rgba(248, 113, 113, 0.15)",
+                    color: report.passed ? "#4ade80" : "#f87171",
+                  }}
+                >
+                  Pre-Review Gate: {report.passed ? "PASS" : "FAIL"}
+                </span>
+                <span style={{ color: "var(--muted)", fontSize: 11 }}>
+                  Attempts: {report.attempts}
+                </span>
+                {report.llm_review?.summary && (
+                  <span style={{ color: "var(--text)" }}>{report.llm_review.summary}</span>
+                )}
+              </div>
+              {report.llm_review?.issues && report.llm_review.issues.length > 0 && (
+                <ul style={{ margin: "4px 0 6px 18px", padding: 0, color: "#f87171" }}>
+                  {report.llm_review.issues.map((issue, idx) => (
+                    <li key={idx}>{issue}</li>
+                  ))}
+                </ul>
+              )}
+              {report.checks && report.checks.length > 0 && (
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 4 }}>
+                  {report.checks.map((chk, idx) => (
+                    <details key={idx} style={{ background: "var(--bg)", border: "1px solid var(--border)", borderRadius: 4, padding: "4px 8px" }}>
+                      <summary style={{ cursor: "pointer", fontSize: 11, color: chk.passed ? "#4ade80" : "#f87171" }}>
+                        {chk.passed ? "✓" : "✗"} {chk.name} ({chk.command})
+                      </summary>
+                      <pre style={{ margin: "6px 0 0", fontSize: 11, maxHeight: 160, overflow: "auto", whiteSpace: "pre-wrap" }}>
+                        {chk.output || "(no output)"}
+                      </pre>
+                    </details>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
         {/* Body */}
         <div className="review-grid">
           {/* Changed Files & Subtask Commits */}

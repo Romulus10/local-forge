@@ -47,6 +47,7 @@ def init_db() -> None:
                 base_branch TEXT,
                 commit_sha TEXT,
                 diff_snapshot TEXT,
+                pre_review_report_json TEXT,
                 archived INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -171,6 +172,8 @@ def init_db() -> None:
             conn.execute("ALTER TABLE cards ADD COLUMN queue_order INTEGER NOT NULL DEFAULT 0")
         if "retriage_feedback" not in cols:
             conn.execute("ALTER TABLE cards ADD COLUMN retriage_feedback TEXT NOT NULL DEFAULT ''")
+        if "pre_review_report_json" not in cols:
+            conn.execute("ALTER TABLE cards ADD COLUMN pre_review_report_json TEXT")
         skill_cols = [r["name"] for r in conn.execute("PRAGMA table_info(skills)").fetchall()]
         if "fail_count" not in skill_cols:
             conn.execute("ALTER TABLE skills ADD COLUMN fail_count INTEGER NOT NULL DEFAULT 0")
