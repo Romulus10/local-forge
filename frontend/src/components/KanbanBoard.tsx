@@ -542,19 +542,47 @@ export default function KanbanBoard({
                           </option>
                         ))}
                       </select>
-                      {(c.status === "reviewing" || c.status === "done") && (
-                        <button
-                          className="accent-cyan"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onOpenReview(c);
-                          }}
-                          style={{ fontSize: 11, padding: "2px 8px" }}
-                        >
-                          <Eye size={11} style={{ verticalAlign: "middle", marginRight: 3 }} />
-                          Code Review
-                        </button>
-                      )}
+                      {(c.status === "reviewing" || c.status === "done") && (() => {
+                        let preReviewPassed: boolean | null = null;
+                        if (c.pre_review_report_json) {
+                          try {
+                            preReviewPassed = Boolean(JSON.parse(c.pre_review_report_json).passed);
+                          } catch {
+                            preReviewPassed = null;
+                          }
+                        }
+                        return (
+                          <>
+                            {preReviewPassed !== null && (
+                              <span
+                                title={preReviewPassed ? "Pre-review checks & LLM review passed" : "Pre-review checks or LLM review had issues"}
+                                style={{
+                                  fontSize: 10,
+                                  fontWeight: 600,
+                                  padding: "2px 6px",
+                                  borderRadius: 4,
+                                  background: preReviewPassed ? "rgba(74, 222, 128, 0.15)" : "rgba(248, 113, 113, 0.15)",
+                                  color: preReviewPassed ? "#4ade80" : "#f87171",
+                                  border: `1px solid ${preReviewPassed ? "rgba(74, 222, 128, 0.35)" : "rgba(248, 113, 113, 0.35)"}`,
+                                }}
+                              >
+                                {preReviewPassed ? "Checks PASS" : "Checks FAIL"}
+                              </span>
+                            )}
+                            <button
+                              className="accent-cyan"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onOpenReview(c);
+                              }}
+                              style={{ fontSize: 11, padding: "2px 8px" }}
+                            >
+                              <Eye size={11} style={{ verticalAlign: "middle", marginRight: 3 }} />
+                              Code Review
+                            </button>
+                          </>
+                        );
+                      })()}
                       {(c.status === "reviewing" || c.status === "on_deck" || c.status === "done") && (
                         <button
                           className="ghost"

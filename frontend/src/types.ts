@@ -35,6 +35,27 @@ export interface CardDependencyRef {
   status: CardStatus;
 }
 
+export interface PreReviewCheck {
+  name: string;
+  command: string;
+  passed: boolean;
+  output: string;
+}
+
+export interface PreReviewLlmResult {
+  passed: boolean;
+  summary: string;
+  issues: string[];
+}
+
+export interface PreReviewReport {
+  passed: boolean;
+  attempts: number;
+  checks: PreReviewCheck[];
+  llm_review: PreReviewLlmResult | null;
+  updated_at: string;
+}
+
 export interface Card {
   id: number;
   project_id: number;
@@ -52,6 +73,7 @@ export interface Card {
   blocking?: CardDependencyRef[];
   is_blocked?: boolean;
   retriage_feedback?: string;
+  pre_review_report_json?: string | null;
   created_at: string;
   updated_at: string;
 }
