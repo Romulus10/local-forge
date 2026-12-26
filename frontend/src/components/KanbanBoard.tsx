@@ -14,6 +14,10 @@ export const COLUMNS: { key: CardStatus; label: string; accent: string; badge: s
   { key: "reviewing", label: "Reviewing", accent: "var(--lavender)", badge: "HUMAN" },
   { key: "shipping", label: "Shipping", accent: "var(--green)", badge: "AUTO SHIP" },
   { key: "done", label: "Done", accent: "var(--cyan)", badge: "DONE" },
+  { key: "ready_to_merge", label: "Ready to Merge", accent: "var(--lavender)", badge: "AUTO PREP" },
+  { key: "finalizing", label: "Finalizing", accent: "var(--amber)", badge: "RUNNING" },
+  { key: "safe_to_merge", label: "Safe to Merge", accent: "var(--green)", badge: "PR READY" },
+  { key: "merged", label: "Merged", accent: "var(--cyan)", badge: "MERGED" },
 ];
 
 export const IN_FLIGHT_STATUSES: CardStatus[] = [
@@ -24,6 +28,8 @@ export const IN_FLIGHT_STATUSES: CardStatus[] = [
   "in_progress",
   "reviewing",
   "shipping",
+  "ready_to_merge",
+  "finalizing",
 ];
 
 const PROJECT_TAG_COLORS = [
@@ -312,7 +318,7 @@ export default function KanbanBoard({
                 </span>
               </span>
               <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                {col.key === "done" && colCards.some((c) => !c.archived) && (
+                {col.key === "merged" && colCards.some((c) => !c.archived) && (
                   <button
                     type="button"
                     onClick={async () => {
@@ -326,7 +332,7 @@ export default function KanbanBoard({
                         onError?.(extractErrorMessage(err));
                       }
                     }}
-                    title="Archive all done tasks"
+                    title="Archive all merged tasks"
                     style={{ fontSize: 10, padding: "2px 6px" }}
                   >
                     Archive all
@@ -618,6 +624,28 @@ export default function KanbanBoard({
                         >
                           <ArrowUpRight size={11} style={{ verticalAlign: "middle", marginRight: 3 }} />
                           Ship
+                        </button>
+                      )}
+                      {c.status === "done" && (
+                        <button
+                          className="primary"
+                          title="Run final review, sync upstream, resolve conflicts, and push"
+                          onClick={async (e) => {
+                            e.stopPropagation();
+                            const prevStatus = c.status;
+                            setCards((prev) => prev.map((x) => (x.id === c.id ? { ...x, status: "ready_to_merge" } : x)));
+                            try {
+                              await api.updateCard(c.id, { status: "ready_to_merge" });
+                              onCardStatusUpdated?.(c.id, "ready_to_merge");
+                            } catch (err) {
+                              setCards((prev) => prev.map((x) => (x.id === c.id ? { ...x, status: prevStatus } : x)));
+                              onError?.(extractErrorMessage(err));
+                            }
+                          }}
+                          style={{ fontSize: 11, padding: "2px 8px" }}
+                        >
+                          <GitBranch size={11} style={{ verticalAlign: "middle", marginRight: 3 }} />
+                          Prepare Merge
                         </button>
                       )}
                       {c.status === "on_deck" && onDeckChildren.length > 0 && (

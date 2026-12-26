@@ -961,4 +961,126 @@ async def ship_kanban_card(card: dict[str, Any]) -> None:
         raise
 
 
+async def finalize_kanban_card(card: dict[str, Any]) -> None:
+    """Pull upstream, resolve conflicts, run final review & checks, push, and mark safe_to_merge."""
+    card_id = card["id"]
+    project_id = card["project_id"]
+    now = utc_now()
+    with get_conn() as conn:
+        updated = conn.execute(
+            "UPDATE cards SET status = 'finalizing', updated_at = ? WHERE id = ? AND status = 'ready_to_merge'",
+            (now, card_id),
+        ).rowcount
+    if updated:
+        await emit({"type": "card_updated", "data": {"id": card_id, "status": "finalizing"}})
+
+    try:
+        with get_conn() as conn:
+            project = conn.execute("SELECT path FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not project:
+            raise RuntimeError(f"Project {project_id} not found for card #{card_id}.")
+        repo_path = project["path"]
+
+        root_info = await asyncio.to_thread(get_root_card, card_id)
+        branch_name = root_info.get("branch_name")
+        if not branch_name:
+            raise RuntimeError("Card has no associated git branch to finalize.")
+
+        base_branch = root_info.get("base_branch")
+        await emit({"type": "agent_step", "data": {"card_id": card_id, "message": f"Fetching upstream for {branch_name}"}})
+        upstream_ref = await asyncio.to_thread(fetch_and_detect_upstream, repo_path, base_branch)
+
+        await emit({"type": "agent_step", "data": {"card_id": card_id, "message": f"Merging {upstream_ref} into {branch_name}"}})
+        conflicts = await asyncio.to_thread(merge_upstream_branch, repo_path, upstream_ref)
+        if conflicts:
+            await emit({"type": "agent_step", "data": {"card_id": card_id, "message": f"Resolving merge conflicts ({len(conflicts)} file(s))"}})
+            await _resolve_merge_conflicts_with_agent(repo_path, card_id, branch_name, upstream_ref, conflicts)
+            remaining = await asyncio.to_thread(get_conflicted_files, repo_path)
+            if remaining:
+                await asyncio.to_thread(abort_merge, repo_path)
+                raise RuntimeError(f"Unresolved merge conflicts remain after agent resolution: {', '.join(remaining)}")
+
+        await emit({"type": "agent_step", "data": {"card_id": card_id, "message": "Running final automated checks and code review"}})
+        check_results = await asyncio.to_thread(_run_automated_checks, repo_path)
+        checks_passed = all(c["passed"] for c in check_results)
+        _, gate_diff = await asyncio.to_thread(
+            lambda p: (
+                "",
+                __import__("subprocess").run(
+                    ["git", "diff", f"{upstream_ref}...HEAD"],
+                    cwd=p,
+                    capture_output=True,
+                    text=True,
+                    timeout=settings.git_command_timeout,
+                ).stdout.strip(),
+            ),
+            repo_path,
+        )
+        llm_review = await _run_fresh_llm_review(card["title"], card.get("description") or "", gate_diff, check_results)
+        gate_passed = checks_passed and llm_review["passed"]
+
+        pre_review_report = {
+            "passed": gate_passed,
+            "attempts": 1,
+            "checks": check_results,
+            "llm_review": llm_review,
+            "updated_at": utc_now(),
+        }
+        with get_conn() as conn:
+            conn.execute(
+                "UPDATE cards SET pre_review_report_json = ? WHERE id = ?",
+                (json.dumps(pre_review_report), card_id),
+            )
+        if not gate_passed:
+            failed_checks = [c["name"] for c in check_results if not c["passed"]]
+            issues = llm_review.get("issues") or []
+            reasons = []
+            if failed_checks:
+                reasons.append(f"Failed checks: {', '.join(failed_checks)}")
+            if not llm_review["passed"]:
+                reasons.append(f"Review issues: {'; '.join(issues) if issues else llm_review.get('summary', 'Review failed')}")
+            raise RuntimeError("Final review/checks failed: " + " | ".join(reasons))
+
+        await emit({"type": "agent_step", "data": {"card_id": card_id, "message": f"Pushing {branch_name} to origin"}})
+        await asyncio.to_thread(push_branch_to_origin, repo_path, branch_name)
+
+        now = utc_now()
+        finalize_comment = f"[Finalize] Merged '{upstream_ref}', passed final review & checks, and pushed '{branch_name}' to origin. Safe to merge PR."
+        with get_conn() as conn:
+            conn.execute(
+                "UPDATE cards SET status = 'safe_to_merge', updated_at = ? WHERE id = ? AND status = 'finalizing'",
+                (now, card_id),
+            )
+            comment_id = conn.execute(
+                "INSERT INTO card_comments (card_id, author, body, created_at) VALUES (?, 'agent', ?, ?)",
+                (card_id, finalize_comment, now),
+            ).lastrowid
+
+        inbox_item = create_inbox_item(
+            project_id,
+            card_id,
+            "report",
+            f"Safe to Merge: {card['title']}",
+            finalize_comment,
+        )
+        await emit({"type": "card_updated", "data": {"id": card_id, "status": "safe_to_merge"}})
+        await emit({"type": "comment_added", "data": {"id": comment_id, "card_id": card_id, "author": "agent", "body": finalize_comment, "created_at": now}})
+        await emit({"type": "inbox_updated", "data": inbox_item})
+    except Exception as exc:
+        now = utc_now()
+        err_comment = f"[Finalize Error] {exc}"
+        with get_conn() as conn:
+            conn.execute(
+                "UPDATE cards SET status = 'reviewing', updated_at = ? WHERE id = ? AND status = 'finalizing'",
+                (now, card_id),
+            )
+            comment_id = conn.execute(
+                "INSERT INTO card_comments (card_id, author, body, created_at) VALUES (?, 'agent', ?, ?)",
+                (card_id, err_comment, now),
+            ).lastrowid
+        await emit({"type": "card_updated", "data": {"id": card_id, "status": "reviewing"}})
+        await emit({"type": "comment_added", "data": {"id": comment_id, "card_id": card_id, "author": "agent", "body": err_comment, "created_at": now}})
+        raise
+
+
 from .worker import _current_job, _next_job, _retry_state, _run_job, _run_worker_iteration, _STAGE_ORDER, clear_failed_card, get_work_queue, kanban_worker_loop, recover_interrupted_work, reset_retry_state  # noqa: E402,F401
