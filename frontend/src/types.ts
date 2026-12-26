@@ -27,7 +27,11 @@ export type CardStatus =
   | "in_progress"
   | "reviewing"
   | "shipping"
-  | "done";
+  | "done"
+  | "ready_to_merge"
+  | "finalizing"
+  | "safe_to_merge"
+  | "merged";
 
 export interface CardDependencyRef {
   id: number;

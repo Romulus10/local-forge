@@ -61,6 +61,10 @@ VALID_CARD_STATUSES = {
     "reviewing",
     "shipping",
     "done",
+    "ready_to_merge",
+    "finalizing",
+    "safe_to_merge",
+    "merged",
 }
 
 
@@ -373,7 +377,7 @@ async def update_card(card_id: int, body: CardUpdate) -> dict[str, Any]:
                     status_code=409,
                     detail=f"Card #{card_id} cannot move to {target_label} while it is In Progress.",
                 )
-            if existing["status"] == "done":
+            if existing["status"] == "done" and status not in ("ready_to_merge", "finalizing", "safe_to_merge", "merged"):
                 raise HTTPException(
                     status_code=409,
                     detail=(
@@ -447,7 +451,7 @@ async def retriage_card(card_id: int, body: RetriageRequest) -> dict[str, Any]:
         existing = conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()
         if not existing:
             raise HTTPException(status_code=404, detail="Card not found")
-        if existing["status"] in ("in_progress", "shipping"):
+        if existing["status"] in ("in_progress", "shipping", "finalizing"):
             raise HTTPException(
                 status_code=409,
                 detail=f"Card #{card_id} cannot be sent back for re-triage while it is {existing['status']}.",
@@ -1019,7 +1023,7 @@ async def update_execution_enabled(body: ExecutionToggleRequest) -> dict[str, bo
 
 @app.put("/api/queue/order")
 async def reorder_queue(body: QueueReorderRequest) -> dict[str, bool]:
-    queued_statuses = ("triage", "breakdown", "ready", "in_progress", "shipping")
+    queued_statuses = ("triage", "breakdown", "ready", "in_progress", "shipping", "ready_to_merge", "finalizing")
     with get_conn() as conn:
         rows = conn.execute(
             f"SELECT id, parent_card_id FROM cards WHERE status IN ({','.join('?' for _ in queued_statuses)})",

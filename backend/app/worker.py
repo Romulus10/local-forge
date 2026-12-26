@@ -13,7 +13,15 @@ from .planner import decompose_breakdown_card, run_triage_discovery
 
 logger = logging.getLogger(__name__)
 
-_STAGE_ORDER = [("triage", "Discovery & Planning"), ("breakdown", "Breakdown"), ("ready", "Execution"), ("in_progress", "In Progress"), ("shipping", "Shipping")]
+_STAGE_ORDER = [
+    ("triage", "Discovery & Planning"),
+    ("breakdown", "Breakdown"),
+    ("ready", "Execution"),
+    ("in_progress", "In Progress"),
+    ("shipping", "Shipping"),
+    ("ready_to_merge", "Ready to Merge"),
+    ("finalizing", "Finalizing"),
+]
 _STAGE_LABELS = dict(_STAGE_ORDER)
 _QUEUED_STATUSES = tuple(_STAGE_LABELS.keys())
 _FAILURE_STAGE_TARGET = {
@@ -22,6 +30,8 @@ _FAILURE_STAGE_TARGET = {
     "ready": "ready",
     "in_progress": "ready",
     "shipping": "reviewing",
+    "ready_to_merge": "reviewing",
+    "finalizing": "reviewing",
 }
 _STAGE_DISPLAY_NAMES = {
     "triage": "Triage",
@@ -29,6 +39,8 @@ _STAGE_DISPLAY_NAMES = {
     "ready": "Ready",
     "in_progress": "In Progress",
     "shipping": "Shipping",
+    "ready_to_merge": "Ready to Merge",
+    "finalizing": "Finalizing",
 }
 
 _STAGE_ROUTE_KEYS = {
@@ -37,8 +49,10 @@ _STAGE_ROUTE_KEYS = {
     "ready": "in_progress",
     "in_progress": "in_progress",
     "shipping": "reviewing",
+    "ready_to_merge": "reviewing",
+    "finalizing": "reviewing",
 }
-_MUTATING_STAGES = frozenset({"ready", "in_progress", "shipping"})
+_MUTATING_STAGES = frozenset({"ready", "in_progress", "shipping", "ready_to_merge", "finalizing"})
 
 RETRY_BACKOFF_BASE_SECONDS = 30.0
 RETRY_BACKOFF_MAX_SECONDS = 120.0
@@ -259,7 +273,7 @@ def _get_card_status_sync(card_id: int) -> str | None:
 
 
 async def _run_job(job: dict[str, Any]) -> None:
-    from .agent import emit, execute_kanban_card, ship_kanban_card
+    from .agent import emit, execute_kanban_card, finalize_kanban_card, ship_kanban_card
     card = job["card"]
     stage = job["stage"]
     if stage == "triage":
@@ -275,6 +289,8 @@ async def _run_job(job: dict[str, Any]) -> None:
             await emit({"type": "inbox_updated", "data": {"card_id": card["id"]}})
     elif stage == "shipping":
         await ship_kanban_card(card)
+    elif stage in ("ready_to_merge", "finalizing"):
+        await finalize_kanban_card(card)
     else:
         await execute_kanban_card(card)
 
@@ -286,7 +302,7 @@ async def _fail_job_card(job_info: dict[str, Any], reason: str, *, pause_for_rev
     card_id = job_info["card_id"]
     stage = job_info["stage"]
     target_status = (
-        ("reviewing" if stage == "shipping" else "on_deck")
+        ("reviewing" if stage in ("shipping", "ready_to_merge", "finalizing") else "on_deck")
         if pause_for_review
         else _FAILURE_STAGE_TARGET.get(stage, stage)
     )
