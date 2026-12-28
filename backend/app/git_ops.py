@@ -826,9 +826,10 @@ def abort_merge(repo_root: Path) -> None:
         raise _git_failure("git merge --abort", proc)
 
 
-def ensure_local_forge_remote(repo_root: Path) -> Path:
+def ensure_local_forge_remote(repo_root: Path | str) -> Path:
     """Ensure a bare local-forge remote exists under projects_dir/.local-forge-remotes and is configured."""
     env = _git_env()
+    repo_root = Path(repo_root)
     resolved_root = repo_root.resolve()
     remotes_dir = settings.projects_dir.resolve() / ".local-forge-remotes"
     bare_repo = remotes_dir / f"{resolved_root.name}.git"
@@ -851,9 +852,10 @@ def ensure_local_forge_remote(repo_root: Path) -> Path:
     return bare_repo
 
 
-def push_branch_to_origin(repo_root: Path, branch_name: str) -> None:
+def push_branch_to_origin(repo_root: Path | str, branch_name: str) -> None:
     """Push branch_name's current HEAD to origin, falling back to a local-forge bare remote."""
     env = _git_env()
+    repo_root = Path(repo_root)
     has_origin = _run_git(repo_root, ["remote", "get-url", "origin"], env=env).returncode == 0
     if has_origin:
         proc = _run_git(repo_root, ["push", "-u", "origin", f"HEAD:refs/heads/{branch_name}"], env=env)

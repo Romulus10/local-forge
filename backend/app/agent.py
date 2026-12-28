@@ -979,7 +979,7 @@ async def finalize_kanban_card(card: dict[str, Any]) -> None:
             project = conn.execute("SELECT path FROM projects WHERE id = ?", (project_id,)).fetchone()
         if not project:
             raise RuntimeError(f"Project {project_id} not found for card #{card_id}.")
-        repo_path = project["path"]
+        repo_path = Path(project["path"])
 
         root_info = await asyncio.to_thread(get_root_card, card_id)
         branch_name = root_info.get("branch_name")
