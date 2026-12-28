@@ -791,6 +791,8 @@ async def test_per_provider_concurrency_and_project_mutating_serialization(
 ) -> None:
     now = utc_now()
     with get_conn() as conn:
+        conn.execute("DELETE FROM llm_routes")
+        conn.execute("DELETE FROM llm_providers")
         p1 = conn.execute(
             "INSERT INTO llm_providers (name, base_url, api_key, default_model, ctx_size, is_default, created_at, updated_at) VALUES ('ProviderA', 'http://localhost:8001/v1', '', 'm1', 4096, 1, ?, ?)",
             (now, now),

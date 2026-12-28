@@ -63,6 +63,8 @@ _current_job: dict[str, Any] | None = None
 # {retry_count, retry_order, retry_after_mono, retry_after, backoff_seconds, last_error, inbox_item_id}
 _retry_state: dict[tuple[int, str], dict[str, Any]] = {}
 _retry_seq: int = 0
+_provider_cooldowns: dict[int | str, float] = {}
+PROVIDER_COOLDOWN_SECONDS = 60.0
 _EXECUTION_ENABLED_KEY = "ready_execution_enabled"
 
 
@@ -112,7 +114,13 @@ def reset_retry_state() -> None:
     """Clear all in-memory retry/backoff state (primarily for tests)."""
     global _retry_seq
     _retry_state.clear()
+    _provider_cooldowns.clear()
     _retry_seq = 0
+
+
+def reset_provider_cooldowns() -> None:
+    """Clear all in-memory provider cooldowns."""
+    _provider_cooldowns.clear()
 
 
 def clear_failed_card(card_id: int) -> None:
@@ -229,17 +237,31 @@ def _next_eligible_jobs_sync() -> list[dict[str, Any]]:
         return []
     eligible.sort(key=lambda item: item[0])
 
+    from .llm import list_available_providers
+    available_providers = list_available_providers()
     busy_providers = {j["provider_key"] for j in _active_jobs.values() if "provider_key" in j}
     busy_mutating_projects = {
         j["project_id"] for j in _active_jobs.values() if j.get("stage") in _MUTATING_STAGES
     }
     selected: list[dict[str, Any]] = []
     for _, row, status in eligible:
-        provider_key, provider_name = _resolve_stage_provider(status)
-        if provider_key in busy_providers:
-            continue
         if status in _MUTATING_STAGES and row["project_id"] in busy_mutating_projects:
             continue
+        preferred_key, preferred_name = _resolve_stage_provider(status)
+        if preferred_key not in busy_providers and _provider_cooldowns.get(preferred_key, 0.0) <= now_mono:
+            provider_key, provider_name = preferred_key, preferred_name
+        else:
+            fallback = next(
+                (
+                    (k, n)
+                    for k, n in available_providers
+                    if k not in busy_providers and _provider_cooldowns.get(k, 0.0) <= now_mono
+                ),
+                None,
+            )
+            if fallback is None:
+                continue
+            provider_key, provider_name = fallback
         busy_providers.add(provider_key)
         if status in _MUTATING_STAGES:
             busy_mutating_projects.add(row["project_id"])
@@ -424,7 +446,9 @@ def recover_interrupted_work() -> list[dict[str, Any]]:
 
 
 async def _execute_job(job: dict[str, Any]) -> None:
+    import httpx
     from .agent import acquire_agent_busy, emit, release_agent_busy
+    from .llm import _override_provider_id
 
     card = job["card"]
     card_id = card["id"]
@@ -433,6 +457,9 @@ async def _execute_job(job: dict[str, Any]) -> None:
     if provider_key is None:
         provider_key, provider_name = _resolve_stage_provider(job["stage"])
 
+    override_token = (
+        _override_provider_id.set(provider_key) if isinstance(provider_key, int) else None
+    )
     job_info: dict[str, Any] = {
         "card_id": card_id,
         "project_id": card["project_id"],
@@ -486,13 +513,27 @@ async def _execute_job(job: dict[str, Any]) -> None:
             job_info["title"],
             job_info["stage"],
         )
-        await _fail_job_card(
-            job_info,
-            f"Error: {exc}",
-            pause_for_review=isinstance(exc, DirtyWorktreeError),
-        )
-        await emit({"type": "error", "data": f"Card #{card_id} ({job_info['stage_label']}) failed: {exc}"})
+        is_unreachable = isinstance(exc, (httpx.ConnectError, httpx.TimeoutException, ConnectionError, TimeoutError))
+        if is_unreachable:
+            _provider_cooldowns[provider_key] = _now_monotonic() + PROVIDER_COOLDOWN_SECONDS
+            clear_failed_card(card_id)
+            logger.warning(
+                "Provider %s unreachable (%s); cooling down for %.0fs and re-queuing card #%s",
+                provider_name,
+                exc,
+                PROVIDER_COOLDOWN_SECONDS,
+                card_id,
+            )
+        else:
+            await _fail_job_card(
+                job_info,
+                f"Error: {exc}",
+                pause_for_review=isinstance(exc, DirtyWorktreeError),
+            )
+            await emit({"type": "error", "data": f"Card #{card_id} ({job_info['stage_label']}) failed: {exc}"})
     finally:
+        if override_token is not None:
+            _override_provider_id.reset(override_token)
         _active_jobs.pop(card_id, None)
         _sync_current_job()
         await release_agent_busy(card["project_id"], card_id)
