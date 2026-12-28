@@ -36,6 +36,7 @@ async def test_ship_kanban_card_merges_upstream_and_pushes() -> None:
         patch.object(agent, "fetch_and_detect_upstream", return_value="origin/main") as mock_fetch,
         patch.object(agent, "merge_upstream_branch", return_value=[]) as mock_merge,
         patch.object(agent, "_resolve_merge_conflicts_with_agent", new_callable=AsyncMock) as mock_resolve,
+        patch.object(agent, "_run_fresh_llm_review", new_callable=AsyncMock, return_value={"passed": True, "summary": "LGTM", "issues": []}),
         patch.object(agent, "push_branch_to_origin") as mock_push,
     ):
         await agent.ship_kanban_card(card)
@@ -63,6 +64,7 @@ async def test_ship_kanban_card_resolves_conflicts_and_pushes() -> None:
         patch.object(agent, "_resolve_merge_conflicts_with_agent", new_callable=AsyncMock) as mock_resolve,
         patch.object(agent, "get_conflicted_files", return_value=[]),
         patch.object(agent, "abort_merge") as mock_abort,
+        patch.object(agent, "_run_fresh_llm_review", new_callable=AsyncMock, return_value={"passed": True, "summary": "LGTM", "issues": []}),
         patch.object(agent, "push_branch_to_origin") as mock_push,
     ):
         await agent.ship_kanban_card(card)

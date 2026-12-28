@@ -1,10 +1,68 @@
+import json
 import os
+import re
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
 from .config import settings
 from .inbox import create_inbox_item
+
+_STUB_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("TODO/FIXME/XXX comment", re.compile(r"(?:#|//|/\*)\s*(?:TODO|FIXME|XXX)\b", re.IGNORECASE)),
+    ("NotImplementedError", re.compile(r"\braise\s+NotImplementedError\b")),
+    ("bare pass body", re.compile(r"^\s*pass\s*(?:#.*)?$")),
+    ("bare ellipsis (...) body", re.compile(r"^\s*\.\.\.\s*(?:#.*)?$")),
+]
+
+
+def scan_stubs_in_text(text: str, rel_path: str = "") -> list[str]:
+    """Return a list of stub/incomplete-code warnings found in added/edited text."""
+    warnings: list[str] = []
+    for idx, line in enumerate(text.splitlines(), start=1):
+        for label, pattern in _STUB_PATTERNS:
+            if pattern.search(line):
+                loc = f"{rel_path}:{idx}" if rel_path else f"line {idx}"
+                warnings.append(f"{loc}: {label} ({line.strip()[:80]})")
+                break
+    return warnings
+
+
+def _post_edit_check(target: Path, rel_path: str) -> str:
+    """Run fast deterministic syntax/JSON/stub checks after a file edit."""
+    issues: list[str] = []
+    suffix = target.suffix.lower()
+    if suffix == ".py":
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-m", "py_compile", str(target)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout).strip()[:400]
+                issues.append(f"Python syntax error: {err}")
+        except Exception as exc:
+            issues.append(f"py_compile check failed: {exc}")
+    elif suffix == ".json":
+        try:
+            json.loads(target.read_text(encoding="utf-8", errors="replace"))
+        except Exception as exc:
+            issues.append(f"JSON syntax error: {exc}")
+
+    try:
+        content = target.read_text(encoding="utf-8", errors="replace")
+        stub_hits = scan_stubs_in_text(content, rel_path)
+        if stub_hits:
+            issues.append("Stubs/placeholders detected: " + "; ".join(stub_hits[:5]))
+    except Exception:
+        pass
+
+    if not issues:
+        return ""
+    return "\n[POST-EDIT WARNING — fix before finishing]:\n- " + "\n- ".join(issues)
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
@@ -258,7 +316,8 @@ def execute_tool(
                             repl_text += "\n"
                         updated = "".join(orig_lines[:idx]) + repl_text + "".join(orig_lines[idx + n :])
                         target.write_text(updated, encoding="utf-8")
-                        return f"Replaced 1 block in {args['path']} (whitespace-normalized match)"
+                        check_msg = _post_edit_check(target, args["path"])
+                        return f"Replaced 1 block in {args['path']} (whitespace-normalized match){check_msg}"
                     if len(matches) > 1:
                         return f"Error: whitespace-normalized search block matched {len(matches)} locations in {args['path']}; include more surrounding context lines."
                 return f"Error: exact search block not found in {args['path']}. Use read_file to inspect exact lines."
@@ -266,13 +325,15 @@ def execute_tool(
                 return f"Error: search block matched {count} locations in {args['path']}; include more surrounding context lines."
             updated = original.replace(search, replace, 1)
             target.write_text(updated, encoding="utf-8")
-            return f"Replaced 1 block in {args['path']} ({len(search)} -> {len(replace)} chars)"
+            check_msg = _post_edit_check(target, args["path"])
+            return f"Replaced 1 block in {args['path']} ({len(search)} -> {len(replace)} chars){check_msg}"
 
         if name == "write_file":
             target = _resolve_safe(project_root, args["path"])
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(args["content"], encoding="utf-8")
-            return f"Wrote {len(args['content'])} bytes to {args['path']}"
+            check_msg = _post_edit_check(target, args["path"])
+            return f"Wrote {len(args['content'])} bytes to {args['path']}{check_msg}"
 
         if name == "search_code":
             target = _resolve_safe(project_root, args.get("path", "."))

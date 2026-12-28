@@ -409,6 +409,33 @@ def _run_automated_checks(repo_path: str) -> list[dict[str, Any]]:
     return results
 
 
+def _scan_diff_for_stubs(diff_text: str) -> dict[str, Any]:
+    """Deterministically scan added lines in a git diff for stubs/incomplete code."""
+    from .tools import scan_stubs_in_text
+
+    current_file = ""
+    added_lines: list[tuple[str, str]] = []
+    for line in (diff_text or "").splitlines():
+        if line.startswith("+++ b/"):
+            current_file = line[6:]
+        elif line.startswith("+") and not line.startswith("+++"):
+            added_lines.append((current_file, line[1:]))
+
+    hits: list[str] = []
+    by_file: dict[str, list[str]] = {}
+    for fname, content in added_lines:
+        by_file.setdefault(fname, []).append(content)
+    for fname, lines in by_file.items():
+        hits.extend(scan_stubs_in_text("\n".join(lines), fname))
+
+    return {
+        "name": "Stub & Incomplete Code Scan",
+        "command": "deterministic-diff-stub-scan",
+        "passed": len(hits) == 0,
+        "output": "No stubs or placeholders found." if not hits else "\n".join(hits[:20]),
+    }
+
+
 async def _run_fresh_llm_review(
     title: str,
     desc: str,
@@ -431,13 +458,15 @@ async def _run_fresh_llm_review(
         "1. Consistency with codebase patterns and conventions\n"
         "2. Correctness, edge cases, and error handling\n"
         "3. Adherence to original task requirements/acceptance criteria\n"
-        "4. Security and performance anti-patterns\n\n"
+        "4. Security and performance anti-patterns\n"
+        "5. Completeness (no stubbed-out functions, TODOs, or placeholders)\n\n"
         'Respond ONLY with valid JSON: {"passed": true/false, "summary": "brief 1-2 sentence summary", "issues": ["issue 1", ...]}'
     )
     try:
-        resp = await llm.chat(
+        resp = await chat_completion(
             messages=[{"role": "user", "content": prompt}],
             route_key="reviewing",
+            priority=Priority.HIGH,
         )
         raw = (resp.get("content") or "").strip()
         if raw.startswith("```"):
@@ -499,11 +528,13 @@ async def execute_kanban_card(card: Any) -> None:
 
     desc = card["description"] or "No extra details."
     preflight_ctx = ""
+    target_files: list[str] = []
     m_files = re.search(r"Target files:\s*(.+)", desc)
     if m_files and m_files.group(1).strip() != "auto":
+        target_files = [x.strip() for x in m_files.group(1).split(",") if x.strip()][:5]
         workspace_path = await asyncio.to_thread(resolve_card_workspace, project_id, card_id)
         snippets = []
-        for rel in [x.strip() for x in m_files.group(1).split(",") if x.strip()][:3]:
+        for rel in target_files[:3]:
             file_content = await asyncio.to_thread(
                 execute_tool, workspace_path, "read_file", {"path": rel, "start_line": 1, "end_line": 180}
             )
@@ -527,8 +558,24 @@ async def execute_kanban_card(card: Any) -> None:
             "\n\nUser Re-triage Feedback (WHY a previous attempt was sent back — make sure your implementation addresses this):\n"
             f"{retriage_feedback.strip()}"
         )
-    prompt = f"Execute Kanban task: {card['title']}\n\nDetails:\n{desc}{retriage_ctx}{preflight_ctx}{resume_ctx}"
-    transcript = await run_agent_turn(project_id, card_id, prompt, used_skill_ids=used_skills)
+    if len(target_files) >= 2 and not prior:
+        from .worker import update_current_job_label
+
+        transcript_parts: list[str] = []
+        total_steps = len(target_files)
+        for idx, tf in enumerate(target_files, start=1):
+            await update_current_job_label(card_id, f"Micro-step {idx}/{total_steps}: {tf}")
+            step_prompt = (
+                f"Execute Kanban task (Micro-step {idx}/{total_steps}): {card['title']}\n\n"
+                f"Focus ONLY on implementing/updating `{tf}` for this micro-step, then verify it.\n"
+                f"Overall Details:\n{desc}{retriage_ctx}{preflight_ctx}"
+            )
+            part = await run_agent_turn(project_id, card_id, step_prompt, used_skill_ids=used_skills)
+            transcript_parts.append(part)
+        transcript = "\n".join(transcript_parts)
+    else:
+        prompt = f"Execute Kanban task: {card['title']}\n\nDetails:\n{desc}{retriage_ctx}{preflight_ctx}{resume_ctx}"
+        transcript = await run_agent_turn(project_id, card_id, prompt, used_skill_ids=used_skills)
 
     max_review_passes = max(0, settings.execution_review_passes)
     if max_review_passes > 0:
@@ -634,14 +681,25 @@ async def execute_kanban_card(card: Any) -> None:
                 except Exception:
                     pass
 
-    # Final pre-review gate: automated checks + fresh-context LLM review (up to 2 retries)
-    max_gate_retries = 2
+    # Final pre-review gate: automated checks + stub scan + fresh-context LLM review
+    max_gate_retries = 5
+    last_failure_sig = ""
+    identical_failure_count = 0
     for gate_attempt in range(1, max_gate_retries + 2):
         from .worker import update_current_job_label
 
+        # Respect user pause / status change between gate iterations
+        with get_conn() as conn:
+            card_row = conn.execute("SELECT status FROM cards WHERE id = ?", (card_id,)).fetchone()
+            try:
+                proj_row = conn.execute("SELECT execution_enabled FROM projects WHERE id = ?", (project_id,)).fetchone()
+            except Exception:
+                proj_row = None
+        if (proj_row and not proj_row["execution_enabled"]) or (card_row and card_row["status"] != "in_progress"):
+            break
+
         await update_current_job_label(card_id, f"Execution (Pre-Review Gate {gate_attempt}/{max_gate_retries + 1})")
         check_results = await asyncio.to_thread(_run_automated_checks, repo_path)
-        checks_passed = all(c["passed"] for c in check_results)
 
         _, gate_diff = await asyncio.to_thread(
             lambda p: (
@@ -652,6 +710,10 @@ async def execute_kanban_card(card: Any) -> None:
             ),
             repo_path,
         )
+        stub_check = _scan_diff_for_stubs(gate_diff)
+        check_results.append(stub_check)
+        checks_passed = all(c["passed"] for c in check_results)
+
         llm_review = await _run_fresh_llm_review(card["title"], desc, gate_diff, check_results)
         gate_passed = checks_passed and llm_review["passed"]
 
@@ -680,20 +742,40 @@ async def execute_kanban_card(card: Any) -> None:
         if gate_passed or gate_attempt > max_gate_retries:
             break
 
-        # Return to In Progress with update instructions
+        # Anti-spinning: detect repeated identical failures
+        failure_sig = "|".join(
+            f"{c['name']}:{c['output'][-200:]}" for c in check_results if not c["passed"]
+        ) + "|" + "|".join(llm_review.get("issues", []))
+        if failure_sig == last_failure_sig:
+            identical_failure_count += 1
+        else:
+            last_failure_sig = failure_sig
+            identical_failure_count = 1
+
         failed_checks_txt = "\n".join(
             f"- {c['name']} (`{c['command']}`):\n{c['output'][-800:]}"
             for c in check_results
             if not c["passed"]
         )
         issues_txt = "\n".join(f"- {i}" for i in llm_review.get("issues", []))
-        fix_instructions = (
-            f"Pre-review gate failed (attempt {gate_attempt}/{max_gate_retries + 1}). "
-            "Please fix the following issues before this task can move to Reviewing:\n\n"
-            + (f"Failed Automated Checks:\n{failed_checks_txt}\n\n" if failed_checks_txt else "")
-            + (f"Code Review Issues:\n{issues_txt}\n\n" if issues_txt else "")
-            + "Fix all reported issues and verify your changes."
-        )
+
+        if identical_failure_count >= 3:
+            await asyncio.sleep(2)
+            fix_instructions = (
+                f"ROOT-CAUSE RE-APPROACH (identical failure repeated {identical_failure_count} times):\n"
+                "Stop repeating the same edit. Step back, re-read the failing files and tests from scratch, "
+                "identify the underlying root cause, and try a fundamentally different fix.\n\n"
+                + (f"Failed Automated Checks:\n{failed_checks_txt}\n\n" if failed_checks_txt else "")
+                + (f"Code Review Issues:\n{issues_txt}\n\n" if issues_txt else "")
+            )
+        else:
+            fix_instructions = (
+                f"Pre-review gate failed (attempt {gate_attempt}/{max_gate_retries + 1}). "
+                "Please fix the following issues before this task can move to Reviewing:\n\n"
+                + (f"Failed Automated Checks:\n{failed_checks_txt}\n\n" if failed_checks_txt else "")
+                + (f"Code Review Issues:\n{issues_txt}\n\n" if issues_txt else "")
+                + "Fix all reported issues and verify your changes."
+            )
         gate_fix_transcript = await run_agent_turn(project_id, card_id, fix_instructions, used_skill_ids=used_skills)
         transcript += "\n" + gate_fix_transcript
 
@@ -905,6 +987,58 @@ async def ship_kanban_card(card: dict[str, Any]) -> None:
             if remaining:
                 await asyncio.to_thread(abort_merge, repo_path)
                 raise RuntimeError(f"Unresolved merge conflicts remain after agent resolution: {', '.join(remaining)}")
+
+        # Pre-push QA loop: automated checks + stub scan + fresh-context LLM review
+        max_qa_retries = 2
+        for qa_attempt in range(1, max_qa_retries + 2):
+            await emit({"type": "agent_step", "data": {"card_id": card_id, "message": f"Running pre-push QA ({qa_attempt}/{max_qa_retries + 1})"}})
+            check_results = await asyncio.to_thread(_run_automated_checks, repo_path)
+            def _get_branch_diff(p: str, u: str) -> str:
+                try:
+                    return __import__("subprocess").run(
+                        ["git", "diff", f"{u}...HEAD"], cwd=p, capture_output=True, text=True, timeout=settings.git_command_timeout
+                    ).stdout.strip()
+                except Exception:
+                    return ""
+
+            branch_diff = await asyncio.to_thread(_get_branch_diff, repo_path, upstream_ref)
+            check_results.append(_scan_diff_for_stubs(branch_diff))
+            checks_passed = all(c["passed"] for c in check_results)
+            llm_review = await _run_fresh_llm_review(card.get("title", ""), card.get("description", ""), branch_diff, check_results)
+            qa_passed = checks_passed and llm_review["passed"]
+
+            qa_report = {
+                "passed": qa_passed,
+                "attempts": qa_attempt,
+                "checks": check_results,
+                "llm_review": llm_review,
+                "updated_at": utc_now(),
+            }
+            with get_conn() as conn:
+                conn.execute(
+                    "UPDATE cards SET pre_review_report_json = ? WHERE id = ?",
+                    (json.dumps(qa_report), card_id),
+                )
+
+            if qa_passed:
+                break
+            if qa_attempt > max_qa_retries:
+                failed_names = ", ".join(c["name"] for c in check_results if not c["passed"]) or "LLM review"
+                raise RuntimeError(f"Pre-push QA failed after {qa_attempt} attempts ({failed_names}).")
+
+            failed_checks_txt = "\n".join(
+                f"- {c['name']} (`{c['command']}`):\n{c['output'][-800:]}"
+                for c in check_results
+                if not c["passed"]
+            )
+            issues_txt = "\n".join(f"- {i}" for i in llm_review.get("issues", []))
+            fix_prompt = (
+                f"Pre-push QA failed (attempt {qa_attempt}/{max_qa_retries + 1}) before pushing '{branch_name}'.\n"
+                "Fix all reported issues:\n\n"
+                + (f"Failed Checks:\n{failed_checks_txt}\n\n" if failed_checks_txt else "")
+                + (f"Review Issues:\n{issues_txt}\n\n" if issues_txt else "")
+            )
+            await run_agent_turn(project_id, card_id, fix_prompt)
 
         await emit({"type": "agent_step", "data": {"card_id": card_id, "message": f"Pushing current commits from {branch_name} to origin"}})
         await asyncio.to_thread(push_branch_to_origin, repo_path, branch_name)
