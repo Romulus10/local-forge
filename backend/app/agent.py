@@ -1016,7 +1016,8 @@ async def finalize_kanban_card(card: dict[str, Any]) -> None:
             ),
             repo_path,
         )
-        llm_review = await _run_fresh_llm_review(card["title"], card.get("description") or "", gate_diff, check_results)
+        card_desc = (card.get("description") if isinstance(card, dict) else (card["description"] if "description" in card.keys() else "")) or ""
+        llm_review = await _run_fresh_llm_review(card["title"], card_desc, gate_diff, check_results)
         gate_passed = checks_passed and llm_review["passed"]
 
         pre_review_report = {
