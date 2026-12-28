@@ -1,4 +1,5 @@
 import asyncio
+import contextvars
 import json
 import logging
 import os
@@ -43,12 +44,51 @@ def _resolve_api_key(raw_key: str) -> str:
     return key
 
 
+_override_provider_id: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "_override_provider_id", default=None
+)
+
+
+def list_available_providers() -> list[tuple[int | str, str]]:
+    """Return configured providers ordered by default first, then id ASC."""
+    try:
+        from .db import get_conn
+
+        with get_conn() as conn:
+            rows = conn.execute(
+                "SELECT id, name FROM llm_providers ORDER BY is_default DESC, id ASC"
+            ).fetchall()
+            if rows:
+                return [(r["id"], r["name"]) for r in rows]
+    except Exception:
+        pass
+    return [("default", "Default")]
+
+
 def resolve_llm_target(route_key: str | None = None) -> ResolvedLLMTarget:
     """Resolve (base_url, api_key, model, ctx_size) for a route_key, falling back to default provider or settings."""
     try:
         from .db import get_conn
 
         with get_conn() as conn:
+            override_id = _override_provider_id.get()
+            if override_id is not None:
+                prov = conn.execute(
+                    "SELECT id, name, base_url, api_key, default_model, ctx_size FROM llm_providers WHERE id = ?",
+                    (override_id,),
+                ).fetchone()
+                if prov:
+                    base_url = prov["base_url"].rstrip("/")
+                    return ResolvedLLMTarget(
+                        base_url=base_url,
+                        api_key=_resolve_api_key(prov["api_key"]),
+                        model=prov["default_model"] or settings.llm_model,
+                        ctx_size=prov["ctx_size"] or settings.llm_ctx_size,
+                        is_local_default=(base_url == settings.llm_base_url.rstrip("/")),
+                        provider_id=prov["id"],
+                        provider_name=prov["name"],
+                    )
+
             keys_to_try = [k for k in (route_key, "default") if k]
             for key in keys_to_try:
                 row = conn.execute(
