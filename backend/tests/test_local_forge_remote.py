@@ -58,3 +58,17 @@ def test_push_falls_back_to_local_forge_when_origin_unreachable(tmp_path: Path, 
     assert _git(repo, "remote", "get-url", "local-forge") == "../.local-forge-remotes/my-app.git"
     assert _git(bare_repo, "rev-parse", "--verify", "refs/heads/feat/fallback")
     assert _git(repo, "rev-parse", "--verify", "refs/remotes/local-forge/feat/fallback")
+
+
+def test_push_accepts_str_repo_root(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(settings, "projects_dir", tmp_path)
+    repo = tmp_path / "my-app"
+    _init_repo(repo)
+    _git(repo, "checkout", "-b", "feat/str-path")
+
+    push_branch_to_origin(str(repo), "feat/str-path")
+
+    bare_repo = tmp_path / ".local-forge-remotes" / "my-app.git"
+    assert (bare_repo / "HEAD").exists()
+    assert _git(bare_repo, "rev-parse", "--verify", "refs/heads/feat/str-path")
+
