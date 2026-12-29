@@ -831,15 +831,23 @@ def ensure_local_forge_remote(repo_root: Path | str) -> Path:
     env = _git_env()
     repo_root = Path(repo_root)
     resolved_root = repo_root.resolve()
+    common_proc = _run_git(resolved_root, ["rev-parse", "--git-common-dir"], env=env)
+    if common_proc.returncode == 0 and common_proc.stdout.strip():
+        common_dir = Path(common_proc.stdout.strip())
+        if not common_dir.is_absolute():
+            common_dir = (resolved_root / common_dir).resolve()
+        repo_name = common_dir.parent.name if common_dir.name == ".git" else resolved_root.name
+    else:
+        repo_name = resolved_root.name
     remotes_dir = settings.projects_dir.resolve() / ".local-forge-remotes"
-    bare_repo = remotes_dir / f"{resolved_root.name}.git"
+    bare_repo = remotes_dir / f"{repo_name}.git"
     if not (bare_repo / "HEAD").exists():
         remotes_dir.mkdir(parents=True, exist_ok=True)
         init_proc = _run_git(remotes_dir, ["init", "--bare", str(bare_repo)], env=env)
         if init_proc.returncode != 0:
             raise _git_failure(f"git init --bare {bare_repo}", init_proc)
 
-    remote_url = os.path.relpath(bare_repo, resolved_root)
+    remote_url = str(bare_repo)
     get_url = _run_git(repo_root, ["remote", "get-url", "local-forge"], env=env)
     if get_url.returncode != 0:
         add_proc = _run_git(repo_root, ["remote", "add", "local-forge", remote_url], env=env)
