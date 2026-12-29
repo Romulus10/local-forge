@@ -266,7 +266,7 @@ def _next_eligible_jobs_sync() -> list[dict[str, Any]]:
         if status in _MUTATING_STAGES:
             busy_mutating_projects.add(row["project_id"])
         selected.append({
-            "card": row,
+            "card": dict(row),
             "stage": status,
             "stage_label": _STAGE_LABELS[status],
             "provider_key": provider_key,
