@@ -725,6 +725,7 @@ async def test_worker_vs_rest_race_does_not_overwrite_user_move(
         return {"choices": [{"message": {"content": "Done"}}]}
 
     monkeypatch.setattr("app.agent.chat_completion", fake_chat)
+    monkeypatch.setattr("app.memory.chat_completion", fake_chat)
 
     worker_task = asyncio.create_task(worker._run_worker_iteration())
     await entered_job.wait()
