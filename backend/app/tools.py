@@ -502,10 +502,17 @@ def execute_tool(
             return out[:4000] if out else "No matches found."
 
         if name == "run_command":
+            from .permissions import sanitized_subprocess_env
+
+            cmd = str(args["command"])
+            if "local_forge.db" in cmd or str(settings.db_path) in cmd:
+                return "Tool error (run_command): Access to Local Forge database/secrets is blocked."
+
             proc = subprocess.run(
-                args["command"],
+                cmd,
                 shell=True,
                 cwd=project_root,
+                env=sanitized_subprocess_env(),
                 capture_output=True,
                 text=True,
                 timeout=settings.run_command_timeout,

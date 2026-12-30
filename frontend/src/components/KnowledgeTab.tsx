@@ -1,12 +1,13 @@
 import { useEffect, useState } from "react";
-import { RefreshCw, Save, BookOpen } from "lucide-react";
+import { RefreshCw, Save, BookOpen, Search, Database } from "lucide-react";
 import {
+  api,
   getProjectKnowledge,
   scanProjectKnowledge,
   updateProjectKnowledge,
   type ProjectKnowledge,
 } from "../api";
-import type { Project } from "../types";
+import type { Project, RagDocument, RagSearchHit } from "../types";
 
 interface KnowledgeTabProps {
   activeProject: Project | null;
@@ -20,6 +21,12 @@ export default function KnowledgeTab({ activeProject }: KnowledgeTabProps) {
   const [scanning, setScanning] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const [ragDocs, setRagDocs] = useState<RagDocument[]>([]);
+  const [ragQuery, setRagQuery] = useState("");
+  const [ragHits, setRagHits] = useState<RagSearchHit[]>([]);
+  const [ragIndexing, setRagIndexing] = useState(false);
+  const [ragStatus, setRagStatus] = useState<string | null>(null);
+
   const load = async (projectId: number) => {
     setLoading(true);
     setError(null);
@@ -32,6 +39,9 @@ export default function KnowledgeTab({ activeProject }: KnowledgeTabProps) {
     } finally {
       setLoading(false);
     }
+    Promise.resolve(api.listProjectRagDocuments?.(projectId))
+      .then((docs) => { if (docs) setRagDocs(docs); })
+      .catch(() => {});
   };
 
   useEffect(() => {
@@ -40,6 +50,8 @@ export default function KnowledgeTab({ activeProject }: KnowledgeTabProps) {
     } else {
       setKnowledge(null);
       setDraft("");
+      setRagDocs([]);
+      setRagHits([]);
     }
   }, [activeProject?.id]);
 
@@ -70,6 +82,34 @@ export default function KnowledgeTab({ activeProject }: KnowledgeTabProps) {
       setError(err instanceof Error ? err.message : "Failed to trigger scan");
     } finally {
       setScanning(false);
+    }
+  };
+
+  const handleIndexRag = async () => {
+    if (!activeProject) return;
+    setRagIndexing(true);
+    setRagStatus(null);
+    setError(null);
+    try {
+      const res = await api.indexProjectRag(activeProject.id);
+      setRagStatus(`Indexed ${res.indexed_files} file(s), skipped ${res.skipped_files}, total ${res.total_chunks} chunk(s).`);
+      const docs = await api.listProjectRagDocuments(activeProject.id);
+      setRagDocs(docs);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to index workspace documents");
+    } finally {
+      setRagIndexing(false);
+    }
+  };
+
+  const handleSearchRag = async () => {
+    if (!activeProject || !ragQuery.trim()) return;
+    setError(null);
+    try {
+      const hits = await api.searchProjectRag(activeProject.id, ragQuery.trim(), 6);
+      setRagHits(hits);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to search knowledge base");
     }
   };
 
@@ -120,15 +160,72 @@ export default function KnowledgeTab({ activeProject }: KnowledgeTabProps) {
             <textarea
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
-              rows={14}
+              rows={10}
               style={{ width: "100%", fontFamily: "monospace", fontSize: 13 }}
               placeholder="Project brief will appear here after scanning..."
             />
           </label>
 
+          <div
+            style={{
+              padding: 12,
+              borderRadius: 8,
+              border: "1px solid var(--border)",
+              background: "var(--bg)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600, fontSize: 13 }}>
+                <Database size={14} color="var(--cyan)" />
+                Offline RAG Document Index ({ragDocs.length} file{ragDocs.length === 1 ? "" : "s"})
+              </div>
+              <button type="button" onClick={handleIndexRag} disabled={ragIndexing}>
+                <RefreshCw size={12} /> {ragIndexing ? "Indexing..." : "Index Workspace Docs"}
+              </button>
+            </div>
+            {ragStatus && <div style={{ fontSize: 11, color: "var(--green)" }}>{ragStatus}</div>}
+            <div style={{ display: "flex", gap: 6 }}>
+              <input
+                value={ragQuery}
+                onChange={(e) => setRagQuery(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && handleSearchRag()}
+                placeholder="Search indexed documents & memories..."
+                style={{ flex: 1 }}
+              />
+              <button type="button" onClick={handleSearchRag}>
+                <Search size={13} /> Search
+              </button>
+            </div>
+            {ragHits.length > 0 && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                {ragHits.map((hit) => (
+                  <div
+                    key={hit.id}
+                    style={{
+                      padding: 8,
+                      borderRadius: 6,
+                      border: "1px solid var(--border)",
+                      background: "var(--panel)",
+                      fontSize: 12,
+                    }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, color: "var(--cyan)", marginBottom: 3 }}>
+                      <span>[{hit.source_type}] {hit.source_path}</span>
+                      <span style={{ color: "var(--muted)" }}>score {hit.score.toFixed(3)}</span>
+                    </div>
+                    <div style={{ color: "var(--text)", whiteSpace: "pre-wrap" }}>{hit.text.slice(0, 320)}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
           {knowledge?.module_memories && knowledge.module_memories.length > 0 && (
             <div>
-              <h4 style={{ margin: "8px 0" }}>Discovered Module & Topic Knowledge</h4>
+              <h4 style={{ margin: "8px 0" }}>Discovered Module &amp; Topic Knowledge</h4>
               <ul style={{ margin: 0, paddingLeft: 18, display: "flex", flexDirection: "column", gap: 6 }}>
                 {knowledge.module_memories.map((m) => (
                   <li key={m.id} style={{ fontSize: 13 }}>

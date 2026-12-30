@@ -70,20 +70,27 @@ VALID_CARD_STATUSES = {
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    from .mcp_client import mcp_manager
+    from .scheduler import scheduler_loop
+
     configure_logging()
     await asyncio.to_thread(init_db)
+    await asyncio.to_thread(mcp_manager.sync_from_db)
     health_task = asyncio.create_task(llm_health_monitor_loop())
     worker_task = asyncio.create_task(kanban_worker_loop())
+    scheduler_task = asyncio.create_task(scheduler_loop())
     try:
         yield
     finally:
         health_task.cancel()
         worker_task.cancel()
-        for task in (health_task, worker_task):
+        scheduler_task.cancel()
+        for task in (health_task, worker_task, scheduler_task):
             try:
                 await task
             except asyncio.CancelledError:
                 pass
+        await mcp_manager.close_all()
 
 
 app = FastAPI(title="Local Forge API", lifespan=lifespan)
@@ -99,6 +106,12 @@ class ProjectCreate(BaseModel):
     name: str
     description: str = ""
     path: str | None = None
+    workspace_type: str = "git"
+
+
+class ProjectUpdate(BaseModel):
+    description: str | None = None
+    workspace_type: str | None = None
 
 
 class CardCreate(BaseModel):
@@ -119,9 +132,17 @@ class RetriageRequest(BaseModel):
     feedback: str
 
 
+class ChatAttachment(BaseModel):
+    name: str
+    mime_type: str = ""
+    text_content: str | None = None
+    data_url: str | None = None
+
+
 class ChatRequest(BaseModel):
     message: str
     card_id: int | None = None
+    attachments: list[ChatAttachment] = []
 
 
 class SkillUpdate(BaseModel):
@@ -232,15 +253,49 @@ def create_project(body: ProjectCreate) -> dict[str, Any]:
             raise HTTPException(status_code=400, detail="Project name is required")
         proj_dir = mount_root / project_name
         proj_dir.mkdir(parents=True, exist_ok=True)
+    workspace_type = (body.workspace_type or "git").strip().lower()
+    if workspace_type not in {"git", "general"}:
+        raise HTTPException(status_code=400, detail="workspace_type must be 'git' or 'general'")
     now = utc_now()
     with get_conn() as conn:
         conn.execute("DELETE FROM deleted_project_paths WHERE path = ?", (str(proj_dir),))
         cur = conn.execute(
-            "INSERT INTO projects (name, path, description, created_at) VALUES (?, ?, ?, ?)",
-            (project_name, str(proj_dir), body.description, now),
+            "INSERT INTO projects (name, path, description, workspace_type, created_at) VALUES (?, ?, ?, ?, ?)",
+            (project_name, str(proj_dir), body.description, workspace_type, now),
         )
         row = conn.execute("SELECT * FROM projects WHERE id = ?", (cur.lastrowid,)).fetchone()
         return {**dict(row), "relative_path": str(proj_dir.relative_to(mount_root))}
+
+
+@app.patch("/api/projects/{project_id}")
+def update_project(project_id: int, body: ProjectUpdate) -> dict[str, Any]:
+    mount_root = settings.projects_dir.resolve()
+    fields: list[str] = []
+    params: list[Any] = []
+    if body.description is not None:
+        fields.append("description = ?")
+        params.append(body.description)
+    if body.workspace_type is not None:
+        wt = body.workspace_type.strip().lower()
+        if wt not in {"git", "general"}:
+            raise HTTPException(status_code=400, detail="workspace_type must be 'git' or 'general'")
+        fields.append("workspace_type = ?")
+        params.append(wt)
+    with get_conn() as conn:
+        if fields:
+            params.append(project_id)
+            cur = conn.execute(f"UPDATE projects SET {', '.join(fields)} WHERE id = ?", params)
+            if cur.rowcount == 0:
+                raise HTTPException(status_code=404, detail="Project not found")
+        row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Project not found")
+        project_path = Path(row["path"]).resolve()
+        try:
+            relative_path = str(project_path.relative_to(mount_root))
+        except ValueError:
+            relative_path = str(project_path)
+        return {**dict(row), "relative_path": relative_path}
 
 
 @app.put("/api/projects/{project_id}/path")
@@ -720,8 +775,14 @@ def list_messages(project_id: int, card_id: int | None = None) -> list[dict[str,
 
 @app.post("/api/projects/{project_id}/chat")
 async def chat(project_id: int, body: ChatRequest) -> dict[str, str]:
-    asyncio.create_task(run_agent_turn(project_id, body.card_id, body.message))
-    return {"status": "started"}
+    from .scheduler import cancel_registry
+
+    task_key = f"card:{body.card_id}" if body.card_id is not None else f"chat:{project_id}"
+    atts = [a.model_dump() for a in body.attachments] if body.attachments else None
+    task = asyncio.create_task(run_agent_turn(project_id, body.card_id, body.message, attachments=atts))
+    cancel_registry.register(task_key, task)
+    task.add_done_callback(lambda t, k=task_key: cancel_registry.unregister(k, t))
+    return {"status": "started", "task_key": task_key}
 
 
 @app.get("/api/projects/{project_id}/memories")
@@ -1376,8 +1437,348 @@ def delete_llm_route(route_key: str) -> dict[str, bool]:
     return {"ok": True}
 
 
+@app.get("/api/approvals")
+async def list_pending_approvals() -> list[dict[str, Any]]:
+    from .permissions import approval_manager
+
+    return approval_manager.list_pending()
+
+
+@app.post("/api/approvals/{approval_id}")
+async def resolve_approval(approval_id: str, body: dict[str, Any]) -> dict[str, bool]:
+    from .permissions import approval_manager
+
+    approved = bool(body.get("approved", False))
+    if not approval_manager.resolve(approval_id, approved):
+        raise HTTPException(status_code=404, detail="Approval request not found or already resolved")
+    return {"ok": True, "approved": approved}
+
+
+@app.post("/api/tasks/{task_key}/cancel")
+async def cancel_active_task(task_key: str) -> dict[str, bool]:
+    from .scheduler import cancel_registry
+
+    if not cancel_registry.cancel(task_key):
+        raise HTTPException(status_code=404, detail="Active task not found")
+    return {"ok": True, "cancelled": True}
+
+
+class PermissionSettingsUpdate(BaseModel):
+    approval_policy: str
+
+
+@app.get("/api/settings/permissions")
+def get_permission_settings() -> dict[str, Any]:
+    from .permissions import VALID_APPROVAL_POLICIES, get_approval_policy
+
+    return {
+        "approval_policy": get_approval_policy(),
+        "valid_policies": list(VALID_APPROVAL_POLICIES),
+    }
+
+
+@app.put("/api/settings/permissions")
+def update_permission_settings(body: PermissionSettingsUpdate) -> dict[str, Any]:
+    from .permissions import VALID_APPROVAL_POLICIES, set_approval_policy
+
+    try:
+        saved = set_approval_policy(body.approval_policy)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"approval_policy": saved, "valid_policies": list(VALID_APPROVAL_POLICIES)}
+
+
+@app.get("/api/tools")
+async def list_available_tools(workspace_type: str = "git") -> list[dict[str, Any]]:
+    from .mcp_client import mcp_manager
+    from .permissions import get_tool_tier
+    from .tool_registry import tool_registry
+
+    wt = workspace_type if workspace_type in {"git", "general"} else "git"
+    tiers = tool_registry.tier_map()
+    defs = tool_registry.list_definitions(wt)
+    result = [
+        {
+            "name": d["function"]["name"],
+            "description": d["function"].get("description", ""),
+            "tier": get_tool_tier(d["function"]["name"], tiers).value,
+            "source": "builtin",
+        }
+        for d in defs
+    ]
+    for server_name in mcp_manager.list_servers():
+        result.append({
+            "name": f"mcp:{server_name}",
+            "description": f"MCP server '{server_name}'",
+            "tier": "system_exec",
+            "source": "mcp",
+        })
+    return result
+
+
+class MCPServerCreate(BaseModel):
+    name: str
+    command: str
+    args: list[str] = []
+    env: dict[str, str] = {}
+    enabled: bool = True
+
+
+@app.get("/api/mcp/servers")
+def list_mcp_servers() -> list[dict[str, Any]]:
+    import json as _json
+
+    with get_conn() as conn:
+        rows = conn.execute("SELECT * FROM mcp_servers ORDER BY id ASC").fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        d = dict(r)
+        d["args"] = _json.loads(d.pop("args_json", "[]") or "[]")
+        d["env"] = _json.loads(d.pop("env_json", "{}") or "{}")
+        d["enabled"] = bool(d["enabled"])
+        out.append(d)
+    return out
+
+
+@app.post("/api/mcp/servers")
+def create_mcp_server(body: MCPServerCreate) -> dict[str, Any]:
+    import json as _json
+    from .mcp_client import mcp_manager
+
+    name = body.name.strip()
+    command = body.command.strip()
+    if not name or not command:
+        raise HTTPException(status_code=400, detail="name and command are required")
+    if not re.match(r"^[A-Za-z0-9_-]+$", name):
+        raise HTTPException(status_code=400, detail="MCP server name must match [A-Za-z0-9_-]+")
+    now = utc_now()
+    with get_conn() as conn:
+        try:
+            cur = conn.execute(
+                """
+                INSERT INTO mcp_servers (name, command, args_json, env_json, enabled, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (name, command, _json.dumps(body.args), _json.dumps(body.env), 1 if body.enabled else 0, now, now),
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=409, detail=f"Could not save MCP server: {exc}")
+        row = dict(conn.execute("SELECT * FROM mcp_servers WHERE id = ?", (cur.lastrowid,)).fetchone())
+    mcp_manager.sync_from_db()
+    row["args"] = _json.loads(row.pop("args_json", "[]") or "[]")
+    row["env"] = _json.loads(row.pop("env_json", "{}") or "{}")
+    row["enabled"] = bool(row["enabled"])
+    return row
+
+
+@app.post("/api/mcp/servers/{server_id}/toggle")
+async def toggle_mcp_server(server_id: int) -> dict[str, Any]:
+    import json as _json
+    from .mcp_client import mcp_manager
+
+    now = utc_now()
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM mcp_servers WHERE id = ?", (server_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="MCP server not found")
+        next_enabled = 0 if row["enabled"] else 1
+        conn.execute(
+            "UPDATE mcp_servers SET enabled = ?, updated_at = ? WHERE id = ?",
+            (next_enabled, now, server_id),
+        )
+        updated = dict(conn.execute("SELECT * FROM mcp_servers WHERE id = ?", (server_id,)).fetchone())
+    if not next_enabled:
+        session = mcp_manager._sessions.get(updated["name"])
+        if session is not None:
+            await session.close()
+    mcp_manager.sync_from_db()
+    updated["args"] = _json.loads(updated.pop("args_json", "[]") or "[]")
+    updated["env"] = _json.loads(updated.pop("env_json", "{}") or "{}")
+    updated["enabled"] = bool(updated["enabled"])
+    return updated
+
+
+@app.delete("/api/mcp/servers/{server_id}")
+async def delete_mcp_server(server_id: int) -> dict[str, bool]:
+    from .mcp_client import mcp_manager
+
+    with get_conn() as conn:
+        row = conn.execute("SELECT name FROM mcp_servers WHERE id = ?", (server_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="MCP server not found")
+        name = str(row["name"])
+        conn.execute("DELETE FROM mcp_servers WHERE id = ?", (server_id,))
+    session = mcp_manager._sessions.get(name)
+    if session is not None:
+        await session.close()
+    mcp_manager.unregister_server(name)
+    return {"ok": True}
+
+
+class RagSearchRequest(BaseModel):
+    query: str
+    limit: int = 5
+
+
+@app.post("/api/projects/{project_id}/rag/index")
+async def index_project_rag(project_id: int) -> dict[str, int]:
+    from .rag import index_project_workspace
+
+    try:
+        return await index_project_workspace(project_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.post("/api/projects/{project_id}/rag/search")
+async def search_project_rag(project_id: int, body: RagSearchRequest) -> list[dict[str, Any]]:
+    from .rag import hybrid_search
+
+    return await hybrid_search(project_id, body.query, limit=max(1, min(20, body.limit)))
+
+
+@app.get("/api/projects/{project_id}/rag/documents")
+def list_project_rag_documents(project_id: int) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, project_id, source_path, chunk_count, updated_at FROM rag_documents WHERE project_id = ? ORDER BY source_path ASC",
+            (project_id,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+class ScheduleCreate(BaseModel):
+    project_id: int
+    name: str
+    prompt: str = ""
+    job_type: str = "agent_prompt"
+    interval_seconds: int = 3600
+    enabled: bool = True
+
+
+class ScheduleUpdate(BaseModel):
+    name: str | None = None
+    prompt: str | None = None
+    job_type: str | None = None
+    interval_seconds: int | None = None
+    enabled: bool | None = None
+
+
+@app.get("/api/schedules")
+def list_schedules() -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT s.*, p.name AS project_name
+            FROM scheduled_jobs s
+            JOIN projects p ON p.id = s.project_id
+            ORDER BY s.id ASC
+            """
+        ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["enabled"] = bool(d["enabled"])
+        out.append(d)
+    return out
+
+
+@app.post("/api/schedules")
+def create_schedule(body: ScheduleCreate) -> dict[str, Any]:
+    name = body.name.strip()
+    job_type = body.job_type.strip().lower()
+    if not name:
+        raise HTTPException(status_code=400, detail="Schedule name is required")
+    if job_type not in {"agent_prompt", "rag_reindex"}:
+        raise HTTPException(status_code=400, detail="job_type must be 'agent_prompt' or 'rag_reindex'")
+    interval = max(10, int(body.interval_seconds))
+    now = utc_now()
+    with get_conn() as conn:
+        if not conn.execute("SELECT id FROM projects WHERE id = ?", (body.project_id,)).fetchone():
+            raise HTTPException(status_code=404, detail="Project not found")
+        cur = conn.execute(
+            """
+            INSERT INTO scheduled_jobs (project_id, name, prompt, job_type, interval_seconds, enabled, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (body.project_id, name, body.prompt, job_type, interval, 1 if body.enabled else 0, now, now),
+        )
+        row = dict(
+            conn.execute(
+                "SELECT s.*, p.name AS project_name FROM scheduled_jobs s JOIN projects p ON p.id = s.project_id WHERE s.id = ?",
+                (cur.lastrowid,),
+            ).fetchone()
+        )
+    row["enabled"] = bool(row["enabled"])
+    return row
+
+
+@app.patch("/api/schedules/{job_id}")
+def update_schedule(job_id: int, body: ScheduleUpdate) -> dict[str, Any]:
+    fields: list[str] = []
+    params: list[Any] = []
+    if body.name is not None:
+        fields.append("name = ?")
+        params.append(body.name.strip())
+    if body.prompt is not None:
+        fields.append("prompt = ?")
+        params.append(body.prompt)
+    if body.job_type is not None:
+        jt = body.job_type.strip().lower()
+        if jt not in {"agent_prompt", "rag_reindex"}:
+            raise HTTPException(status_code=400, detail="job_type must be 'agent_prompt' or 'rag_reindex'")
+        fields.append("job_type = ?")
+        params.append(jt)
+    if body.interval_seconds is not None:
+        fields.append("interval_seconds = ?")
+        params.append(max(10, int(body.interval_seconds)))
+    if body.enabled is not None:
+        fields.append("enabled = ?")
+        params.append(1 if body.enabled else 0)
+    with get_conn() as conn:
+        if fields:
+            fields.append("updated_at = ?")
+            params.append(utc_now())
+            params.append(job_id)
+            cur = conn.execute(f"UPDATE scheduled_jobs SET {', '.join(fields)} WHERE id = ?", params)
+            if cur.rowcount == 0:
+                raise HTTPException(status_code=404, detail="Scheduled job not found")
+        row = conn.execute(
+            "SELECT s.*, p.name AS project_name FROM scheduled_jobs s JOIN projects p ON p.id = s.project_id WHERE s.id = ?",
+            (job_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Scheduled job not found")
+        d = dict(row)
+    d["enabled"] = bool(d["enabled"])
+    return d
+
+
+@app.delete("/api/schedules/{job_id}")
+def delete_schedule(job_id: int) -> dict[str, bool]:
+    with get_conn() as conn:
+        cur = conn.execute("DELETE FROM scheduled_jobs WHERE id = ?", (job_id,))
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Scheduled job not found")
+    return {"ok": True}
+
+
+@app.post("/api/schedules/{job_id}/run")
+async def run_schedule_now(job_id: int) -> dict[str, Any]:
+    from .scheduler import run_scheduled_job_by_id
+
+    try:
+        updated = await run_scheduled_job_by_id(job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    updated["enabled"] = bool(updated["enabled"])
+    return updated
+
+
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket) -> None:
+    from .permissions import approval_manager
+
     await ws.accept()
 
     async def send_event(event: dict[str, Any]) -> None:
@@ -1387,6 +1788,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
     try:
         await ws.send_json({"type": "agent_status", "data": get_agent_status()})
         await ws.send_json({"type": "llm_status", "data": get_llm_status()})
+        await ws.send_json({"type": "approvals_sync", "data": approval_manager.list_pending()})
         while True:
             await ws.receive_text()
     except WebSocketDisconnect:

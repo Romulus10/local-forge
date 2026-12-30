@@ -4,6 +4,7 @@ export interface Project {
   path: string;
   relative_path?: string;
   description: string;
+  workspace_type?: "git" | "general";
   created_at: string;
 }
 
@@ -130,6 +131,7 @@ export interface Message {
   role: "user" | "assistant" | "tool" | "system";
   content: string;
   tool_calls_json?: string | null;
+  attachments_json?: string | null;
   created_at: string;
 }
 
@@ -228,4 +230,69 @@ export interface LLMRoute {
 export interface LLMRoutesResponse {
   routes: LLMRoute[];
   known_route_keys: string[];
+}
+
+export interface PendingApproval {
+  approval_id: string;
+  tool_name: string;
+  arguments: Record<string, unknown>;
+  tier: string;
+  project_id?: number | null;
+  card_id?: number | null;
+}
+
+export interface ChatAttachment {
+  name: string;
+  mime_type: string;
+  text_content?: string;
+  data_url?: string;
+}
+
+export interface PermissionSettings {
+  approval_policy: "off" | "interactive_only" | "always";
+  valid_policies: string[];
+}
+
+export interface MCPServer {
+  id: number;
+  name: string;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ScheduledJob {
+  id: number;
+  project_id: number;
+  project_name?: string;
+  name: string;
+  prompt: string;
+  job_type: "agent_prompt" | "rag_reindex";
+  interval_seconds: number;
+  enabled: boolean;
+  last_run_at: string | null;
+  last_result: string;
+  last_error: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RagSearchHit {
+  id: string;
+  score: number;
+  text: string;
+  source_path: string;
+  chunk_index: number;
+  source_type: "document" | "memory";
+}
+
+export interface RagDocument {
+  id: number;
+  project_id: number;
+  source_path: string;
+  chunk_count: number;
+  updated_at: string;
 }

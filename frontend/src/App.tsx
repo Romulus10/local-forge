@@ -4,14 +4,16 @@ import KanbanBoard, { IN_FLIGHT_STATUSES } from "./components/KanbanBoard";
 import LearningTab from "./components/LearningTab";
 import KnowledgeTab from "./components/KnowledgeTab";
 import QueueBar from "./components/QueueBar";
-import { AlertTriangle, Bot, Brain, ChevronLeft, ChevronRight, Eye, FolderGit2, FolderOpen, GitBranch, Inbox, Kanban, MessageSquare, Network, Pencil, Plus, Send, Sparkles, Trash2, X } from "lucide-react";
+import { AlertTriangle, Bot, Brain, ChevronLeft, ChevronRight, Eye, FolderGit2, FolderOpen, GitBranch, Inbox, Kanban, MessageSquare, Network, Pencil, Plus, Send, Sparkles, Trash2, Wrench, X } from "lucide-react";
 import { api } from "./api";
+import { ApprovalBanner } from "./components/ApprovalBanner";
+import { AutomationModal } from "./components/AutomationModal";
 import { GitSettingsModal } from "./components/GitSettingsModal";
 import { LLMSettingsModal } from "./components/LLMSettingsModal";
 import { InboxTab } from "./components/InboxTab";
 import { MindMapTab } from "./components/MindMapTab";
 import { ReviewModal } from "./components/ReviewModal";
-import { Card, CardStatus, InboxItem, LLMState, LLMStatus, Memory, Message, Project, ProjectDirectoryListing, Skill } from "./types";
+import { Card, CardStatus, ChatAttachment, InboxItem, LLMState, LLMStatus, Memory, Message, PendingApproval, Project, ProjectDirectoryListing, Skill } from "./types";
 
 export default function App() {
   const [projects, setProjects] = useState<Project[]>([]);
@@ -55,9 +57,13 @@ export default function App() {
   const [globalNewCardPriority, setGlobalNewCardPriority] = useState(0);
   const [newProjName, setNewProjName] = useState("");
   const [newProjPath, setNewProjPath] = useState("");
+  const [newProjWorkspaceType, setNewProjWorkspaceType] = useState<"git" | "general">("git");
+  const [chatAttachments, setChatAttachments] = useState<ChatAttachment[]>([]);
+  const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
   const [reviewCard, setReviewCard] = useState<Card | null>(null);
   const [showGitSettings, setShowGitSettings] = useState(false);
   const [showLLMSettings, setShowLLMSettings] = useState(false);
+  const [showAutomationModal, setShowAutomationModal] = useState(false);
   const [showProjectPicker, setShowProjectPicker] = useState(false);
   const [projectDirectoryListing, setProjectDirectoryListing] = useState<ProjectDirectoryListing | null>(null);
   const [projectDirectoriesLoading, setProjectDirectoriesLoading] = useState(false);
@@ -88,6 +94,7 @@ export default function App() {
       }
     });
     api.listSkills().then(setSkills).catch(() => {});
+    Promise.resolve(api.listApprovals?.()).then((list) => { if (Array.isArray(list)) setPendingApprovals(list); }).catch(() => {});
     refreshInbox();
     refreshAllCards();
   }, []);
@@ -161,6 +168,14 @@ export default function App() {
           const b = Boolean(event.data?.busy);
           setBusy(b);
           if (!b) setStreamingContent("");
+        } else if (event.type === "approvals_sync" && Array.isArray(event.data)) {
+          setPendingApprovals(event.data);
+        } else if (event.type === "approval_requested" && event.data?.approval_id) {
+          setPendingApprovals((prev) =>
+            prev.some((a) => a.approval_id === event.data.approval_id) ? prev : [...prev, event.data]
+          );
+        } else if (event.type === "approval_resolved" && event.data?.approval_id) {
+          setPendingApprovals((prev) => prev.filter((a) => a.approval_id !== event.data.approval_id));
         } else if (event.type === "error") {
           const msg = typeof event.data === "string" ? event.data : JSON.stringify(event.data ?? "Unknown worker error");
           setWorkerError(msg);
@@ -198,7 +213,10 @@ export default function App() {
 
   const handleCreateProject = async () => {
     if (!newProjName.trim() && !newProjPath.trim()) return;
-    const p = await api.createProject(newProjName.trim(), "", newProjPath.trim() || undefined);
+    const p =
+      newProjWorkspaceType === "general"
+        ? await api.createProject(newProjName.trim(), "", newProjPath.trim() || undefined, "general")
+        : await api.createProject(newProjName.trim(), "", newProjPath.trim() || undefined);
     setProjects((prev) => [...prev, p]);
     setActiveProject(p);
     setGlobalCreateProjectId((prev) => prev ?? p.id);
@@ -208,6 +226,7 @@ export default function App() {
     }
     setNewProjName("");
     setNewProjPath("");
+    setNewProjWorkspaceType("git");
   };
 
   const browseProjectDirectories = async (path = "") => {
@@ -332,10 +351,34 @@ export default function App() {
     if (!activeProject || !chatInput.trim()) return;
     const text = chatInput.trim();
     try {
-      await api.sendChat(activeProject.id, text, selectedCardId);
+      if (chatAttachments.length > 0) {
+        await api.sendChat(activeProject.id, text, selectedCardId, chatAttachments);
+      } else {
+        await api.sendChat(activeProject.id, text, selectedCardId);
+      }
       setChatInput("");
+      setChatAttachments([]);
     } catch {
       // Preserve chatInput on failure
+    }
+  };
+
+  const handleCancelChat = async () => {
+    if (!activeProject) return;
+    const taskKey = selectedCardId !== null ? `card:${selectedCardId}` : `chat:${activeProject.id}`;
+    try {
+      await api.cancelActiveTask(taskKey);
+    } catch {
+      // Task may already have completed
+    }
+  };
+
+  const handleResolveApproval = async (approvalId: string, approved: boolean) => {
+    try {
+      await api.resolveApproval(approvalId, approved);
+      setPendingApprovals((prev) => prev.filter((a) => a.approval_id !== approvalId));
+    } catch (err) {
+      setWorkerError(err instanceof Error ? err.message : "Failed to submit approval");
     }
   };
 
@@ -479,7 +522,24 @@ export default function App() {
               >
                 <FolderGit2 size={14} color={isProjectActive ? "var(--cyan)" : "var(--muted)"} style={{ flexShrink: 0 }} />
                 <span style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 2, overflow: "hidden" }}>
-                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{p.name}</span>
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", display: "flex", alignItems: "center", gap: 4 }}>
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{p.name}</span>
+                    {p.workspace_type === "general" && (
+                      <span
+                        style={{
+                          fontSize: 9,
+                          fontWeight: 700,
+                          padding: "1px 5px",
+                          borderRadius: 4,
+                          background: "rgba(162, 155, 254, 0.2)",
+                          color: "var(--lavender)",
+                          flexShrink: 0,
+                        }}
+                      >
+                        DOCS
+                      </span>
+                    )}
+                  </span>
                   <span style={{ color: "var(--muted)", fontSize: 10, fontFamily: "monospace", fontWeight: 400, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{p.relative_path ?? p.path}</span>
                 </span>
               </button>
@@ -516,6 +576,15 @@ export default function App() {
           onChange={(e) => setNewProjName(e.target.value)}
           style={{ flex: 1, minWidth: 0 }}
         />
+        <select
+          aria-label="Workspace type"
+          value={newProjWorkspaceType}
+          onChange={(e) => setNewProjWorkspaceType(e.target.value as "git" | "general")}
+          style={{ width: "100%", fontSize: 12, padding: "5px 8px" }}
+        >
+          <option value="git">Git Repo</option>
+          <option value="general">General / Docs</option>
+        </select>
         <div style={{ display: "flex", gap: 5 }}>
           <input aria-label="Project directory" placeholder="Choose a mounted directory" value={newProjPath} readOnly style={{ flex: 1, minWidth: 0 }} />
           <button aria-label="Browse mounted directories" title="Browse mounted directories" onClick={openProjectDirectoryPicker}><FolderOpen size={14} /></button>
@@ -650,6 +719,10 @@ export default function App() {
                 ● {llmStatus.connected ? "AGENT ACTIVE" : "WAITING FOR LLM"}
               </span>
             )}
+            <button onClick={() => setShowAutomationModal(true)} title="Configure Approvals, MCP Servers & Scheduled Jobs">
+              <Wrench size={13} style={{ verticalAlign: "middle", marginRight: 5 }} />
+              Tools &amp; Auto
+            </button>
             <button onClick={() => setShowLLMSettings(true)} title="Configure LLM Providers & Column Routing">
               LLM Settings
             </button>
@@ -661,6 +734,7 @@ export default function App() {
         </header>
 
         <QueueBar refreshKey={queueKey} llmStatus={llmStatus} onJumpToCard={(pid, cid) => { const pr = projects.find((x) => x.id === pid); if (pr) setActiveProject(pr); setSelectedCardId(cid); selectProjectTab("workspace", "kanban"); }} />
+        <ApprovalBanner approvals={pendingApprovals} onResolve={handleResolveApproval} />
 
         {workerError && (
           <div
@@ -785,6 +859,9 @@ export default function App() {
               chatInput={chatInput}
               onChatInputChange={setChatInput}
               onSendChat={handleSendChat}
+              onCancelChat={handleCancelChat}
+              attachments={chatAttachments}
+              onAttachmentsChange={setChatAttachments}
               busy={busy}
               llmStatus={llmStatus}
               chatCollapsed={chatCollapsed}
@@ -846,6 +923,12 @@ export default function App() {
       )}
       {showGitSettings && <GitSettingsModal onClose={() => setShowGitSettings(false)} />}
       <LLMSettingsModal open={showLLMSettings} onClose={() => setShowLLMSettings(false)} />
+      <AutomationModal
+        open={showAutomationModal}
+        projects={projects}
+        activeProjectId={activeProject?.id ?? null}
+        onClose={() => setShowAutomationModal(false)}
+      />
       {renderProjectDirectoryPicker()}
     </div>
   );
