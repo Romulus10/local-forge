@@ -20,6 +20,91 @@ class DirtyWorktreeError(RuntimeError):
     """A task cannot safely switch or commit branches while the worktree is dirty."""
 
 
+def _run_async_coro(coro: Any) -> Any:
+    """Run an async coroutine from a synchronous context."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+async def _generate_branch_slug_llm(title: str, description: str = "") -> str | None:
+    """Ask the configured LLM for a concise 2-4 word kebab-case branch slug."""
+    from .llm import chat_completion
+
+    prompt = (
+        "Generate a concise 2-4 word lowercase kebab-case git branch slug for this task.\n"
+        "Output ONLY the slug (e.g. auth-fix, oauth-login, dark-mode-toggle). "
+        "No prefix, no slashes, no task ID, no quotes, no explanation.\n\n"
+        f"Title: {title.strip()}"
+    )
+    if description and description.strip():
+        prompt += f"\nDescription: {description.strip()[:400]}"
+
+    try:
+        resp = await chat_completion(
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.1,
+            max_tokens=32,
+            wait_timeout=15.0,
+        )
+        raw = (resp.get("content") or "").strip().splitlines()[0].strip("`\"' ")
+        slug = _slugify(raw)[:30].strip("-")
+        return slug or None
+    except Exception as exc:
+        logger.debug("LLM branch slug generation failed, using fallback: %s", exc)
+        return None
+
+
+def _resolve_branch_name(root: dict[str, Any], repo_root: Path, env: dict[str, str]) -> str:
+    """Resolve or generate a concise branch name for a root card, handling collisions."""
+    if root.get("branch_name"):
+        return str(root["branch_name"])
+
+    slug = _run_async_coro(_generate_branch_slug_llm(root["title"], root.get("description") or ""))
+    if slug:
+        candidate = f"forge/{slug}"
+        if _run_git(repo_root, ["show-ref", "--verify", f"refs/heads/{candidate}"], env=env).returncode == 0:
+            return f"forge/{slug}-{root['id']}"
+        return candidate
+
+    return f"forge/task-{root['id']}-{_slugify(root['title'])}"
+
+
+async def _generate_commit_message_llm(title: str, diff_summary: str) -> str | None:
+    """Ask the configured LLM for a Conventional Commit message (type(scope): subject + short body)."""
+    from .llm import chat_completion
+
+    prompt = (
+        "Write a git commit message in Conventional Commits format based on the task title and staged diff.\n"
+        "Format:\n"
+        "type(scope): concise subject (max 72 chars, imperative mood, no card ID)\n\n"
+        "Short 1-3 sentence paragraph body explaining what changed and why.\n\n"
+        "Output ONLY the commit message, with no markdown code fences or extra commentary.\n\n"
+        f"Task title: {title.strip()}\n\n"
+        f"Staged changes:\n{diff_summary[:6000]}"
+    )
+
+    try:
+        resp = await chat_completion(
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.2,
+            max_tokens=256,
+            wait_timeout=20.0,
+        )
+        raw = (resp.get("content") or "").strip()
+        if raw.startswith("```"):
+            lines = raw.splitlines()
+            if len(lines) >= 2 and lines[-1].strip().startswith("```"):
+                raw = "\n".join(lines[1:-1]).strip()
+        return raw or None
+    except Exception as exc:
+        logger.debug("LLM commit message generation failed, using fallback: %s", exc)
+        return None
+
+
 _repo_locks_guard = threading.Lock()
 _repo_locks: dict[str, threading.RLock] = {}
 
@@ -398,7 +483,7 @@ def _ensure_parent_worktree_locked(card_id: int, root: dict[str, Any], repo_root
     if not base_branch:
         base_branch = detect_default_branch(repo_root, env=env)
 
-    branch_name = root.get("branch_name") or f"forge/task-{root['id']}-{_slugify(root['title'])}"
+    branch_name = _resolve_branch_name(root, repo_root, env)
     worktree_path = (
         Path(root["worktree_path"]).resolve()
         if root.get("worktree_path")
@@ -623,7 +708,10 @@ def _auto_commit_subtask_locked(
                 "content": content,
             })
 
-    msg = f"task(#{card_id}): {title}"
+    diff_summary = "\n".join(
+        f"[{f['status']}] {f['path']}\n{f['diff'][:1200]}" for f in snapshot_files
+    )
+    msg = _run_async_coro(_generate_commit_message_llm(title, diff_summary)) or f"task(#{card_id}): {title}"
     commit = _run_git(worktree_path, ["commit", "-m", msg], env=env)
     if commit.returncode != 0:
         raise _git_failure("git commit", commit)
