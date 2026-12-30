@@ -1,6 +1,7 @@
 import hashlib
 import json
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -82,6 +83,19 @@ def _project_root(project_id: int) -> Path | None:
     return Path(row["path"]) if row else None
 
 
+def _recency_score(created_at: str, now: datetime) -> float:
+    if not created_at:
+        return 0.0
+    try:
+        dt = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        age_days = max(0.0, (now - dt).total_seconds() / 86400.0)
+        return 1.0 / (1.0 + age_days / 7.0)
+    except ValueError:
+        return 0.0
+
+
 def retrieve_context(
     project_id: int,
     query: str,
@@ -95,18 +109,20 @@ def retrieve_context(
 
     raw_memories: list[dict[str, Any]] = []
     raw_skills: list[dict[str, Any]] = []
+    candidate_limit = max(limit_memories * 3, 12)
+    now = datetime.now(timezone.utc)
 
     with get_conn() as conn:
         m_rows = conn.execute(
             """
-            SELECT m.id, m.content, m.tags, m.created_at, m.file_paths, m.anchor_sig
+            SELECT m.id, m.content, m.tags, m.created_at, m.file_paths, m.anchor_sig, f.rank AS fts_rank
             FROM memories_fts f
             JOIN memories m ON m.id = f.rowid
             WHERE memories_fts MATCH ? AND (m.project_id = ? OR m.project_id IS NULL)
             ORDER BY rank
             LIMIT ?
             """,
-            (fts_q, project_id, limit_memories),
+            (fts_q, project_id, candidate_limit),
         ).fetchall()
         raw_memories = [dict(r) for r in m_rows]
         root = _project_root(project_id)
@@ -117,7 +133,10 @@ def retrieve_context(
                 m["stale"] = anchor_signature(root, paths) != m["anchor_sig"]
             if m["stale"]:
                 m["content"] = "[unverified: referenced files changed since this was learned] " + m["content"]
-        raw_memories.sort(key=lambda m: m["stale"])  # fresh knowledge first
+            fts_rel = -float(m.pop("fts_rank", 0.0) or 0.0)
+            m["score"] = fts_rel + _recency_score(m.get("created_at", ""), now)
+        raw_memories.sort(key=lambda m: (m["stale"], -m["score"]))  # fresh knowledge first, then relevance+recency
+        raw_memories = raw_memories[:limit_memories]
 
         s_rows = conn.execute(
             """
@@ -188,7 +207,7 @@ def _write_skill_markdown(name: str, description: str, triggers: str, instructio
 
 
 async def reflect_and_learn(project_id: int, card_id: int | None, task_title: str, transcript: str) -> dict[str, Any] | None:
-    if "Tool " not in transcript:
+    if not transcript or not transcript.strip():
         return None
 
     prompt = (

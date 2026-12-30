@@ -105,6 +105,8 @@ async def test_triage_breakdown_and_execution_emit_inbox_reports(monkeypatch: py
         }
 
     async def fake_agent_chat(*args, **kwargs):
+        if kwargs.get("route_key") == "reviewing":
+            return {"choices": [{"message": {"content": '{"passed": true, "summary": "LGTM", "issues": []}'}}]}
         return {"choices": [{"message": {"content": "Updated x to 2 cleanly."}}]}
 
     monkeypatch.setattr("app.planner.chat_completion", fake_planner_chat)

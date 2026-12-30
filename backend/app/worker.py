@@ -237,32 +237,40 @@ def _next_eligible_jobs_sync() -> list[dict[str, Any]]:
         return []
     eligible.sort(key=lambda item: item[0])
 
-    from .llm import list_available_providers
+    from .llm import get_provider_concurrency_map, list_available_providers
     available_providers = list_available_providers()
-    busy_providers = {j["provider_key"] for j in _active_jobs.values() if "provider_key" in j}
+    provider_limits = get_provider_concurrency_map()
+    active_provider_counts: dict[int | str, int] = {}
+    for j in _active_jobs.values():
+        if "provider_key" in j:
+            pk = j["provider_key"]
+            active_provider_counts[pk] = active_provider_counts.get(pk, 0) + 1
     busy_mutating_projects = {
         j["project_id"] for j in _active_jobs.values() if j.get("stage") in _MUTATING_STAGES
     }
+
+    def has_capacity(pkey: int | str) -> bool:
+        return (
+            active_provider_counts.get(pkey, 0) < provider_limits.get(pkey, 1)
+            and _provider_cooldowns.get(pkey, 0.0) <= now_mono
+        )
+
     selected: list[dict[str, Any]] = []
     for _, row, status in eligible:
         if status in _MUTATING_STAGES and row["project_id"] in busy_mutating_projects:
             continue
         preferred_key, preferred_name = _resolve_stage_provider(status)
-        if preferred_key not in busy_providers and _provider_cooldowns.get(preferred_key, 0.0) <= now_mono:
+        if has_capacity(preferred_key):
             provider_key, provider_name = preferred_key, preferred_name
         else:
             fallback = next(
-                (
-                    (k, n)
-                    for k, n in available_providers
-                    if k not in busy_providers and _provider_cooldowns.get(k, 0.0) <= now_mono
-                ),
+                ((k, n) for k, n in available_providers if has_capacity(k)),
                 None,
             )
             if fallback is None:
                 continue
             provider_key, provider_name = fallback
-        busy_providers.add(provider_key)
+        active_provider_counts[provider_key] = active_provider_counts.get(provider_key, 0) + 1
         if status in _MUTATING_STAGES:
             busy_mutating_projects.add(row["project_id"])
         selected.append({

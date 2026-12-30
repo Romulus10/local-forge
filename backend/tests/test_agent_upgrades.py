@@ -87,6 +87,16 @@ async def test_kanban_ready_only_execution_retry_worktree_and_parent_auto_advanc
 
     async def fake_chat(messages, **kwargs):
         nonlocal turn_count
+        if kwargs.get("route_key") == "reviewing":
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": '{"passed": true, "summary": "Looks good", "issues": []}'
+                        }
+                    }
+                ]
+            }
         user_last = messages[-1]["content"]
         if "Deterministic verification failed" in user_last:
             turn_count += 1
@@ -186,4 +196,56 @@ async def test_zero_change_execution_loops_back_to_ready(tmp_path, monkeypatch):
 
     assert updated["status"] == "on_deck"
     assert updated["commit_sha"] is None
+
+
+@pytest.mark.asyncio
+async def test_fresh_llm_review_retries_and_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.agent import _run_fresh_llm_review
+
+    # 1. Fails first with invalid JSON, succeeds on retry with <think> block and fenced JSON
+    attempts = 0
+
+    async def flaky_chat(messages, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return {"choices": [{"message": {"content": "not valid json"}}]}
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": (
+                            "<think>Checking diff carefully...</think>\n"
+                            "```json\n"
+                            '{"passed": true, "summary": "Looks good", "issues": []}\n'
+                            "```"
+                        )
+                    }
+                }
+            ]
+        }
+
+    monkeypatch.setattr("app.agent.chat_completion", flaky_chat)
+    res = await _run_fresh_llm_review("Title", "Desc", "diff", [])
+    assert attempts == 2
+    assert res["passed"] is True
+    assert res["summary"] == "Looks good"
+    assert res["issues"] == []
+
+    # 2. Fails on both attempts -> fail-closed (passed=False, flagged for re-check)
+    fail_attempts = 0
+
+    async def broken_chat(messages, **kwargs):
+        nonlocal fail_attempts
+        fail_attempts += 1
+        raise RuntimeError("LLM timeout")
+
+    monkeypatch.setattr("app.agent.chat_completion", broken_chat)
+    res_fail = await _run_fresh_llm_review("Title", "Desc", "diff", [])
+    assert fail_attempts == 2
+    assert res_fail["passed"] is False
+    assert "flagged for re-check" in res_fail["summary"]
+    assert len(res_fail["issues"]) == 1
+    assert "LLM timeout" in res_fail["issues"][0]
+
 

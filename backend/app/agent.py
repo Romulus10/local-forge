@@ -19,7 +19,7 @@ from .git_ops import (
     resolve_card_workspace,
 )
 from .inbox import create_inbox_item
-from .llm import Priority, chat_completion
+from .llm import Priority, chat_completion, compute_context_budget, extract_message_content, is_local_url, probe_ctx_size, resolve_llm_target
 from .memory import add_memory, extract_existing_paths, record_skill_outcome, reflect_and_learn, retrieve_context
 from .planner import decompose_breakdown_card, run_triage_discovery
 from .tools import TOOL_DEFINITIONS, execute_tool
@@ -177,6 +177,14 @@ async def run_agent_turn(
     user_text: str,
     used_skill_ids: list[int] | None = None,
 ) -> str:
+    route_key = "in_progress" if card_id is not None else "chat"
+    target = resolve_llm_target(route_key)
+    if not target.ctx_explicit and (target.is_local_default or is_local_url(target.base_url)):
+        probed_ctx = await probe_ctx_size(target.base_url, target.api_key, target.model)
+        if probed_ctx:
+            target.ctx_size = probed_ctx
+    budget = compute_context_budget(target.ctx_size)
+
     with get_conn() as conn:
         proj = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
         if not proj:
@@ -188,23 +196,25 @@ async def run_agent_turn(
             """
             SELECT role, content FROM messages
             WHERE project_id = ? AND (card_id IS ? OR card_id = ?)
-            ORDER BY id DESC LIMIT 12
+            ORDER BY id DESC LIMIT ?
             """,
-            (project_id, card_id, card_id),
+            (project_id, card_id, card_id, budget.history_limit),
         ).fetchall()
 
     workspace_path = resolve_card_workspace(project_id, card_id)
     user_msg = _save_message(project_id, card_id, "user", user_text)
     await emit({"type": "message", "data": user_msg})
 
-    ctx = await asyncio.to_thread(retrieve_context, project_id, user_text)
+    ctx = await asyncio.to_thread(
+        retrieve_context, project_id, user_text, max_chars=budget.memory_max_chars
+    )
     if used_skill_ids is not None:
         for s in ctx["skills"]:
             if s["id"] not in used_skill_ids:
                 used_skill_ids.append(s["id"])
 
     from .knowledge import get_project_brief
-    brief = await asyncio.to_thread(get_project_brief, project_id, 1600)
+    brief = await asyncio.to_thread(get_project_brief, project_id, budget.brief_max_chars)
     system_prompt = _build_static_system_prompt(project_name, str(project_path))
     dynamic_prefix = _format_dynamic_context(ctx)
     if brief:
@@ -307,7 +317,7 @@ async def run_agent_turn(
                 llm_messages.append({
                     "role": "tool",
                     "tool_call_id": tc.get("id", "call_1"),
-                    "content": result[:3600],
+                    "content": result[:budget.tool_output_chars],
                 })
         else:
             final_reply = "Reached maximum agent steps for this turn."
@@ -462,28 +472,35 @@ async def _run_fresh_llm_review(
         "5. Completeness (no stubbed-out functions, TODOs, or placeholders)\n\n"
         'Respond ONLY with valid JSON: {"passed": true/false, "summary": "brief 1-2 sentence summary", "issues": ["issue 1", ...]}'
     )
-    try:
-        resp = await chat_completion(
-            messages=[{"role": "user", "content": prompt}],
-            route_key="reviewing",
-            priority=Priority.HIGH,
-        )
-        raw = (resp.get("content") or "").strip()
-        if raw.startswith("```"):
-            raw = re.sub(r"^```(?:json)?\s*", "", raw)
-            raw = re.sub(r"\s*```$", "", raw)
-        parsed = json.loads(raw)
-        return {
-            "passed": bool(parsed.get("passed", True)),
-            "summary": str(parsed.get("summary") or ""),
-            "issues": [str(i) for i in (parsed.get("issues") or [])],
-        }
-    except Exception as exc:
-        return {
-            "passed": True,
-            "summary": f"Fresh-context review skipped/unavailable ({exc})",
-            "issues": [],
-        }
+    last_exc: Exception | None = None
+    for _attempt in range(2):
+        try:
+            resp = await chat_completion(
+                messages=[{"role": "user", "content": prompt}],
+                route_key="reviewing",
+                priority=Priority.HIGH,
+            )
+            raw = extract_message_content(resp).strip()
+            raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.S).strip()
+            if raw.startswith("```"):
+                raw = re.sub(r"^```(?:json)?\s*", "", raw)
+                raw = re.sub(r"\s*```$", "", raw).strip()
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                raise ValueError(f"Expected JSON object, got {type(parsed).__name__}")
+            return {
+                "passed": bool(parsed.get("passed", False)),
+                "summary": str(parsed.get("summary") or ""),
+                "issues": [str(i) for i in (parsed.get("issues") or [])],
+            }
+        except Exception as exc:
+            last_exc = exc
+
+    return {
+        "passed": False,
+        "summary": f"Fresh-context review failed/unavailable ({last_exc}); flagged for re-check.",
+        "issues": [f"Fresh-context LLM review error: {last_exc}"],
+    }
 
 
 async def execute_kanban_card(card: Any) -> None:
@@ -834,11 +851,9 @@ async def execute_kanban_card(card: Any) -> None:
     if disabled:
         await emit({"type": "learning_saved", "data": {"disabled_skills": disabled}})
 
-    learned: dict[str, Any] | None = None
-    if verify_passed:
-        learned = await reflect_and_learn(project_id, card_id, card["title"], transcript)
-        if learned:
-            await emit({"type": "learning_saved", "data": learned})
+    learned = await reflect_and_learn(project_id, card_id, card["title"], transcript)
+    if learned:
+        await emit({"type": "learning_saved", "data": learned})
 
     finish_now = utc_now()
     parent_advanced = False

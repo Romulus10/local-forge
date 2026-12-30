@@ -185,6 +185,7 @@ export const createLLMProvider = (body: {
   api_key?: string;
   default_model?: string;
   ctx_size?: number;
+  max_concurrency?: number;
   is_default?: boolean;
 }) =>
   req<import("./types").LLMProvider>("/api/llm/providers", {
@@ -200,6 +201,7 @@ export const updateLLMProvider = (
     api_key?: string;
     default_model?: string;
     ctx_size?: number;
+    max_concurrency?: number;
     is_default?: boolean;
   }
 ) =>

@@ -29,6 +29,7 @@ const provider: LLMProvider = {
   has_api_key: false,
   default_model: "qwen-local",
   ctx_size: 16384,
+  max_concurrency: 1,
   is_default: true,
   created_at: "",
   updated_at: "",
@@ -87,6 +88,7 @@ describe("LLMSettingsModal", () => {
 
     expect((await screen.findAllByRole("dialog", { name: "LLM Providers & Routing" })).length).toBeGreaterThan(0);
     expect(await screen.findByText("http://localhost:8080/v1")).toBeTruthy();
+    expect(screen.getByText(/Concurrency: 1/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "+ Add Provider" }));
     fireEvent.change(screen.getByPlaceholderText("Name (e.g. OpenRouter)"), {
       target: { value: "Remote" },
@@ -104,6 +106,41 @@ describe("LLMSettingsModal", () => {
         name: "Remote",
         base_url: "https://api.example.com/v1",
         default_model: "example-model",
+      }));
+    });
+    const payload = vi.mocked(createLLMProvider).mock.calls[0][0];
+    expect("max_concurrency" in payload).toBe(false);
+  });
+
+  it("sends max_concurrency when specified in the provider form", async () => {
+    vi.mocked(listLLMProviders).mockResolvedValue([provider]);
+    vi.mocked(listLLMRoutes).mockResolvedValue({ routes: [], known_route_keys: ["chat"] });
+    vi.mocked(createLLMProvider).mockResolvedValue({ ...provider, id: 2, name: "Remote", max_concurrency: 4 });
+
+    render(<LLMSettingsModal open onClose={vi.fn()} />);
+
+    expect(await screen.findByText(/Concurrency: 1/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "+ Add Provider" }));
+    fireEvent.change(screen.getByPlaceholderText("Name (e.g. OpenRouter)"), {
+      target: { value: "Remote" },
+    });
+    fireEvent.change(screen.getByPlaceholderText("Base URL (e.g. https://openrouter.ai/api/v1)"), {
+      target: { value: "https://api.example.com/v1" },
+    });
+    fireEvent.change(screen.getByPlaceholderText("Default Model (e.g. anthropic/claude-3.5-sonnet)"), {
+      target: { value: "example-model" },
+    });
+    fireEvent.change(screen.getByPlaceholderText("Auto (1 local / 4 remote)"), {
+      target: { value: "4" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Add Provider" }));
+
+    await waitFor(() => {
+      expect(createLLMProvider).toHaveBeenCalledWith(expect.objectContaining({
+        name: "Remote",
+        base_url: "https://api.example.com/v1",
+        default_model: "example-model",
+        max_concurrency: 4,
       }));
     });
   });

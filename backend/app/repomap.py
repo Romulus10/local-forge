@@ -90,12 +90,21 @@ def build_repo_map(root: Path, max_chars: int = 5500, files: list[Path] | None =
     return text
 
 
-def get_repo_map(project_id: int, root: Path, max_chars: int = 5500, files: list[Path] | None = None) -> str:
-    """Cached by a cheap file signature (size+mtime); rebuilds only when the repo changed."""
+def get_repo_map(
+    project_id: int,
+    root: Path,
+    max_chars: int | None = None,
+    files: list[Path] | None = None,
+    ctx_size: int | None = None,
+) -> str:
+    """Cached by a cheap file signature (size+mtime) and budget; rebuilds only when the repo or budget changed."""
     if not root.exists():
         return ""
+    if max_chars is None:
+        from .llm import compute_context_budget
+        max_chars = compute_context_budget(ctx_size).repomap_max_chars
     target_files = _iter_files(root) if files is None else files
-    sig = _signature(root, target_files)
+    sig = f"{_signature(root, target_files)}:{max_chars}"
     key = f"repomap:{project_id}"
     with get_conn() as conn:
         row = conn.execute("SELECT value FROM settings_kv WHERE key = ?", (key,)).fetchone()

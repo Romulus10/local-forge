@@ -187,6 +187,7 @@ def init_db() -> None:
                 api_key TEXT NOT NULL DEFAULT '',
                 default_model TEXT NOT NULL DEFAULT '',
                 ctx_size INTEGER NOT NULL DEFAULT 16384,
+                max_concurrency INTEGER NOT NULL DEFAULT 1,
                 is_default INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -211,6 +212,9 @@ def init_db() -> None:
             );
             """
         )
+        prov_cols = [r["name"] for r in conn.execute("PRAGMA table_info(llm_providers)").fetchall()]
+        if "max_concurrency" not in prov_cols:
+            conn.execute("ALTER TABLE llm_providers ADD COLUMN max_concurrency INTEGER NOT NULL DEFAULT 1")
         existing_providers = conn.execute("SELECT COUNT(*) AS cnt FROM llm_providers").fetchone()["cnt"]
         if existing_providers == 0:
             now = utc_now()
