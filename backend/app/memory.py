@@ -7,7 +7,7 @@ from typing import Any
 
 from .config import settings
 from .db import get_conn, utc_now
-from .llm import Priority, chat_completion
+from .llm import Priority, chat_completion, extract_json_value, extract_message_content
 
 MAX_CONTEXT_CHARS = 3200
 
@@ -231,12 +231,7 @@ async def reflect_and_learn(project_id: int, card_id: int | None, task_title: st
             priority=Priority.LOW,
             route_key="memory",
         )
-        raw = resp["choices"][0]["message"]["content"] or ""
-        raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.S)
-        match = re.search(r"\{.*\}", raw, re.DOTALL)
-        if not match:
-            return None
-        data = json.loads(match.group(0))
+        data = extract_json_value(extract_message_content(resp), expected_type=dict)
     except Exception:
         return None
 

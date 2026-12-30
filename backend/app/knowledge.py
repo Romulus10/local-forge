@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from .db import get_conn, utc_now
-from .llm import Priority, chat_completion
+from .llm import Priority, chat_completion, extract_json_value, extract_message_content
 from .memory import add_memory, extract_existing_paths
 from .repomap import _iter_files, _signature, build_repo_map, get_repo_map
 
@@ -311,12 +311,11 @@ async def synthesize_project_knowledge(project_id: int) -> dict[str, Any]:
             priority=Priority.LOW,
             route_key="memory",
         )
-        raw = resp["choices"][0]["message"]["content"] or ""
-        raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.S)
-        match = re.search(r"\{.*\}", raw, re.DOTALL)
-        if not match:
-            raise ValueError("No JSON in LLM synthesis response")
-        data = json.loads(match.group(0))
+        data = extract_json_value(
+            extract_message_content(resp),
+            expected_type=dict,
+            required_keys=("brief_markdown",),
+        )
         brief = str(data.get("brief_markdown") or "").strip()[:MAX_BRIEF_CHARS]
         if not brief:
             raise ValueError("Empty brief_markdown")

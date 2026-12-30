@@ -654,3 +654,185 @@ def test_extract_message_content_formats() -> None:
     assert llm.extract_message_content({"content": "ok"}) == "ok"
     assert llm.extract_message_content({"choices": []}) == ""
     assert llm.extract_message_content(None) == ""
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_captures_reasoning_deltas_separately() -> None:
+    import json as _json
+
+    seen_tokens: list[str] = []
+
+    async def on_token(tok: str) -> None:
+        seen_tokens.append(tok)
+
+    class ReasoningResp:
+        def raise_for_status(self) -> None:
+            pass
+
+        async def aiter_lines(self):
+            yield f"data: {_json.dumps({'choices': [{'delta': {'reasoning_content': 'step 1 '}}]})}"
+            yield f"data: {_json.dumps({'choices': [{'delta': {'reasoning': 'step 2'}}]})}"
+            yield f"data: {_json.dumps({'choices': [{'delta': {'content': 'final answer'}}]})}"
+            yield f"data: {_json.dumps({'choices': [{'delta': {}, 'finish_reason': 'stop'}]})}"
+            yield "data: [DONE]"
+
+    class FakeStreamCtx:
+        async def __aenter__(self):
+            return ReasoningResp()
+
+        async def __aexit__(self, *args):
+            pass
+
+    class FakeClient:
+        def stream(self, method: str, url: str, json: dict):
+            return FakeStreamCtx()
+
+    res = await llm._stream_chat(FakeClient(), {"messages": []}, on_token=on_token)
+    msg = res["choices"][0]["message"]
+    assert msg["content"] == "final answer"
+    assert msg["reasoning_content"] == "step 1 step 2"
+    assert msg["finish_reason"] == "stop"
+    assert res["choices"][0]["finish_reason"] == "stop"
+    assert seen_tokens == ["final answer"]
+    assert llm.extract_reasoning_content(res) == "step 1 step 2"
+    assert llm.extract_finish_reason(res) == "stop"
+
+
+@pytest.mark.asyncio
+async def test_stream_chat_non_sse_json_fallback() -> None:
+    import json as _json
+
+    seen_tokens: list[str] = []
+
+    async def on_token(tok: str) -> None:
+        seen_tokens.append(tok)
+
+    body = _json.dumps(
+        {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "content": '{"passed": true}',
+                        "reasoning_content": "checked diff",
+                        "tool_calls": [
+                            {
+                                "id": "call_9",
+                                "type": "function",
+                                "function": {"name": "read_file", "arguments": '{"path":"a.py"}'},
+                            }
+                        ],
+                    },
+                }
+            ]
+        }
+    )
+
+    class JsonBodyResp:
+        def raise_for_status(self) -> None:
+            pass
+
+        async def aiter_lines(self):
+            for line in body.splitlines():
+                yield line
+
+    class FakeStreamCtx:
+        async def __aenter__(self):
+            return JsonBodyResp()
+
+        async def __aexit__(self, *args):
+            pass
+
+    class FakeClient:
+        def stream(self, method: str, url: str, json: dict):
+            return FakeStreamCtx()
+
+    res = await llm._stream_chat(FakeClient(), {"messages": []}, on_token=on_token)
+    msg = res["choices"][0]["message"]
+    assert msg["content"] == '{"passed": true}'
+    assert msg["reasoning_content"] == "checked diff"
+    assert msg["finish_reason"] == "stop"
+    assert res["choices"][0]["finish_reason"] == "stop"
+    assert seen_tokens == ['{"passed": true}']
+    assert msg["tool_calls"] == [
+        {
+            "id": "call_9",
+            "type": "function",
+            "function": {"name": "read_file", "arguments": '{"path":"a.py"}'},
+        }
+    ]
+
+
+def test_strip_thinking_variants() -> None:
+    assert llm.strip_thinking("<think>internal</think>\nanswer") == "answer"
+    assert llm.strip_thinking("prefix <think>unclosed reasoning") == "prefix"
+    assert llm.strip_thinking("after stray</think> value") == "after stray value"
+    assert llm.strip_thinking("<think>only thoughts</think>") == ""
+
+
+def test_extract_json_value_edge_cases() -> None:
+    # Prose preamble + fenced JSON + trailing text
+    fenced = (
+        "Here is my review:\n"
+        "```json\n"
+        '{"passed": true, "summary": "OK", "issues": []}\n'
+        "```\n"
+        "Hope that helps!"
+    )
+    assert llm.extract_json_value(fenced, required_keys=("passed",)) == {
+        "passed": True,
+        "summary": "OK",
+        "issues": [],
+    }
+
+    # Prose with stray {braces}
+    stray = 'Note the {placeholder} before output: {"passed": false, "summary": "Bug", "issues": ["x"]}'
+    assert llm.extract_json_value(stray, required_keys=("passed",))["passed"] is False
+
+    # Multiple JSON objects -> picks the last schema match
+    multi = (
+        'Example: {"passed": true, "summary": "draft", "issues": []}\n'
+        'Unrelated: {"other": 1}\n'
+        'Final: {"passed": false, "summary": "real", "issues": ["bad"]}'
+    )
+    assert llm.extract_json_value(multi, required_keys=("passed",)) == {
+        "passed": False,
+        "summary": "real",
+        "issues": ["bad"],
+    }
+
+    # Arrays: skips prose [1] while allowing empty []
+    arr_prose = 'See note [1] for details. [{"title": "Step 1"}]'
+    assert llm.extract_json_value(
+        arr_prose,
+        expected_type=list,
+        validator=lambda arr: all(isinstance(it, dict) for it in arr),
+    ) == [{"title": "Step 1"}]
+    assert llm.extract_json_value(
+        "No tasks needed: []",
+        expected_type=list,
+        validator=lambda arr: all(isinstance(it, dict) for it in arr),
+    ) == []
+
+    # Nested dict inside matching outer dict returns outer dict
+    nested_dict = llm.extract_json_value(
+        '{"memory": "tip", "skill": {"name": "s"}}',
+        expected_type=dict,
+    )
+    assert nested_dict == {"memory": "tip", "skill": {"name": "s"}}
+
+    # Nested empty list inside matching outer list returns outer list
+    nested_list = llm.extract_json_value(
+        'Here is the plan:\n{"subtasks": [{"title": "Step B", "files": []}]}\nDone.',
+        expected_type=list,
+        validator=lambda arr: all(isinstance(it, dict) for it in arr),
+    )
+    assert nested_list == [{"title": "Step B", "files": []}]
+
+    # Empty or thinking-only raises descriptive ValueError
+    with pytest.raises(ValueError, match="empty response"):
+        llm.extract_json_value("")
+    with pytest.raises(ValueError, match="empty response"):
+        llm.extract_json_value("<think>just thinking</think>")
+
