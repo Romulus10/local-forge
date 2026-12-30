@@ -1,3 +1,5 @@
+import asyncio
+import concurrent.futures
 import logging
 import os
 import re
@@ -32,7 +34,10 @@ def _run_async_coro(coro: Any) -> Any:
 
 async def _generate_branch_slug_llm(title: str, description: str = "") -> str | None:
     """Ask the configured LLM for a concise 2-4 word kebab-case branch slug."""
-    from .llm import chat_completion
+    from .llm import chat_completion, is_llm_ready
+
+    if not is_llm_ready():
+        return None
 
     prompt = (
         "Generate a concise 2-4 word lowercase kebab-case git branch slug for this task.\n"

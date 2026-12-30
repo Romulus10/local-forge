@@ -231,6 +231,7 @@ class _ProviderQueueState:
     workers: list[asyncio.Task[None]] = field(default_factory=list)
     in_flight: int = 0
     max_concurrency: int = 1
+    loop: asyncio.AbstractEventLoop | None = None
 
 
 _provider_queues: dict[str, _ProviderQueueState] = {}
@@ -593,9 +594,10 @@ def _provider_queue_key(target: ResolvedLLMTarget) -> str:
 
 def _ensure_provider_workers(provider_key: str, max_concurrency: int) -> _ProviderQueueState:
     concurrency = max(1, max_concurrency)
+    loop = asyncio.get_running_loop()
     state = _provider_queues.get(provider_key)
-    if state is None:
-        state = _ProviderQueueState(queue=asyncio.PriorityQueue(), max_concurrency=concurrency)
+    if state is None or state.loop is not loop:
+        state = _ProviderQueueState(queue=asyncio.PriorityQueue(), max_concurrency=concurrency, loop=loop)
         _provider_queues[provider_key] = state
     else:
         state.max_concurrency = concurrency
