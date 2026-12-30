@@ -91,7 +91,7 @@ async def test_worker_executes_in_progress_card_without_flickering(
                 ]
             }
         turn_count += 1
-        return {"choices": [{"message": {"content": "LGTM"}}]}
+        return {"choices": [{"message": {"content": '{"passed": true, "summary": "LGTM", "issues": []}'}}]}
 
     monkeypatch.setattr("app.agent.chat_completion", fake_chat)
     monkeypatch.setattr("app.memory.chat_completion", fake_chat)
