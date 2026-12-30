@@ -16,7 +16,7 @@ from .db import (
 )
 from .git_ops import resolve_card_workspace
 from .inbox import create_inbox_item
-from .llm import Priority, chat_completion
+from .llm import Priority, chat_completion, compute_context_budget, is_local_url, probe_ctx_size, resolve_llm_target
 from .repomap import _iter_files, build_repo_map, get_repo_map
 from .tools import TOOL_DEFINITIONS, execute_tool
 
@@ -81,15 +81,20 @@ def _load_project_files_and_map(
     workspace_path: Path,
     main_project_path: Path | None = None,
     limit: int = 300,
+    ctx_size: int | None = None,
 ) -> tuple[list[str], str]:
     """Enumerate workspace files once and build/fetch the repo map (uncached when inspecting a worktree)."""
     raw_files = _iter_files(workspace_path)
     files = [str(p.relative_to(workspace_path)) for p in raw_files[:limit]]
     use_cache = main_project_path is None or workspace_path.resolve() == main_project_path.resolve()
     if use_cache:
-        repo_map = get_repo_map(project_id, workspace_path, files=raw_files)
+        repo_map = get_repo_map(project_id, workspace_path, files=raw_files, ctx_size=ctx_size)
     else:
-        repo_map = build_repo_map(workspace_path, files=raw_files)
+        repo_map = build_repo_map(
+            workspace_path,
+            max_chars=compute_context_budget(ctx_size).repomap_max_chars,
+            files=raw_files,
+        )
     return files, repo_map
 
 
@@ -285,15 +290,21 @@ async def _update_triage_stage(card_id: int, label: str) -> None:
     await update_current_job_label(card_id, label)
 
 
-def _memory_block(project_id: int, query: str) -> str:
+def _memory_block(
+    project_id: int,
+    query: str,
+    *,
+    brief_max_chars: int = 1200,
+    memory_max_chars: int = 1600,
+) -> str:
     """Relevant project brief & memories (incl. past review feedback) for planning."""
     from .knowledge import get_project_brief
     from .memory import retrieve_context
     parts: list[str] = []
-    brief = get_project_brief(project_id, max_chars=1200)
+    brief = get_project_brief(project_id, max_chars=brief_max_chars)
     if brief:
         parts.append(f"Project Brief:\n{brief}")
-    ctx = retrieve_context(project_id, query, limit_memories=6, limit_skills=0, max_chars=1600)
+    ctx = retrieve_context(project_id, query, limit_memories=6, limit_skills=0, max_chars=memory_max_chars)
     mems = ctx["memories"]
     if mems:
         parts.append("Known project knowledge:\n" + "\n".join(f"- {m['content']}" for m in mems))
@@ -313,6 +324,7 @@ async def _run_readonly_pass(
     on_token: Callable[[str], Awaitable[None]],
     require_inspection: bool = False,
     finalize_prompt: str | None = None,
+    tool_output_chars: int = 5000,
 ) -> str:
     """Run a bounded read-only tool loop (Pass 1 Discovery or Pass 3 Gap Review)."""
     llm_messages: list[dict[str, Any]] = [
@@ -448,7 +460,7 @@ async def _run_readonly_pass(
                 {
                     "role": "tool",
                     "tool_call_id": tc.get("id", f"{pass_tag}_{step}_{idx}"),
-                    "content": (result or "")[:5000],
+                    "content": (result or "")[:tool_output_chars],
                 }
             )
 
@@ -695,15 +707,33 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
             ).fetchall()
             preserved_children = [dict(r) for r in child_rows if is_preserved_subtask(r)]
 
+    target = resolve_llm_target("triage")
+    if not target.ctx_explicit and (target.is_local_default or is_local_url(target.base_url)):
+        probed_ctx = await probe_ctx_size(target.base_url, target.api_key, target.model)
+        if probed_ctx:
+            target.ctx_size = probed_ctx
+    budget = compute_context_budget(target.ctx_size)
+    tool_output_chars = max(2500, min(32000, int(5000 * (budget.ctx_size / 16384.0))))
+
     base_desc, prev_plan = _split_plan_description(raw_desc)
     main_project_path = Path(proj["path"]).resolve()
     workspace_path = await asyncio.to_thread(resolve_card_workspace, project_id, card_id)
     files, raw_repo_map = await asyncio.to_thread(
-        _load_project_files_and_map, project_id, workspace_path, main_project_path
+        _load_project_files_and_map,
+        project_id,
+        workspace_path,
+        main_project_path,
+        ctx_size=target.ctx_size,
     )
     repo_map = raw_repo_map or "\n".join(files) or "(empty workspace)"
     compact_repo_map = repo_map[:3000]
-    memory_block = await asyncio.to_thread(_memory_block, project_id, f"{title} {base_desc}")
+    memory_block = await asyncio.to_thread(
+        _memory_block,
+        project_id,
+        f"{title} {base_desc}",
+        brief_max_chars=budget.brief_max_chars,
+        memory_max_chars=budget.memory_max_chars,
+    )
     ledger = _EvidenceLedger()
     prefetch_block = await asyncio.to_thread(
         _prefetch_ticket_context, workspace_path, files, title, base_desc, ledger
@@ -796,6 +826,7 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
         ledger=ledger,
         on_token=_on_token,
         require_inspection=bool(files),
+        tool_output_chars=tool_output_chars,
     )
     if discovery_notes:
         await _emit_card_message(
@@ -904,6 +935,7 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
             ledger=ledger,
             on_token=_on_token,
             require_inspection=False,
+            tool_output_chars=tool_output_chars,
             finalize_prompt=(
                 "Stop using tools. Write a concise bulleted critique listing specific missing details, "
                 "corrections, edge cases, and test commands to fold into the final implementation plan."
@@ -963,6 +995,7 @@ async def run_triage_discovery(card_id: int) -> dict[str, Any] | None:
             ledger=ledger,
             on_token=_on_token,
             require_inspection=False,
+            tool_output_chars=tool_output_chars,
             finalize_prompt=(
                 "Stop using tools. Write a concise bulleted list of edge cases, breaking changes, "
                 "missing dependencies, and concrete mitigations to fold into the final plan."
@@ -1131,13 +1164,30 @@ async def decompose_breakdown_card(card_id: int) -> list[dict[str, Any]]:
         ).fetchall()
         preserved_children = [dict(c) for c in existing_children if is_preserved_subtask(c)]
 
+    target = resolve_llm_target("breakdown")
+    if not target.ctx_explicit and (target.is_local_default or is_local_url(target.base_url)):
+        probed_ctx = await probe_ctx_size(target.base_url, target.api_key, target.model)
+        if probed_ctx:
+            target.ctx_size = probed_ctx
+    budget = compute_context_budget(target.ctx_size)
+
     main_project_path = Path(proj["path"]).resolve()
     workspace_path = await asyncio.to_thread(resolve_card_workspace, project_id, card_id)
     files, raw_repo_map = await asyncio.to_thread(
-        _load_project_files_and_map, project_id, workspace_path, main_project_path
+        _load_project_files_and_map,
+        project_id,
+        workspace_path,
+        main_project_path,
+        ctx_size=target.ctx_size,
     )
     repo_map = raw_repo_map or "\n".join(files) or "(empty)"
-    memory_block = await asyncio.to_thread(_memory_block, project_id, title + " " + description[:300])
+    memory_block = await asyncio.to_thread(
+        _memory_block,
+        project_id,
+        title + " " + description[:300],
+        brief_max_chars=budget.brief_max_chars,
+        memory_max_chars=budget.memory_max_chars,
+    )
 
     preserved_block = ""
     if preserved_children:

@@ -50,7 +50,22 @@ def is_local_url(base_url: str) -> bool:
         return True
     parsed = urlparse(normalized if "://" in normalized else f"http://{normalized}")
     host = (parsed.hostname or "").lower()
-    return host in {"localhost", "127.0.0.1", "0.0.0.0", "::1", "host.docker.internal"}
+    return host in {"localhost", "127.0.0.1", "0.0.0.0", "::1", "host.docker.internal", "llama-cpp", "ollama"}
+
+
+def extract_message_content(resp: dict[str, Any] | None) -> str:
+    """Extract assistant message text from an OpenAI-style or flat response dict."""
+    if not isinstance(resp, dict):
+        return ""
+    choices = resp.get("choices")
+    if isinstance(choices, list) and choices:
+        first = choices[0]
+        if isinstance(first, dict):
+            msg = first.get("message")
+            if isinstance(msg, dict) and isinstance(msg.get("content"), str):
+                return msg["content"]
+    content = resp.get("content")
+    return content if isinstance(content, str) else ""
 
 
 def default_max_concurrency_for_url(base_url: str) -> int:
@@ -83,6 +98,8 @@ def compute_context_budget(ctx_size: int | None = None) -> ContextBudget:
 
 
 _probed_ctx_cache: dict[tuple[str, str], int] = {}
+_probed_ctx_miss_until: dict[tuple[str, str], float] = {}
+_PROBED_CTX_MISS_TTL_SEC = 60.0
 
 
 def _resolve_api_key(raw_key: str) -> str:
@@ -111,6 +128,24 @@ def list_available_providers() -> list[tuple[int | str, str]]:
     except Exception:
         pass
     return [("default", "Default")]
+
+
+def get_provider_concurrency_map() -> dict[int | str, int]:
+    """Return configured max_concurrency per provider id, plus 'default': 1."""
+    limits: dict[int | str, int] = {"default": 1}
+    try:
+        from .db import get_conn
+
+        with get_conn() as conn:
+            rows = conn.execute(
+                "SELECT id, base_url, max_concurrency FROM llm_providers"
+            ).fetchall()
+            for row in rows:
+                max_conc = int(row["max_concurrency"] or 0) or default_max_concurrency_for_url(row["base_url"])
+                limits[row["id"]] = max(1, max_conc)
+    except Exception:
+        return {"default": 1}
+    return limits
 
 
 def resolve_llm_target(route_key: str | None = None) -> ResolvedLLMTarget:
@@ -277,6 +312,8 @@ def reset_llm_state(state: LLMState = "starting") -> None:
             if not task.done():
                 task.cancel()
     _provider_queues.clear()
+    _probed_ctx_cache.clear()
+    _probed_ctx_miss_until.clear()
     _seq_counter = 0
 
 
@@ -336,24 +373,21 @@ async def probe_llm_status() -> LLMState:
     return new_state
 
 
-def _is_local_url(base_url: str) -> bool:
-    low = base_url.lower()
-    return any(h in low for h in ("localhost", "127.0.0.1", "0.0.0.0", "host.docker.internal", "llama", "ollama"))
-
-
 async def probe_ctx_size(base_url: str, api_key: str = "", model: str = "") -> int | None:
     """Auto-probe /props (llama.cpp) or /v1/models (vLLM/LM Studio/etc.) for context size."""
     base = base_url.rstrip("/")
     cache_key = (base, model)
     if cache_key in _probed_ctx_cache:
         return _probed_ctx_cache[cache_key]
+    if _probed_ctx_miss_until.get(cache_key, 0.0) > time.monotonic():
+        return None
 
     root = base[:-3] if base.endswith("/v1") else base
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     probed: int | None = None
 
     try:
-        async with httpx.AsyncClient(timeout=3.0) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(2.0, connect=0.5)) as client:
             # 1. Try llama.cpp /props
             try:
                 resp = await client.get(f"{root}/props", headers=headers)
@@ -397,6 +431,9 @@ async def probe_ctx_size(base_url: str, api_key: str = "", model: str = "") -> i
 
     if probed is not None:
         _probed_ctx_cache[cache_key] = probed
+        _probed_ctx_miss_until.pop(cache_key, None)
+    else:
+        _probed_ctx_miss_until[cache_key] = time.monotonic() + _PROBED_CTX_MISS_TTL_SEC
     return probed
 
 
@@ -557,7 +594,7 @@ async def _provider_queue_worker(provider_key: str, state: _ProviderQueueState) 
                 except Exception as exc:
                     state.in_flight = max(0, state.in_flight - 1)
                     in_flight_counted = False
-                    not_ready_state = is_llm_not_ready_error(exc)
+                    not_ready_state = is_llm_not_ready_error(exc) if item.is_local_default else None
                     if not_ready_state is None:
                         raise
                     await _set_llm_state(not_ready_state)
@@ -704,7 +741,7 @@ async def _dispatch_chat_completion(
         remaining_wait = max(0.0, wait_timeout - (time.monotonic() - start_mono))
 
     q = _ensure_provider_workers(_provider_queue_key(target), target.max_concurrency).queue
-    if not target.ctx_explicit and (target.is_local_default or _is_local_url(target.base_url)):
+    if not target.ctx_explicit and (target.is_local_default or is_local_url(target.base_url)):
         probed_ctx = await probe_ctx_size(target.base_url, target.api_key, target.model)
         if probed_ctx:
             target.ctx_size = probed_ctx

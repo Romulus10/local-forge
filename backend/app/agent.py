@@ -19,7 +19,7 @@ from .git_ops import (
     resolve_card_workspace,
 )
 from .inbox import create_inbox_item
-from .llm import Priority, _is_local_url, chat_completion, compute_context_budget, probe_ctx_size, resolve_llm_target
+from .llm import Priority, chat_completion, compute_context_budget, extract_message_content, is_local_url, probe_ctx_size, resolve_llm_target
 from .memory import add_memory, extract_existing_paths, record_skill_outcome, reflect_and_learn, retrieve_context
 from .planner import decompose_breakdown_card, run_triage_discovery
 from .tools import TOOL_DEFINITIONS, execute_tool
@@ -179,7 +179,7 @@ async def run_agent_turn(
 ) -> str:
     route_key = "in_progress" if card_id is not None else "chat"
     target = resolve_llm_target(route_key)
-    if not target.ctx_explicit and (target.is_local_default or _is_local_url(target.base_url)):
+    if not target.ctx_explicit and (target.is_local_default or is_local_url(target.base_url)):
         probed_ctx = await probe_ctx_size(target.base_url, target.api_key, target.model)
         if probed_ctx:
             target.ctx_size = probed_ctx
@@ -480,10 +480,11 @@ async def _run_fresh_llm_review(
                 route_key="reviewing",
                 priority=Priority.HIGH,
             )
-            raw = (resp.get("content") or "").strip()
+            raw = extract_message_content(resp).strip()
+            raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.S).strip()
             if raw.startswith("```"):
                 raw = re.sub(r"^```(?:json)?\s*", "", raw)
-                raw = re.sub(r"\s*```$", "", raw)
+                raw = re.sub(r"\s*```$", "", raw).strip()
             parsed = json.loads(raw)
             if not isinstance(parsed, dict):
                 raise ValueError(f"Expected JSON object, got {type(parsed).__name__}")

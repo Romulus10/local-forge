@@ -30,10 +30,33 @@ def scan_stubs_in_text(text: str, rel_path: str = "") -> list[str]:
     return warnings
 
 
-def _post_edit_check(target: Path, rel_path: str) -> str:
+def _find_nearest_file(
+    start_dir: Path,
+    filename: str,
+    stop_at: Path | None = None,
+    max_depth: int = 10,
+) -> Path | None:
+    """Walk up from start_dir (inclusive) to stop_at (inclusive) or root to find filename."""
+    cur = start_dir.resolve()
+    stop = stop_at.resolve() if stop_at is not None else None
+    for _ in range(max_depth + 1):
+        candidate = cur / filename
+        if candidate.is_file():
+            return candidate
+        if stop is not None and cur == stop:
+            break
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return None
+
+
+def _post_edit_check(target: Path, rel_path: str, project_root: Path | None = None) -> str:
     """Run fast deterministic syntax/JSON/stub checks after a file edit."""
     issues: list[str] = []
     suffix = target.suffix.lower()
+    norm_rel = rel_path.replace("\\", "/")
     if suffix == ".py":
         try:
             proc = subprocess.run(
@@ -67,17 +90,67 @@ def _post_edit_check(target: Path, rel_path: str) -> str:
             except Exception as exc:
                 issues.append(f"node --check failed: {exc}")
     elif suffix in {".ts", ".tsx", ".mts", ".cts"}:
-        if shutil.which("tsc"):
+        tsconfig = _find_nearest_file(target.parent, "tsconfig.json", project_root)
+        tsc_candidates: list[Path] = []
+        if tsconfig is not None:
+            tsc_candidates.append(tsconfig.parent / "node_modules" / ".bin" / "tsc")
+        if project_root is not None:
+            tsc_candidates.append(project_root.resolve() / "node_modules" / ".bin" / "tsc")
+        tsc_bin: str | None = None
+        for cand in tsc_candidates:
+            if cand.is_file() and os.access(cand, os.X_OK):
+                tsc_bin = str(cand)
+                break
+        if tsc_bin is None:
+            tsc_bin = shutil.which("tsc")
+        if tsc_bin:
             try:
-                proc = subprocess.run(
-                    ["tsc", "--noEmit", "--skipLibCheck", str(target)],
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                )
-                if proc.returncode != 0:
-                    err = (proc.stderr or proc.stdout).strip()[:400]
-                    issues.append(f"TypeScript check error: {err}")
+                if tsconfig is not None:
+                    proc = subprocess.run(
+                        [tsc_bin, "--noEmit", "--skipLibCheck", "--pretty", "false", "-p", str(tsconfig)],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    if proc.returncode != 0:
+                        raw = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+                        matching = [
+                            ln
+                            for ln in raw.splitlines()
+                            if ln.strip() and (target.name in ln or norm_rel in ln.replace("\\", "/"))
+                        ]
+                        if matching:
+                            err = "\n".join(matching).strip()[:400]
+                            issues.append(f"TypeScript check error: {err}")
+                else:
+                    proc = subprocess.run(
+                        [
+                            tsc_bin,
+                            "--noEmit",
+                            "--skipLibCheck",
+                            "--pretty",
+                            "false",
+                            "--allowJs",
+                            "--jsx",
+                            "preserve",
+                            "--moduleResolution",
+                            "bundler",
+                            "--target",
+                            "esnext",
+                            "--module",
+                            "esnext",
+                            str(target),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    if proc.returncode != 0:
+                        raw = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+                        remaining = [ln for ln in raw.splitlines() if ln.strip() and "TS2307" not in ln]
+                        if remaining:
+                            err = "\n".join(remaining).strip()[:400]
+                            issues.append(f"TypeScript check error: {err}")
             except Exception as exc:
                 issues.append(f"tsc check failed: {exc}")
     elif suffix == ".go":
@@ -95,7 +168,31 @@ def _post_edit_check(target: Path, rel_path: str) -> str:
             except Exception as exc:
                 issues.append(f"gofmt check failed: {exc}")
     elif suffix == ".rs":
-        if shutil.which("rustc"):
+        cargo_toml = _find_nearest_file(target.parent, "Cargo.toml", project_root)
+        if cargo_toml is not None:
+            if shutil.which("cargo"):
+                try:
+                    proc = subprocess.run(
+                        ["cargo", "check", "--message-format=short", "--manifest-path", str(cargo_toml)],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    if proc.returncode != 0:
+                        raw = f"{proc.stderr or ''}\n{proc.stdout or ''}"
+                        matching = [
+                            ln
+                            for ln in raw.splitlines()
+                            if ln.strip()
+                            and "error" in ln.lower()
+                            and (target.name in ln or norm_rel in ln.replace("\\", "/"))
+                        ]
+                        if matching:
+                            err = "\n".join(matching).strip()[:400]
+                            issues.append(f"Rust check error: {err}")
+                except Exception as exc:
+                    issues.append(f"cargo check failed: {exc}")
+        elif shutil.which("rustc"):
             try:
                 proc = subprocess.run(
                     ["rustc", "--crate-type", "lib", "--emit=metadata", "-o", os.devnull, str(target)],
@@ -373,7 +470,7 @@ def execute_tool(
                             repl_text += "\n"
                         updated = "".join(orig_lines[:idx]) + repl_text + "".join(orig_lines[idx + n :])
                         target.write_text(updated, encoding="utf-8")
-                        check_msg = _post_edit_check(target, args["path"])
+                        check_msg = _post_edit_check(target, args["path"], project_root)
                         return f"Replaced 1 block in {args['path']} (whitespace-normalized match){check_msg}"
                     if len(matches) > 1:
                         return f"Error: whitespace-normalized search block matched {len(matches)} locations in {args['path']}; include more surrounding context lines."
@@ -382,14 +479,14 @@ def execute_tool(
                 return f"Error: search block matched {count} locations in {args['path']}; include more surrounding context lines."
             updated = original.replace(search, replace, 1)
             target.write_text(updated, encoding="utf-8")
-            check_msg = _post_edit_check(target, args["path"])
+            check_msg = _post_edit_check(target, args["path"], project_root)
             return f"Replaced 1 block in {args['path']} ({len(search)} -> {len(replace)} chars){check_msg}"
 
         if name == "write_file":
             target = _resolve_safe(project_root, args["path"])
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(args["content"], encoding="utf-8")
-            check_msg = _post_edit_check(target, args["path"])
+            check_msg = _post_edit_check(target, args["path"], project_root)
             return f"Wrote {len(args['content'])} bytes to {args['path']}{check_msg}"
 
         if name == "search_code":

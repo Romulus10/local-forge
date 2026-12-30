@@ -139,3 +139,60 @@ async def test_agent_turn_scales_tool_output_and_memory_budget(tmp_path: Path):
     assert captured_memory_max_chars == [4800]
     assert len(captured_tool_contents) == 1
     assert len(captured_tool_contents[0]) == 6000
+
+
+def test_planner_files_map_and_memory_block_scale_with_budget(tmp_path: Path):
+    from app import planner
+
+    main_dir = tmp_path / "main"
+    wt_dir = tmp_path / "wt"
+    main_dir.mkdir()
+    wt_dir.mkdir()
+    for d in (main_dir, wt_dir):
+        for i in range(120):
+            (d / f"mod_{i:03d}.py").write_text(f"def helper_{i}():\n    return {i}\n")
+
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO projects (id, name, path, created_at) VALUES (88, 'planner-proj', ?, '2026-01-01')",
+            (str(main_dir),),
+        )
+
+    # Cached main workspace path scales with ctx_size
+    _, main_small = planner._load_project_files_and_map(88, main_dir, main_dir, ctx_size=8192)
+    _, main_large = planner._load_project_files_and_map(88, main_dir, main_dir, ctx_size=65536)
+    assert len(main_large) > len(main_small)
+
+    # Uncached worktree path also scales with ctx_size
+    _, wt_small = planner._load_project_files_and_map(88, wt_dir, main_dir, ctx_size=8192)
+    _, wt_large = planner._load_project_files_and_map(88, wt_dir, main_dir, ctx_size=65536)
+    assert len(wt_large) > len(wt_small)
+
+    captured_brief: list[int] = []
+    captured_mem: list[int] = []
+
+    def fake_brief(project_id, max_chars=1200):
+        captured_brief.append(max_chars)
+        return "B" * max_chars
+
+    def fake_retrieve(project_id, query, limit_memories=6, limit_skills=0, max_chars=1600):
+        captured_mem.append(max_chars)
+        return {"memories": [{"content": "M" * max_chars}], "skills": []}
+
+    budget = llm.compute_context_budget(65536)
+    with (
+        patch("app.knowledge.get_project_brief", side_effect=fake_brief),
+        patch("app.memory.retrieve_context", side_effect=fake_retrieve),
+    ):
+        block = planner._memory_block(
+            88,
+            "query",
+            brief_max_chars=budget.brief_max_chars,
+            memory_max_chars=budget.memory_max_chars,
+        )
+
+    assert captured_brief == [budget.brief_max_chars]
+    assert captured_mem == [budget.memory_max_chars]
+    assert f"Project Brief:\n{'B' * budget.brief_max_chars}" in block
+    assert f"- {'M' * budget.memory_max_chars}" in block
+

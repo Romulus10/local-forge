@@ -226,14 +226,13 @@ def test_post_edit_check_js_ts_go_rust(tmp_path: Path, monkeypatch) -> None:
     from types import SimpleNamespace
     from app.tools import _post_edit_check
 
-    # Real or mocked JS check: test via mocked shutil.which + subprocess.run for determinism
-    calls: list[list[str]] = []
+    calls: list[tuple[list[str], int | None]] = []
 
     def fake_which(cmd: str) -> str | None:
         return f"/usr/bin/{cmd}" if cmd in {"node", "tsc", "gofmt", "rustc"} else None
 
     def fake_run(cmd: list[str], **kwargs):
-        calls.append(cmd)
+        calls.append((cmd, kwargs.get("timeout")))
         return SimpleNamespace(returncode=1, stderr="syntax error near token", stdout="")
 
     monkeypatch.setattr("app.tools.shutil.which", fake_which)
@@ -247,18 +246,232 @@ def test_post_edit_check_js_ts_go_rust(tmp_path: Path, monkeypatch) -> None:
     ]:
         f = tmp_path / f"sample{ext}"
         f.write_text("bad code", encoding="utf-8")
-        out = _post_edit_check(f, f"sample{ext}")
+        out = _post_edit_check(f, f"sample{ext}", tmp_path)
         assert expected_label in out
         assert "POST-EDIT WARNING" in out
 
-    assert calls[0][0] == "node" and "--check" in calls[0]
-    assert calls[1][0] == "tsc" and "--noEmit" in calls[1]
-    assert calls[2][0] == "gofmt" and "-e" in calls[2]
-    assert calls[3][0] == "rustc" and "--emit=metadata" in calls[3]
+    assert calls[0][0][0] == "node" and "--check" in calls[0][0]
+    assert calls[1][0][0] == "/usr/bin/tsc" and "--noEmit" in calls[1][0] and "--pretty" in calls[1][0]
+    assert calls[2][0][0] == "gofmt" and "-e" in calls[2][0]
+    assert calls[3][0][0] == "rustc" and "--crate-type" in calls[3][0] and "--emit=metadata" in calls[3][0]
 
     # When tool binary is missing, _post_edit_check skips cleanly
     monkeypatch.setattr("app.tools.shutil.which", lambda _cmd: None)
     f_ts = tmp_path / "clean.ts"
     f_ts.write_text("export const x = 1;\n", encoding="utf-8")
-    assert _post_edit_check(f_ts, "clean.ts") == ""
+    assert _post_edit_check(f_ts, "clean.ts", tmp_path) == ""
+
+
+def test_post_edit_check_ts_with_tsconfig_filters_errors_and_prefers_local_tsc(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from types import SimpleNamespace
+    from app.tools import _post_edit_check
+
+    proj = tmp_path / "repo"
+    web = proj / "frontend"
+    src = web / "src"
+    src.mkdir(parents=True)
+    tsconfig = web / "tsconfig.json"
+    tsconfig.write_text("{}", encoding="utf-8")
+    target = src / "App.tsx"
+    target.write_text("export const App = () => <div/>;\n", encoding="utf-8")
+
+    local_tsc = web / "node_modules" / ".bin" / "tsc"
+    local_tsc.parent.mkdir(parents=True)
+    local_tsc.write_text("#!/bin/sh\n", encoding="utf-8")
+    local_tsc.chmod(0o755)
+
+    calls: list[tuple[list[str], int | None]] = []
+    stdout_text = ""
+
+    def fake_run(cmd: list[str], **kwargs):
+        calls.append((cmd, kwargs.get("timeout")))
+        return SimpleNamespace(returncode=2, stdout=stdout_text, stderr="")
+
+    monkeypatch.setattr("app.tools.shutil.which", lambda cmd: f"/usr/bin/{cmd}")
+    monkeypatch.setattr("app.tools.subprocess.run", fake_run)
+
+    # Error only in an unrelated file should be ignored
+    stdout_text = "src/Other.tsx(1,1): error TS2322: Type 'string' is not assignable to type 'number'.\n"
+    assert _post_edit_check(target, "frontend/src/App.tsx", proj) == ""
+    cmd, timeout = calls[-1]
+    assert cmd == [
+        str(local_tsc),
+        "--noEmit",
+        "--skipLibCheck",
+        "--pretty",
+        "false",
+        "-p",
+        str(tsconfig.resolve()),
+    ]
+    assert timeout == 15
+
+    # Error in the edited file should be reported (without unrelated file error)
+    stdout_text = (
+        "src/Other.tsx(1,1): error TS2322: unrelated error\n"
+        "src/App.tsx(3,5): error TS1005: ';' expected.\n"
+    )
+    out = _post_edit_check(target, "frontend/src/App.tsx", proj)
+    assert "TypeScript check error" in out
+    assert "App.tsx" in out
+    assert "unrelated error" not in out
+
+    # Falls back to project_root/node_modules/.bin/tsc if tsconfig.parent has none
+    local_tsc.unlink()
+    root_tsc = proj / "node_modules" / ".bin" / "tsc"
+    root_tsc.parent.mkdir(parents=True)
+    root_tsc.write_text("#!/bin/sh\n", encoding="utf-8")
+    root_tsc.chmod(0o755)
+    stdout_text = "frontend/src/App.tsx(3,5): error TS1005: ';' expected.\n"
+    out = _post_edit_check(target, "frontend/src/App.tsx", proj)
+    assert "TypeScript check error" in out
+    assert calls[-1][0][0] == str(root_tsc.resolve())
+
+    # Respects project_root boundary (ignores tsconfig.json above project_root)
+    outer_tsconfig = tmp_path / "tsconfig.json"
+    outer_tsconfig.write_text("{}", encoding="utf-8")
+    isolated = tmp_path / "isolated"
+    isolated.mkdir()
+    isolated_file = isolated / "lonely.ts"
+    isolated_file.write_text("export const x = 1;\n", encoding="utf-8")
+    stdout_text = ""
+    _post_edit_check(isolated_file, "lonely.ts", isolated)
+    assert "-p" not in calls[-1][0]
+
+
+def test_post_edit_check_standalone_tsx_flags_and_ts2307_filter(tmp_path: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+    from app.tools import _post_edit_check
+
+    target = tmp_path / "Widget.tsx"
+    target.write_text("import Foo from './foo';\nexport const W = () => <Foo />;\n", encoding="utf-8")
+
+    calls: list[tuple[list[str], int | None]] = []
+    stdout_text = ""
+
+    def fake_run(cmd: list[str], **kwargs):
+        calls.append((cmd, kwargs.get("timeout")))
+        return SimpleNamespace(returncode=2, stdout=stdout_text, stderr="")
+
+    monkeypatch.setattr("app.tools.shutil.which", lambda cmd: "/usr/bin/tsc" if cmd == "tsc" else None)
+    monkeypatch.setattr("app.tools.subprocess.run", fake_run)
+
+    # TS2307 missing-module errors alone should be ignored
+    stdout_text = (
+        f"{target}(1,17): error TS2307: Cannot find module './foo' or its corresponding type declarations.\n"
+    )
+    assert _post_edit_check(target, "Widget.tsx", tmp_path) == ""
+    cmd, timeout = calls[-1]
+    assert cmd == [
+        "/usr/bin/tsc",
+        "--noEmit",
+        "--skipLibCheck",
+        "--pretty",
+        "false",
+        "--allowJs",
+        "--jsx",
+        "preserve",
+        "--moduleResolution",
+        "bundler",
+        "--target",
+        "esnext",
+        "--module",
+        "esnext",
+        str(target),
+    ]
+    assert timeout == 10
+
+    # Genuine syntax errors are reported while TS2307 lines are filtered out
+    stdout_text = (
+        f"{target}(1,17): error TS2307: Cannot find module './foo'.\n"
+        f"{target}(2,30): error TS1005: '>' expected.\n"
+    )
+    out = _post_edit_check(target, "Widget.tsx", tmp_path)
+    assert "TypeScript check error" in out
+    assert "TS1005" in out
+    assert "TS2307" not in out
+
+
+def test_post_edit_check_rust_cargo_and_standalone(tmp_path: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+    from app.tools import _post_edit_check
+
+    proj = tmp_path / "rust_proj"
+    src = proj / "src"
+    src.mkdir(parents=True)
+    cargo_toml = proj / "Cargo.toml"
+    cargo_toml.write_text("[package]\nname = \"demo\"\n", encoding="utf-8")
+    target = src / "lib.rs"
+    target.write_text("pub fn ok() {}\n", encoding="utf-8")
+
+    calls: list[tuple[list[str], int | None]] = []
+    stderr_text = ""
+
+    def fake_run(cmd: list[str], **kwargs):
+        calls.append((cmd, kwargs.get("timeout")))
+        return SimpleNamespace(returncode=101, stderr=stderr_text, stdout="")
+
+    monkeypatch.setattr(
+        "app.tools.shutil.which",
+        lambda cmd: f"/usr/bin/{cmd}" if cmd in {"cargo", "rustc"} else None,
+    )
+    monkeypatch.setattr("app.tools.subprocess.run", fake_run)
+
+    # Error only in another file (and warnings in edited file) should be ignored
+    stderr_text = (
+        "src/other.rs:4:1: error[E0425]: cannot find value `x`\n"
+        "src/lib.rs:1:1: warning: unused variable\n"
+    )
+    assert _post_edit_check(target, "src/lib.rs", proj) == ""
+    cmd, timeout = calls[-1]
+    assert cmd == ["cargo", "check", "--message-format=short", "--manifest-path", str(cargo_toml.resolve())]
+    assert timeout == 15
+
+    # Error in the edited file should be reported
+    stderr_text = (
+        "src/other.rs:4:1: error[E0425]: unrelated\n"
+        "src/lib.rs:2:5: error: expected `;`\n"
+    )
+    out = _post_edit_check(target, "src/lib.rs", proj)
+    assert "Rust check error" in out
+    assert "src/lib.rs:2:5: error" in out
+    assert "unrelated" not in out
+
+    # Missing cargo binary when Cargo.toml exists skips cleanly without invoking rustc
+    calls.clear()
+    monkeypatch.setattr("app.tools.shutil.which", lambda cmd: "/usr/bin/rustc" if cmd == "rustc" else None)
+    assert _post_edit_check(target, "src/lib.rs", proj) == ""
+    assert calls == []
+
+    # Standalone .rs without Cargo.toml invokes rustc
+    standalone_dir = tmp_path / "standalone_rs"
+    standalone_dir.mkdir()
+    standalone = standalone_dir / "solo.rs"
+    standalone.write_text("fn bad( {}\n", encoding="utf-8")
+    stderr_text = "error: expected parameter name"
+    out = _post_edit_check(standalone, "solo.rs", standalone_dir)
+    assert "Rust check error" in out
+    assert calls[-1][0][0] == "rustc"
+    assert "--crate-type" in calls[-1][0] and "lib" in calls[-1][0]
+    assert "--emit=metadata" in calls[-1][0]
+    assert calls[-1][1] == 10
+
+
+def test_execute_tool_passes_project_root_to_post_edit_check(tmp_path: Path, monkeypatch) -> None:
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    seen: list[Path | None] = []
+
+    def fake_check(target: Path, rel_path: str, project_root: Path | None = None) -> str:
+        seen.append(project_root)
+        return ""
+
+    monkeypatch.setattr("app.tools._post_edit_check", fake_check)
+
+    execute_tool(proj, "write_file", {"path": "a.py", "content": "x = 1\n"})
+    execute_tool(proj, "replace_in_file", {"path": "a.py", "search": "x = 1", "replace": "x = 2"})
+    execute_tool(proj, "replace_in_file", {"path": "a.py", "search": " x = 2 ", "replace": "x = 3"})
+    assert seen == [proj, proj, proj]
+
 

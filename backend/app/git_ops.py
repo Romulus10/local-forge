@@ -34,7 +34,7 @@ def _run_async_coro(coro: Any) -> Any:
 
 async def _generate_branch_slug_llm(title: str, description: str = "") -> str | None:
     """Ask the configured LLM for a concise 2-4 word kebab-case branch slug."""
-    from .llm import chat_completion, is_llm_ready
+    from .llm import chat_completion, extract_message_content, is_llm_ready
 
     if not is_llm_ready():
         return None
@@ -54,12 +54,18 @@ async def _generate_branch_slug_llm(title: str, description: str = "") -> str | 
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.1,
                 max_tokens=32,
-                wait_timeout=2.0,
+                wait_timeout=0.0,
             ),
-            timeout=2.0,
+            timeout=10.0,
         )
-        raw = (resp.get("content") or "").strip().splitlines()[0].strip("`\"' ")
-        slug = _slugify(raw)[:30].strip("-")
+        raw = extract_message_content(resp).strip()
+        raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.S).strip()
+        if not raw:
+            return None
+        first_line = next((line.strip("`\"' ") for line in raw.splitlines() if line.strip()), "")
+        if not first_line:
+            return None
+        slug = _slugify(first_line)[:30].strip("-")
         return slug or None
     except Exception as exc:
         logger.debug("LLM branch slug generation failed, using fallback: %s", exc)
@@ -83,7 +89,10 @@ def _resolve_branch_name(root: dict[str, Any], repo_root: Path, env: dict[str, s
 
 async def _generate_commit_message_llm(title: str, diff_summary: str) -> str | None:
     """Ask the configured LLM for a Conventional Commit message (type(scope): subject + short body)."""
-    from .llm import chat_completion
+    from .llm import chat_completion, extract_message_content, is_llm_ready
+
+    if not is_llm_ready():
+        return None
 
     prompt = (
         "Write a git commit message in Conventional Commits format based on the task title and staged diff.\n"
@@ -96,13 +105,17 @@ async def _generate_commit_message_llm(title: str, diff_summary: str) -> str | N
     )
 
     try:
-        resp = await chat_completion(
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.2,
-            max_tokens=256,
-            wait_timeout=20.0,
+        resp = await asyncio.wait_for(
+            chat_completion(
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.2,
+                max_tokens=256,
+                wait_timeout=0.0,
+            ),
+            timeout=15.0,
         )
-        raw = (resp.get("content") or "").strip()
+        raw = extract_message_content(resp).strip()
+        raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.S).strip()
         if raw.startswith("```"):
             lines = raw.splitlines()
             if len(lines) >= 2 and lines[-1].strip().startswith("```"):

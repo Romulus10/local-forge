@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from app.git_ops import DirtyWorktreeError, _run_git, auto_commit_subtask, ensure_parent_branch, ensure_repo_initialized
 from app.main import app
+from conftest import ORIG_GENERATE_BRANCH_SLUG_LLM, ORIG_GENERATE_COMMIT_MESSAGE_LLM
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -208,3 +209,62 @@ def test_scope_worktree_to_project_raises_when_missing(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="not found in worktree"):
         _scope_worktree_to_project(wt, sub)
+
+
+@pytest.mark.asyncio
+async def test_llm_branch_slug_and_commit_message_extraction(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured_kwargs: list[dict] = []
+
+    async def fake_slug_chat(messages, **kwargs):
+        captured_kwargs.append(kwargs)
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": "<think>picking a concise slug</think>\n`auth-token-refresh`\nextra text"
+                    }
+                }
+            ]
+        }
+
+    monkeypatch.setattr("app.llm.chat_completion", fake_slug_chat)
+    slug = await ORIG_GENERATE_BRANCH_SLUG_LLM("Fix auth token refresh", "Renew tokens cleanly")
+    assert slug == "auth-token-refresh"
+    assert captured_kwargs[-1]["wait_timeout"] == 0.0
+
+    # Thinking-only response returns None rather than falling back to "task"
+    async def fake_empty_slug_chat(messages, **kwargs):
+        return {"choices": [{"message": {"content": "<think>still thinking</think>"}}]}
+
+    monkeypatch.setattr("app.llm.chat_completion", fake_empty_slug_chat)
+    assert await ORIG_GENERATE_BRANCH_SLUG_LLM("Empty slug case") is None
+
+    async def fake_commit_chat(messages, **kwargs):
+        captured_kwargs.append(kwargs)
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": (
+                            "<think>summarizing staged diff</think>\n"
+                            "```\n"
+                            "fix(auth): refresh expired bearer tokens\n\n"
+                            "Retry token renewal once before failing the request.\n"
+                            "```"
+                        )
+                    }
+                }
+            ]
+        }
+
+    monkeypatch.setattr("app.llm.chat_completion", fake_commit_chat)
+    commit_msg = await ORIG_GENERATE_COMMIT_MESSAGE_LLM(
+        "Fix auth token refresh",
+        "diff --git a/auth.py b/auth.py",
+    )
+    assert commit_msg == (
+        "fix(auth): refresh expired bearer tokens\n\n"
+        "Retry token renewal once before failing the request."
+    )
+    assert captured_kwargs[-1]["wait_timeout"] == 0.0
+

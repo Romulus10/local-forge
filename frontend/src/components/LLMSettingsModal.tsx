@@ -47,6 +47,7 @@ export const LLMSettingsModal: React.FC<Props> = ({ open, onClose }) => {
   const [apiKey, setApiKey] = useState("");
   const [defaultModel, setDefaultModel] = useState("");
   const [ctxSize, setCtxSize] = useState("16384");
+  const [maxConcurrency, setMaxConcurrency] = useState("");
   const [isDefault, setIsDefault] = useState(false);
   const [savingProvider, setSavingProvider] = useState(false);
   const [showForm, setShowForm] = useState(false);
@@ -147,6 +148,7 @@ export const LLMSettingsModal: React.FC<Props> = ({ open, onClose }) => {
     setApiKey("");
     setDefaultModel("");
     setCtxSize("16384");
+    setMaxConcurrency("");
     setIsDefault(false);
     setShowForm(false);
   };
@@ -158,6 +160,7 @@ export const LLMSettingsModal: React.FC<Props> = ({ open, onClose }) => {
     setApiKey("");
     setDefaultModel(p.default_model);
     setCtxSize(String(p.ctx_size));
+    setMaxConcurrency(String(p.max_concurrency ?? 1));
     setIsDefault(p.is_default);
     setShowForm(true);
   };
@@ -168,6 +171,7 @@ export const LLMSettingsModal: React.FC<Props> = ({ open, onClose }) => {
     setError(null);
     try {
       const parsedCtx = Math.max(1024, parseInt(ctxSize, 10) || 16384);
+      const parsedConcurrency = maxConcurrency.trim() ? Math.max(1, parseInt(maxConcurrency, 10) || 1) : undefined;
       if (editingId !== null) {
         await updateLLMProvider(editingId, {
           name,
@@ -175,6 +179,7 @@ export const LLMSettingsModal: React.FC<Props> = ({ open, onClose }) => {
           ...(apiKey !== "" ? { api_key: apiKey } : {}),
           default_model: defaultModel,
           ctx_size: parsedCtx,
+          ...(parsedConcurrency !== undefined ? { max_concurrency: parsedConcurrency } : {}),
           is_default: isDefault,
         });
       } else {
@@ -184,6 +189,7 @@ export const LLMSettingsModal: React.FC<Props> = ({ open, onClose }) => {
           api_key: apiKey,
           default_model: defaultModel,
           ctx_size: parsedCtx,
+          ...(parsedConcurrency !== undefined ? { max_concurrency: parsedConcurrency } : {}),
           is_default: isDefault,
         });
       }
@@ -326,7 +332,7 @@ export const LLMSettingsModal: React.FC<Props> = ({ open, onClose }) => {
                       </div>
                       <div className="llm-provider-meta">
                         <div>{p.base_url}</div>
-                        <div>Model: {p.default_model || "(none)"} · Context: {p.ctx_size}</div>
+                        <div>Model: {p.default_model || "(none)"} · Context: {p.ctx_size} · Concurrency: {p.max_concurrency ?? 1}</div>
                       </div>
                       {testResults[p.id] && (
                         <div className={`llm-test-msg ${testResults[p.id].ok ? "ok" : "err"}`}>
@@ -418,6 +424,16 @@ export const LLMSettingsModal: React.FC<Props> = ({ open, onClose }) => {
                         placeholder="Context Size (e.g. 16384)"
                         value={ctxSize}
                         onChange={(e) => setCtxSize(e.target.value)}
+                      />
+                    </label>
+                    <label className="llm-field">
+                      <span className="llm-field-label">Max Concurrency</span>
+                      <input
+                        type="number"
+                        min={1}
+                        placeholder="Auto (1 local / 4 remote)"
+                        value={maxConcurrency}
+                        onChange={(e) => setMaxConcurrency(e.target.value)}
                       />
                     </label>
                     <label className="llm-checkbox-field">

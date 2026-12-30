@@ -199,7 +199,7 @@ export interface WorkQueue {
     retry_in_seconds?: number;
     last_error?: string | null;
   })[];
-  llm: { queued: number; in_flight: boolean; state?: LLMState; connected?: boolean };
+  llm: { queued: number; in_flight: boolean; in_flight_count?: number; state?: LLMState; connected?: boolean };
 }
 
 export interface LLMProvider {
@@ -210,6 +210,7 @@ export interface LLMProvider {
   has_api_key: boolean;
   default_model: string;
   ctx_size: number;
+  max_concurrency?: number;
   is_default: boolean;
   created_at: string;
   updated_at: string;

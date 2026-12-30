@@ -837,4 +837,49 @@ async def test_per_provider_concurrency_and_project_mutating_serialization(
     assert triage_c2 not in picked_ids
 
 
+@pytest.mark.asyncio
+async def test_provider_max_concurrency_two_with_project_mutating_serialization() -> None:
+    worker.reset_retry_state()
+    now = utc_now()
+    with get_conn() as conn:
+        conn.execute("DELETE FROM llm_routes")
+        conn.execute("DELETE FROM llm_providers")
+        p1 = conn.execute(
+            """
+            INSERT INTO llm_providers
+            (name, base_url, api_key, default_model, ctx_size, max_concurrency, is_default, created_at, updated_at)
+            VALUES ('CloudFast', 'https://api.example.com/v1', 'sk-test', 'm1', 32768, 2, 1, ?, ?)
+            """,
+            (now, now),
+        ).lastrowid
+        proj2 = conn.execute(
+            "INSERT INTO projects (name, path, created_at) VALUES ('proj2', '/tmp/proj2', ?)",
+            (now,),
+        ).lastrowid
 
+        # Two mutating cards on project 1: only the higher-priority one may be dispatched
+        mut_p1_a = conn.execute(
+            "INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at) VALUES (1, 'Mut P1 A', '', 'ready', 3, ?, ?)",
+            (now, now),
+        ).lastrowid
+        mut_p1_b = conn.execute(
+            "INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at) VALUES (1, 'Mut P1 B', '', 'ready', 2, ?, ?)",
+            (now, now),
+        ).lastrowid
+        # One mutating card on project 2: CAN run concurrently on the same provider (max_concurrency=2)
+        mut_p2 = conn.execute(
+            "INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at) VALUES (?, 'Mut P2', '', 'ready', 1, ?, ?)",
+            (proj2, now, now),
+        ).lastrowid
+        # Extra triage card: must wait because provider already reached max_concurrency=2
+        triage_p1 = conn.execute(
+            "INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at) VALUES (1, 'Triage Overflow', '', 'triage', 0, ?, ?)",
+            (now, now),
+        ).lastrowid
+
+    jobs = worker._next_eligible_jobs_sync()
+    assert len(jobs) == 2
+    assert {j["card"]["id"] for j in jobs} == {mut_p1_a, mut_p2}
+    assert all(j["provider_key"] == p1 for j in jobs)
+    assert mut_p1_b not in {j["card"]["id"] for j in jobs}
+    assert triage_p1 not in {j["card"]["id"] for j in jobs}
