@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -51,6 +52,62 @@ def _post_edit_check(target: Path, rel_path: str) -> str:
             json.loads(target.read_text(encoding="utf-8", errors="replace"))
         except Exception as exc:
             issues.append(f"JSON syntax error: {exc}")
+    elif suffix in {".js", ".mjs", ".cjs"}:
+        if shutil.which("node"):
+            try:
+                proc = subprocess.run(
+                    ["node", "--check", str(target)],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                if proc.returncode != 0:
+                    err = (proc.stderr or proc.stdout).strip()[:400]
+                    issues.append(f"JavaScript syntax error: {err}")
+            except Exception as exc:
+                issues.append(f"node --check failed: {exc}")
+    elif suffix in {".ts", ".tsx", ".mts", ".cts"}:
+        if shutil.which("tsc"):
+            try:
+                proc = subprocess.run(
+                    ["tsc", "--noEmit", "--skipLibCheck", str(target)],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                if proc.returncode != 0:
+                    err = (proc.stderr or proc.stdout).strip()[:400]
+                    issues.append(f"TypeScript check error: {err}")
+            except Exception as exc:
+                issues.append(f"tsc check failed: {exc}")
+    elif suffix == ".go":
+        if shutil.which("gofmt"):
+            try:
+                proc = subprocess.run(
+                    ["gofmt", "-e", str(target)],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                if proc.returncode != 0:
+                    err = (proc.stderr or proc.stdout).strip()[:400]
+                    issues.append(f"Go syntax error: {err}")
+            except Exception as exc:
+                issues.append(f"gofmt check failed: {exc}")
+    elif suffix == ".rs":
+        if shutil.which("rustc"):
+            try:
+                proc = subprocess.run(
+                    ["rustc", "--crate-type", "lib", "--emit=metadata", "-o", os.devnull, str(target)],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                if proc.returncode != 0:
+                    err = (proc.stderr or proc.stdout).strip()[:400]
+                    issues.append(f"Rust check error: {err}")
+            except Exception as exc:
+                issues.append(f"rustc check failed: {exc}")
 
     try:
         content = target.read_text(encoding="utf-8", errors="replace")

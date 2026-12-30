@@ -1126,6 +1126,7 @@ def _mask_api_key(raw: str) -> str:
 
 def _serialize_provider(row: Any) -> dict[str, Any]:
     raw_key = row["api_key"] or ""
+    keys = row.keys() if hasattr(row, "keys") else ()
     return {
         "id": row["id"],
         "name": row["name"],
@@ -1134,6 +1135,7 @@ def _serialize_provider(row: Any) -> dict[str, Any]:
         "has_api_key": bool(raw_key.strip()),
         "default_model": row["default_model"],
         "ctx_size": row["ctx_size"],
+        "max_concurrency": int(row["max_concurrency"] or 1) if "max_concurrency" in keys else 1,
         "is_default": bool(row["is_default"]),
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
@@ -1146,6 +1148,7 @@ class LLMProviderCreate(BaseModel):
     api_key: str = ""
     default_model: str = ""
     ctx_size: int = 16384
+    max_concurrency: int | None = None
     is_default: bool = False
 
 
@@ -1155,6 +1158,7 @@ class LLMProviderUpdate(BaseModel):
     api_key: str | None = None
     default_model: str | None = None
     ctx_size: int | None = None
+    max_concurrency: int | None = None
     is_default: bool | None = None
 
 
@@ -1184,10 +1188,17 @@ def list_llm_providers() -> list[dict[str, Any]]:
 
 @app.post("/api/llm/providers")
 def create_llm_provider(body: LLMProviderCreate) -> dict[str, Any]:
+    from .llm import default_max_concurrency_for_url
+
     name = body.name.strip()
     base_url = body.base_url.strip().rstrip("/")
     if not name or not base_url:
         raise HTTPException(status_code=400, detail="Provider name and base_url are required.")
+    max_concurrency = (
+        max(1, body.max_concurrency)
+        if body.max_concurrency is not None
+        else default_max_concurrency_for_url(base_url)
+    )
     now = utc_now()
     with get_conn() as conn:
         if body.is_default:
@@ -1195,8 +1206,8 @@ def create_llm_provider(body: LLMProviderCreate) -> dict[str, Any]:
         try:
             cur = conn.execute(
                 """
-                INSERT INTO llm_providers (name, base_url, api_key, default_model, ctx_size, is_default, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO llm_providers (name, base_url, api_key, default_model, ctx_size, max_concurrency, is_default, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     name,
@@ -1204,6 +1215,7 @@ def create_llm_provider(body: LLMProviderCreate) -> dict[str, Any]:
                     body.api_key.strip(),
                     body.default_model.strip(),
                     max(1024, body.ctx_size),
+                    max_concurrency,
                     1 if body.is_default else 0,
                     now,
                     now,
@@ -1226,16 +1238,21 @@ def update_llm_provider(provider_id: int, body: LLMProviderUpdate) -> dict[str, 
         api_key = body.api_key.strip() if body.api_key is not None else row["api_key"]
         default_model = body.default_model.strip() if body.default_model is not None else row["default_model"]
         ctx_size = max(1024, body.ctx_size) if body.ctx_size is not None else row["ctx_size"]
+        max_concurrency = (
+            max(1, body.max_concurrency)
+            if body.max_concurrency is not None
+            else int(row["max_concurrency"] or 1)
+        )
         is_default = (1 if body.is_default else 0) if body.is_default is not None else row["is_default"]
         if body.is_default:
             conn.execute("UPDATE llm_providers SET is_default = 0 WHERE id != ?", (provider_id,))
         conn.execute(
             """
             UPDATE llm_providers
-            SET name = ?, base_url = ?, api_key = ?, default_model = ?, ctx_size = ?, is_default = ?, updated_at = ?
+            SET name = ?, base_url = ?, api_key = ?, default_model = ?, ctx_size = ?, max_concurrency = ?, is_default = ?, updated_at = ?
             WHERE id = ?
             """,
-            (name, base_url, api_key, default_model, ctx_size, is_default, utc_now(), provider_id),
+            (name, base_url, api_key, default_model, ctx_size, max_concurrency, is_default, utc_now(), provider_id),
         )
         updated = conn.execute("SELECT * FROM llm_providers WHERE id = ?", (provider_id,)).fetchone()
     return _serialize_provider(updated)

@@ -7,9 +7,30 @@ from app.memory import record_skill_outcome, reflect_and_learn, retrieve_context
 
 
 @pytest.mark.asyncio
-async def test_reflect_skips_when_no_tools_used() -> None:
-    res = await reflect_and_learn(1, None, "Simple chat", "User: hi\nAssistant: hello")
+async def test_reflect_skips_empty_and_runs_without_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    res = await reflect_and_learn(1, None, "Empty", "   ")
     assert res is None
+
+    async def fake_chat(*args, **kwargs):
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "content": json.dumps(
+                            {
+                                "memory": "Clarified deployment target in chat.",
+                                "tags": "deploy",
+                                "skill": None,
+                            }
+                        )
+                    }
+                }
+            ]
+        }
+
+    monkeypatch.setattr("app.memory.chat_completion", fake_chat)
+    saved = await reflect_and_learn(1, None, "Simple chat", "User: hi\nAssistant: hello")
+    assert saved == {"memory": "Clarified deployment target in chat."}
 
 
 @pytest.mark.asyncio
@@ -134,4 +155,27 @@ def test_concurrent_writes_with_get_conn() -> None:
     with get_conn() as conn:
         count = conn.execute("SELECT COUNT(*) FROM memories WHERE tags = 'stress'").fetchone()[0]
     assert count == num_threads * writes_per_thread
+
+
+def test_retrieve_context_prefers_recent_memories() -> None:
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone.utc)
+    old_ts = (now - timedelta(days=30)).isoformat()
+    new_ts = now.isoformat()
+
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO memories (project_id, content, tags, created_at) VALUES (1, ?, 'perf', ?)",
+            ("Older redis caching note", old_ts),
+        )
+        conn.execute(
+            "INSERT INTO memories (project_id, content, tags, created_at) VALUES (1, ?, 'perf', ?)",
+            ("Newer redis caching note", new_ts),
+        )
+
+    ctx = retrieve_context(1, "redis caching", limit_memories=2)
+    contents = [m["content"] for m in ctx["memories"]]
+    assert contents == ["Newer redis caching note", "Older redis caching note"]
+    assert ctx["memories"][0]["score"] > ctx["memories"][1]["score"]
 

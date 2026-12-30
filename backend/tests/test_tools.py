@@ -220,3 +220,45 @@ def test_resolve_safe_strips_redundant_project_prefix(tmp_path: Path) -> None:
     )
     assert "Wrote" in write_res
     assert (project_root / "ClientApp" / "scss" / "new.scss").read_text(encoding="utf-8") == "a {}"
+
+
+def test_post_edit_check_js_ts_go_rust(tmp_path: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+    from app.tools import _post_edit_check
+
+    # Real or mocked JS check: test via mocked shutil.which + subprocess.run for determinism
+    calls: list[list[str]] = []
+
+    def fake_which(cmd: str) -> str | None:
+        return f"/usr/bin/{cmd}" if cmd in {"node", "tsc", "gofmt", "rustc"} else None
+
+    def fake_run(cmd: list[str], **kwargs):
+        calls.append(cmd)
+        return SimpleNamespace(returncode=1, stderr="syntax error near token", stdout="")
+
+    monkeypatch.setattr("app.tools.shutil.which", fake_which)
+    monkeypatch.setattr("app.tools.subprocess.run", fake_run)
+
+    for ext, expected_label in [
+        (".js", "JavaScript syntax error"),
+        (".ts", "TypeScript check error"),
+        (".go", "Go syntax error"),
+        (".rs", "Rust check error"),
+    ]:
+        f = tmp_path / f"sample{ext}"
+        f.write_text("bad code", encoding="utf-8")
+        out = _post_edit_check(f, f"sample{ext}")
+        assert expected_label in out
+        assert "POST-EDIT WARNING" in out
+
+    assert calls[0][0] == "node" and "--check" in calls[0]
+    assert calls[1][0] == "tsc" and "--noEmit" in calls[1]
+    assert calls[2][0] == "gofmt" and "-e" in calls[2]
+    assert calls[3][0] == "rustc" and "--emit=metadata" in calls[3]
+
+    # When tool binary is missing, _post_edit_check skips cleanly
+    monkeypatch.setattr("app.tools.shutil.which", lambda _cmd: None)
+    f_ts = tmp_path / "clean.ts"
+    f_ts.write_text("export const x = 1;\n", encoding="utf-8")
+    assert _post_edit_check(f_ts, "clean.ts") == ""
+

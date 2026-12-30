@@ -14,6 +14,7 @@ def test_default_provider_seeded_and_crud(monkeypatch) -> None:
         providers = res.json()
         assert len(providers) >= 1
         assert providers[0]["is_default"] is True
+        assert providers[0]["max_concurrency"] == 1
 
         # 2. Create a new provider with literal key
         res = client.post(
@@ -32,8 +33,9 @@ def test_default_provider_seeded_and_crud(monkeypatch) -> None:
         assert or_prov["base_url"] == "https://openrouter.ai/api/v1"
         assert or_prov["api_key_masked"] == "••••7890"
         assert or_prov["has_api_key"] is True
+        assert or_prov["max_concurrency"] == 4
 
-        # 3. Create a provider with $ENV_VAR key
+        # 3. Create a provider with $ENV_VAR key and explicit max_concurrency
         res = client.post(
             "/api/llm/providers",
             json={
@@ -41,11 +43,21 @@ def test_default_provider_seeded_and_crud(monkeypatch) -> None:
                 "base_url": "https://api.example.com/v1",
                 "api_key": "$TEST_PROVIDER_KEY",
                 "default_model": "gpt-4o",
+                "max_concurrency": 6,
             },
         )
         assert res.status_code == 200
         env_prov = res.json()
         assert env_prov["api_key_masked"] == "$TEST_PROVIDER_KEY"
+        assert env_prov["max_concurrency"] == 6
+
+        # Update max_concurrency via PATCH
+        patch_res = client.patch(
+            f"/api/llm/providers/{env_prov['id']}",
+            json={"max_concurrency": 2},
+        )
+        assert patch_res.status_code == 200
+        assert patch_res.json()["max_concurrency"] == 2
 
         # 4. Route triage to OpenRouter and verify resolve_llm_target
         res = client.put(

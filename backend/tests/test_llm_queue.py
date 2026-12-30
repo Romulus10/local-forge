@@ -8,8 +8,7 @@ from app import llm
 async def test_priority_queue_orders_high_before_low(monkeypatch: pytest.MonkeyPatch) -> None:
     order: list[str] = []
     monkeypatch.setattr(llm, "_COOLDOWN_SEC", 0.0)
-    monkeypatch.setattr(llm, "_queue", None)
-    monkeypatch.setattr(llm, "_worker_task", None)
+    llm.reset_llm_state("ready")
 
     class FakeResp:
         def __init__(self, label: str) -> None:
@@ -440,4 +439,115 @@ async def test_stream_chat_caller_task_cancel_mid_stream() -> None:
     with pytest.raises(asyncio.CancelledError):
         await task
     assert ctx_exited is True
+
+
+@pytest.mark.asyncio
+async def test_distinct_providers_run_in_parallel(monkeypatch: pytest.MonkeyPatch) -> None:
+    llm.reset_llm_state("ready")
+    local_started = asyncio.Event()
+    remote_started = asyncio.Event()
+    release_both = asyncio.Event()
+
+    async def fake_stream_chat(client, payload, on_token=None, *, base_url="", api_key=""):
+        if "local" in base_url:
+            local_started.set()
+        else:
+            remote_started.set()
+        await release_both.wait()
+        return {"choices": [{"message": {"role": "assistant", "content": base_url}}]}
+
+    monkeypatch.setattr(llm, "_stream_chat", fake_stream_chat)
+
+    local_target = llm.ResolvedLLMTarget(
+        base_url="http://localhost:8080/v1",
+        api_key="",
+        model="local-model",
+        ctx_size=16384,
+        is_local_default=True,
+        provider_id=1,
+        provider_name="local",
+        max_concurrency=1,
+    )
+    remote_target = llm.ResolvedLLMTarget(
+        base_url="https://api.remote.example/v1",
+        api_key="sk-test",
+        model="remote-model",
+        ctx_size=128000,
+        is_local_default=False,
+        provider_id=2,
+        provider_name="remote",
+        max_concurrency=4,
+    )
+
+    t1 = asyncio.create_task(
+        llm._dispatch_chat_completion(
+            local_target, [{"role": "user", "content": "hi"}], 0.2, 100, None, llm.Priority.NORMAL, None, None
+        )
+    )
+    t2 = asyncio.create_task(
+        llm._dispatch_chat_completion(
+            remote_target, [{"role": "user", "content": "hi"}], 0.2, 100, None, llm.Priority.NORMAL, None, None
+        )
+    )
+
+    await asyncio.wait_for(asyncio.gather(local_started.wait(), remote_started.wait()), timeout=2.0)
+    release_both.set()
+    r1, r2 = await asyncio.gather(t1, t2)
+    assert r1["choices"][0]["message"]["content"] == "http://localhost:8080/v1"
+    assert r2["choices"][0]["message"]["content"] == "https://api.remote.example/v1"
+
+
+@pytest.mark.asyncio
+async def test_provider_max_concurrency_respected(monkeypatch: pytest.MonkeyPatch) -> None:
+    llm.reset_llm_state("ready")
+    active = 0
+    max_seen = 0
+    three_active = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fake_stream_chat(client, payload, on_token=None, *, base_url="", api_key=""):
+        nonlocal active, max_seen
+        active += 1
+        max_seen = max(max_seen, active)
+        if active == 3:
+            three_active.set()
+        await release.wait()
+        active -= 1
+        return {"choices": [{"message": {"role": "assistant", "content": "ok"}}]}
+
+    monkeypatch.setattr(llm, "_stream_chat", fake_stream_chat)
+
+    remote_target = llm.ResolvedLLMTarget(
+        base_url="https://api.remote.example/v1",
+        api_key="sk-test",
+        model="remote-model",
+        ctx_size=128000,
+        is_local_default=False,
+        provider_id=10,
+        provider_name="remote-3",
+        max_concurrency=3,
+    )
+
+    tasks = [
+        asyncio.create_task(
+            llm._dispatch_chat_completion(
+                remote_target, [{"role": "user", "content": f"msg-{i}"}], 0.2, 100, None, llm.Priority.NORMAL, None, None
+            )
+        )
+        for i in range(5)
+    ]
+
+    await asyncio.wait_for(three_active.wait(), timeout=2.0)
+    await asyncio.sleep(0.05)
+    assert max_seen == 3
+    stats = llm.get_queue_stats()
+    assert stats["in_flight"] is True
+    assert stats["in_flight_count"] == 3
+    assert stats["queued"] == 2
+
+    release.set()
+    await asyncio.gather(*tasks)
+    assert max_seen == 3
+    assert llm.get_queue_stats()["in_flight"] is False
+
 

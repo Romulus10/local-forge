@@ -35,6 +35,54 @@ class ResolvedLLMTarget:
     is_local_default: bool = True
     provider_id: int | None = None
     provider_name: str | None = None
+    ctx_explicit: bool = True
+    max_concurrency: int = 1
+
+
+def is_local_url(base_url: str) -> bool:
+    """Return True if base_url points to a local inference endpoint."""
+    from urllib.parse import urlparse
+
+    normalized = (base_url or "").strip().rstrip("/")
+    if not normalized:
+        return True
+    if normalized == settings.llm_base_url.rstrip("/"):
+        return True
+    parsed = urlparse(normalized if "://" in normalized else f"http://{normalized}")
+    host = (parsed.hostname or "").lower()
+    return host in {"localhost", "127.0.0.1", "0.0.0.0", "::1", "host.docker.internal"}
+
+
+def default_max_concurrency_for_url(base_url: str) -> int:
+    """Default max_concurrency: 1 for local endpoints, 4 for remote/cloud."""
+    return 1 if is_local_url(base_url) else 4
+
+
+@dataclass(frozen=True)
+class ContextBudget:
+    ctx_size: int
+    tool_output_chars: int
+    history_limit: int
+    repomap_max_chars: int
+    memory_max_chars: int
+    brief_max_chars: int
+
+
+def compute_context_budget(ctx_size: int | None = None) -> ContextBudget:
+    """Scale context budgets proportionally to ctx_size (16384 baseline)."""
+    effective_ctx = max(2048, ctx_size or settings.llm_ctx_size)
+    scale = effective_ctx / 16384.0
+    return ContextBudget(
+        ctx_size=effective_ctx,
+        tool_output_chars=max(1800, min(32000, int(3600 * scale))),
+        history_limit=max(6, min(60, int(12 * scale))),
+        repomap_max_chars=max(2500, min(24000, int(5500 * scale))),
+        memory_max_chars=max(1200, min(16000, int(2400 * scale))),
+        brief_max_chars=max(800, min(8000, int(1600 * scale))),
+    )
+
+
+_probed_ctx_cache: dict[tuple[str, str], int] = {}
 
 
 def _resolve_api_key(raw_key: str) -> str:
@@ -74,19 +122,25 @@ def resolve_llm_target(route_key: str | None = None) -> ResolvedLLMTarget:
             override_id = _override_provider_id.get()
             if override_id is not None:
                 prov = conn.execute(
-                    "SELECT id, name, base_url, api_key, default_model, ctx_size FROM llm_providers WHERE id = ?",
+                    "SELECT id, name, base_url, api_key, default_model, ctx_size, max_concurrency FROM llm_providers WHERE id = ?",
                     (override_id,),
                 ).fetchone()
                 if prov:
                     base_url = prov["base_url"].rstrip("/")
+                    model = prov["default_model"] or settings.llm_model
+                    raw_ctx = prov["ctx_size"]
+                    ctx_val = raw_ctx or _probed_ctx_cache.get((base_url, model)) or settings.llm_ctx_size
+                    max_conc = int(prov["max_concurrency"] or 0) or default_max_concurrency_for_url(base_url)
                     return ResolvedLLMTarget(
                         base_url=base_url,
                         api_key=_resolve_api_key(prov["api_key"]),
-                        model=prov["default_model"] or settings.llm_model,
-                        ctx_size=prov["ctx_size"] or settings.llm_ctx_size,
+                        model=model,
+                        ctx_size=ctx_val,
                         is_local_default=(base_url == settings.llm_base_url.rstrip("/")),
                         provider_id=prov["id"],
                         provider_name=prov["name"],
+                        ctx_explicit=bool(raw_ctx),
+                        max_concurrency=max(1, max_conc),
                     )
 
             keys_to_try = [k for k in (route_key, "default") if k]
@@ -95,6 +149,7 @@ def resolve_llm_target(route_key: str | None = None) -> ResolvedLLMTarget:
                     """
                     SELECT p.id AS provider_id, p.name AS provider_name,
                            p.base_url, p.api_key, p.ctx_size AS provider_ctx,
+                           p.max_concurrency AS provider_max_concurrency,
                            r.model_name, r.ctx_size AS route_ctx
                     FROM llm_routes r
                     JOIN llm_providers p ON p.id = r.provider_id
@@ -104,41 +159,56 @@ def resolve_llm_target(route_key: str | None = None) -> ResolvedLLMTarget:
                 ).fetchone()
                 if row:
                     base_url = row["base_url"].rstrip("/")
+                    model = row["model_name"]
+                    raw_ctx = row["route_ctx"] or row["provider_ctx"]
+                    ctx_val = raw_ctx or _probed_ctx_cache.get((base_url, model)) or settings.llm_ctx_size
+                    max_conc = int(row["provider_max_concurrency"] or 0) or default_max_concurrency_for_url(base_url)
                     return ResolvedLLMTarget(
                         base_url=base_url,
                         api_key=_resolve_api_key(row["api_key"]),
-                        model=row["model_name"],
-                        ctx_size=row["route_ctx"] or row["provider_ctx"] or settings.llm_ctx_size,
+                        model=model,
+                        ctx_size=ctx_val,
                         is_local_default=(base_url == settings.llm_base_url.rstrip("/")),
                         provider_id=row["provider_id"],
                         provider_name=row["provider_name"],
+                        ctx_explicit=bool(raw_ctx),
+                        max_concurrency=max(1, max_conc),
                     )
 
             prov = conn.execute(
-                "SELECT id, name, base_url, api_key, default_model, ctx_size FROM llm_providers ORDER BY is_default DESC, id ASC LIMIT 1"
+                "SELECT id, name, base_url, api_key, default_model, ctx_size, max_concurrency FROM llm_providers ORDER BY is_default DESC, id ASC LIMIT 1"
             ).fetchone()
             if prov:
                 base_url = prov["base_url"].rstrip("/")
+                model = prov["default_model"] or settings.llm_model
+                raw_ctx = prov["ctx_size"]
+                ctx_val = raw_ctx or _probed_ctx_cache.get((base_url, model)) or settings.llm_ctx_size
+                max_conc = int(prov["max_concurrency"] or 0) or default_max_concurrency_for_url(base_url)
                 return ResolvedLLMTarget(
                     base_url=base_url,
                     api_key=_resolve_api_key(prov["api_key"]),
-                    model=prov["default_model"] or settings.llm_model,
-                    ctx_size=prov["ctx_size"] or settings.llm_ctx_size,
+                    model=model,
+                    ctx_size=ctx_val,
                     is_local_default=(base_url == settings.llm_base_url.rstrip("/")),
                     provider_id=prov["id"],
                     provider_name=prov["name"],
+                    ctx_explicit=bool(raw_ctx),
+                    max_concurrency=max(1, max_conc),
                 )
     except Exception:
         pass
 
+    base_url = settings.llm_base_url.rstrip("/")
+    model = settings.llm_model
     return ResolvedLLMTarget(
-        base_url=settings.llm_base_url.rstrip("/"),
+        base_url=base_url,
         api_key="",
-        model=settings.llm_model,
-        ctx_size=settings.llm_ctx_size,
+        model=model,
+        ctx_size=_probed_ctx_cache.get((base_url, model)) or settings.llm_ctx_size,
         is_local_default=True,
         provider_id=None,
         provider_name=None,
+        ctx_explicit=False,
     )
 
 
@@ -155,11 +225,17 @@ class _QueuedRequest:
     is_local_default: bool = field(default=True, compare=False)
 
 
-_queue: asyncio.PriorityQueue[_QueuedRequest] | None = None
-_worker_task: asyncio.Task[None] | None = None
+@dataclass
+class _ProviderQueueState:
+    queue: asyncio.PriorityQueue[_QueuedRequest]
+    workers: list[asyncio.Task[None]] = field(default_factory=list)
+    in_flight: int = 0
+    max_concurrency: int = 1
+
+
+_provider_queues: dict[str, _ProviderQueueState] = {}
 _seq_counter = 0
-_in_flight = False
-_COOLDOWN_SEC = 1.5
+_COOLDOWN_SEC = 0.0
 
 _llm_state: LLMState = "starting"
 _ready_event: asyncio.Event | None = None
@@ -191,15 +267,15 @@ def get_llm_status() -> dict[str, Any]:
 
 def reset_llm_state(state: LLMState = "starting") -> None:
     """Reset in-memory LLM readiness and queue state (primarily for tests)."""
-    global _llm_state, _ready_event, _ready_event_loop, _queue, _worker_task, _in_flight, _seq_counter
+    global _llm_state, _ready_event, _ready_event_loop, _seq_counter
     _llm_state = state
     _ready_event = None
     _ready_event_loop = None
-    _queue = None
-    if _worker_task is not None and not _worker_task.done():
-        _worker_task.cancel()
-    _worker_task = None
-    _in_flight = False
+    for q_state in _provider_queues.values():
+        for task in q_state.workers:
+            if not task.done():
+                task.cancel()
+    _provider_queues.clear()
     _seq_counter = 0
 
 
@@ -257,6 +333,70 @@ async def probe_llm_status() -> LLMState:
         new_state = "starting"
     await _set_llm_state(new_state)
     return new_state
+
+
+def _is_local_url(base_url: str) -> bool:
+    low = base_url.lower()
+    return any(h in low for h in ("localhost", "127.0.0.1", "0.0.0.0", "host.docker.internal", "llama", "ollama"))
+
+
+async def probe_ctx_size(base_url: str, api_key: str = "", model: str = "") -> int | None:
+    """Auto-probe /props (llama.cpp) or /v1/models (vLLM/LM Studio/etc.) for context size."""
+    base = base_url.rstrip("/")
+    cache_key = (base, model)
+    if cache_key in _probed_ctx_cache:
+        return _probed_ctx_cache[cache_key]
+
+    root = base[:-3] if base.endswith("/v1") else base
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    probed: int | None = None
+
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            # 1. Try llama.cpp /props
+            try:
+                resp = await client.get(f"{root}/props", headers=headers)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    n_ctx = (
+                        data.get("default_generation_settings", {}).get("n_ctx")
+                        or data.get("n_ctx")
+                    )
+                    if isinstance(n_ctx, int) and n_ctx >= 1024:
+                        probed = n_ctx
+            except Exception:
+                pass
+
+            # 2. Fallback to /v1/models (or {base}/models)
+            if probed is None:
+                models_url = f"{base}/models" if base.endswith("/v1") else f"{base}/v1/models"
+                try:
+                    resp = await client.get(models_url, headers=headers)
+                    if resp.status_code == 200:
+                        items = resp.json().get("data") or []
+                        matched = None
+                        if model:
+                            matched = next((m for m in items if m.get("id") == model), None)
+                        if matched is None and items:
+                            matched = items[0]
+                        if isinstance(matched, dict):
+                            for candidate in (
+                                matched.get("max_model_len"),
+                                matched.get("context_length"),
+                                matched.get("ctx_size"),
+                                (matched.get("meta") or {}).get("n_ctx_train"),
+                            ):
+                                if isinstance(candidate, int) and candidate >= 1024:
+                                    probed = candidate
+                                    break
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+    if probed is not None:
+        _probed_ctx_cache[cache_key] = probed
+    return probed
 
 
 async def wait_for_llm_ready(
@@ -375,16 +515,15 @@ async def _stream_chat(
     return {"choices": [{"message": msg}]}
 
 
-async def _queue_worker() -> None:
-    global _in_flight
-    assert _queue is not None
+async def _provider_queue_worker(provider_key: str, state: _ProviderQueueState) -> None:
     while True:
-        item = await _queue.get()
+        item = await state.queue.get()
         if item.future.done():
-            _queue.task_done()
+            state.queue.task_done()
             continue
         deadline = (time.monotonic() + item.wait_timeout) if item.wait_timeout is not None else None
         sent_request = False
+        in_flight_counted = False
         try:
             while True:
                 if item.is_local_default and not is_llm_ready():
@@ -399,7 +538,8 @@ async def _queue_worker() -> None:
                             f"LLM is still {_llm_state}; timed out waiting for it to become ready."
                         )
 
-                _in_flight = True
+                state.in_flight += 1
+                in_flight_counted = True
                 try:
                     async with httpx.AsyncClient(timeout=settings.llm_timeout) as client:
                         result = await _stream_chat(
@@ -414,7 +554,8 @@ async def _queue_worker() -> None:
                         item.future.set_result(result)
                     break
                 except Exception as exc:
-                    _in_flight = False
+                    state.in_flight = max(0, state.in_flight - 1)
+                    in_flight_counted = False
                     not_ready_state = is_llm_not_ready_error(exc)
                     if not_ready_state is None:
                         raise
@@ -437,25 +578,48 @@ async def _queue_worker() -> None:
             if not item.future.done():
                 item.future.set_exception(exc)
         finally:
-            _in_flight = False
-            _queue.task_done()
+            if in_flight_counted:
+                state.in_flight = max(0, state.in_flight - 1)
+            state.queue.task_done()
             if sent_request and _COOLDOWN_SEC > 0:
                 await asyncio.sleep(_COOLDOWN_SEC)
 
 
-def _ensure_worker() -> asyncio.PriorityQueue[_QueuedRequest]:
-    global _queue, _worker_task
-    if _queue is None:
-        _queue = asyncio.PriorityQueue()
-    if _worker_task is None or _worker_task.done():
-        _worker_task = asyncio.create_task(_queue_worker())
-    return _queue
+def _provider_queue_key(target: ResolvedLLMTarget) -> str:
+    if target.provider_id is not None:
+        return f"provider:{target.provider_id}"
+    return f"url:{target.base_url}"
+
+
+def _ensure_provider_workers(provider_key: str, max_concurrency: int) -> _ProviderQueueState:
+    concurrency = max(1, max_concurrency)
+    state = _provider_queues.get(provider_key)
+    if state is None:
+        state = _ProviderQueueState(queue=asyncio.PriorityQueue(), max_concurrency=concurrency)
+        _provider_queues[provider_key] = state
+    else:
+        state.max_concurrency = concurrency
+        state.workers = [t for t in state.workers if not t.done()]
+    while len(state.workers) < state.max_concurrency:
+        state.workers.append(asyncio.create_task(_provider_queue_worker(provider_key, state)))
+    return state
 
 
 def get_queue_stats() -> dict[str, Any]:
+    queued = sum(s.queue.qsize() for s in _provider_queues.values())
+    in_flight_count = sum(s.in_flight for s in _provider_queues.values())
     return {
-        "queued": _queue.qsize() if _queue else 0,
-        "in_flight": _in_flight,
+        "queued": queued,
+        "in_flight": in_flight_count > 0,
+        "in_flight_count": in_flight_count,
+        "providers": {
+            k: {
+                "queued": s.queue.qsize(),
+                "in_flight": s.in_flight,
+                "max_concurrency": s.max_concurrency,
+            }
+            for k, s in _provider_queues.items()
+        },
         "state": _llm_state,
         "connected": _llm_state == "ready",
     }
@@ -537,7 +701,12 @@ async def _dispatch_chat_completion(
             )
         remaining_wait = max(0.0, wait_timeout - (time.monotonic() - start_mono))
 
-    q = _ensure_worker()
+    q = _ensure_provider_workers(_provider_queue_key(target), target.max_concurrency).queue
+    if not target.ctx_explicit and (target.is_local_default or _is_local_url(target.base_url)):
+        probed_ctx = await probe_ctx_size(target.base_url, target.api_key, target.model)
+        if probed_ctx:
+            target.ctx_size = probed_ctx
+
     safe_messages = compact_messages_for_ctx(
         messages,
         max_tokens=max_tokens,
