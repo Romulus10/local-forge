@@ -102,3 +102,71 @@ async def test_ship_kanban_card_aborts_merge_when_conflicts_remain() -> None:
     with get_conn() as conn:
         status = conn.execute("SELECT status FROM cards WHERE id = ?", (card["id"],)).fetchone()["status"]
     assert status == "reviewing"
+
+
+@pytest.mark.asyncio
+async def test_ship_kanban_card_aborts_on_reviewer_error_when_checks_pass() -> None:
+    card = _create_shipping_card("Reviewer error ship")
+    repo_path = Path("/tmp/ship-proj")
+    review_err = {
+        "passed": False,
+        "summary": "Fresh-context review failed/unavailable (empty content); flagged for re-check.",
+        "issues": ["Fresh-context LLM review error: empty content"],
+        "review_error": True,
+    }
+
+    with (
+        patch.object(agent, "ensure_parent_branch", return_value=repo_path),
+        patch.object(agent, "get_root_card", return_value={"branch_name": "feat/ship", "base_branch": "main"}),
+        patch.object(agent, "fetch_and_detect_upstream", return_value="origin/main"),
+        patch.object(agent, "merge_upstream_branch", return_value=[]),
+        patch.object(agent, "_run_automated_checks", return_value=[]),
+        patch.object(agent, "_run_fresh_llm_review", new_callable=AsyncMock, return_value=review_err),
+        patch.object(agent, "run_agent_turn", new_callable=AsyncMock) as mock_turn,
+        patch.object(agent, "push_branch_to_origin") as mock_push,
+    ):
+        with pytest.raises(RuntimeError, match="blocked by reviewer error"):
+            await agent.ship_kanban_card(card)
+
+    mock_turn.assert_not_awaited()
+    mock_push.assert_not_called()
+    with get_conn() as conn:
+        status = conn.execute("SELECT status FROM cards WHERE id = ?", (card["id"],)).fetchone()["status"]
+    assert status == "reviewing"
+
+
+@pytest.mark.asyncio
+async def test_ship_kanban_card_omits_reviewer_error_when_fixing_failed_checks() -> None:
+    card = _create_shipping_card("Check fail plus reviewer error")
+    repo_path = Path("/tmp/ship-proj")
+    review_err = {
+        "passed": False,
+        "summary": "Fresh-context review failed/unavailable (empty content); flagged for re-check.",
+        "issues": ["Fresh-context LLM review error: empty content"],
+        "review_error": True,
+    }
+    check_seq = [
+        [{"name": "pytest", "command": "pytest -q", "passed": False, "output": "AssertionError: ship boom"}],
+        [{"name": "pytest", "command": "pytest -q", "passed": True, "output": "1 passed"}],
+    ]
+
+    with (
+        patch.object(agent, "ensure_parent_branch", return_value=repo_path),
+        patch.object(agent, "get_root_card", return_value={"branch_name": "feat/ship", "base_branch": "main"}),
+        patch.object(agent, "fetch_and_detect_upstream", return_value="origin/main"),
+        patch.object(agent, "merge_upstream_branch", return_value=[]),
+        patch.object(agent, "_run_automated_checks", side_effect=check_seq),
+        patch.object(agent, "_run_fresh_llm_review", new_callable=AsyncMock, return_value=review_err),
+        patch.object(agent, "run_agent_turn", new_callable=AsyncMock) as mock_turn,
+        patch.object(agent, "push_branch_to_origin") as mock_push,
+    ):
+        with pytest.raises(RuntimeError, match="blocked by reviewer error"):
+            await agent.ship_kanban_card(card)
+
+    assert mock_turn.await_count == 1
+    fix_prompt = mock_turn.await_args.args[2]
+    assert "AssertionError: ship boom" in fix_prompt
+    assert "Fresh-context LLM review error" not in fix_prompt
+    assert "Review Issues:" not in fix_prompt
+    mock_push.assert_not_called()
+

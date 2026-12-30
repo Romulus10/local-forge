@@ -16,7 +16,17 @@ from .db import (
 )
 from .git_ops import resolve_card_workspace
 from .inbox import create_inbox_item
-from .llm import Priority, chat_completion, compute_context_budget, is_local_url, probe_ctx_size, resolve_llm_target
+from .llm import (
+    Priority,
+    chat_completion,
+    compute_context_budget,
+    extract_json_value,
+    extract_message_content,
+    is_local_url,
+    probe_ctx_size,
+    resolve_llm_target,
+    strip_thinking,
+)
 from .repomap import _iter_files, build_repo_map, get_repo_map
 from .tools import TOOL_DEFINITIONS, execute_tool
 
@@ -100,13 +110,7 @@ def _load_project_files_and_map(
 
 def _strip_thinking(text: str) -> str:
     """Remove Qwen/reasoning <think>...</think> blocks (including unclosed trailing ones)."""
-    if not text:
-        return ""
-    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
-    if "<think>" in cleaned:
-        cleaned = cleaned.split("<think>", 1)[0]
-    cleaned = cleaned.replace("</think>", "")
-    return cleaned.strip()
+    return strip_thinking(text)
 
 
 def _parse_fallback_tool_calls(text: str) -> list[tuple[str, dict[str, Any]]]:
@@ -1230,14 +1234,15 @@ async def decompose_breakdown_card(card_id: int) -> list[dict[str, Any]]:
         priority=Priority.NORMAL,
         route_key="breakdown",
     )
-    raw = _strip_thinking(resp["choices"][0]["message"]["content"] or "[]")
-    match = re.search(r"\[.*\]", raw, re.DOTALL)
     parsed_items: Any = None
-    if match:
-        try:
-            parsed_items = json.loads(match.group(0))
-        except Exception:
-            parsed_items = None
+    try:
+        parsed_items = extract_json_value(
+            extract_message_content(resp),
+            expected_type=list,
+            validator=lambda arr: all(isinstance(it, dict) for it in arr),
+        )
+    except ValueError:
+        parsed_items = None
 
     items: list[dict[str, Any]] = [it for it in parsed_items if isinstance(it, dict)] if isinstance(parsed_items, list) else []
     if items:
@@ -1269,14 +1274,16 @@ async def decompose_breakdown_card(card_id: int) -> list[dict[str, Any]]:
                 priority=Priority.NORMAL,
                 route_key="breakdown",
             )
-            review_raw = _strip_thinking(review_resp["choices"][0]["message"]["content"] or "")
-            review_match = re.search(r"\[.*\]", review_raw, re.DOTALL)
-            if review_match:
-                reviewed_items = json.loads(review_match.group(0))
-                if isinstance(reviewed_items, list):
-                    valid_reviewed = [it for it in reviewed_items if isinstance(it, dict)]
-                    if valid_reviewed:
-                        items = valid_reviewed
+            try:
+                reviewed_items = extract_json_value(
+                    extract_message_content(review_resp),
+                    expected_type=list,
+                    validator=lambda arr: all(isinstance(it, dict) for it in arr),
+                )
+                if reviewed_items:
+                    items = reviewed_items
+            except ValueError:
+                pass
         except Exception as exc:
             await _emit_card_message(
                 project_id,

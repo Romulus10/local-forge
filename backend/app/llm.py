@@ -3,10 +3,11 @@ import contextvars
 import json
 import logging
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from enum import IntEnum
-from typing import Any, Awaitable, Callable, Literal
+from typing import Any, Awaitable, Callable, Literal, Sequence
 import httpx
 
 from .config import settings
@@ -66,6 +67,128 @@ def extract_message_content(resp: dict[str, Any] | None) -> str:
                 return msg["content"]
     content = resp.get("content")
     return content if isinstance(content, str) else ""
+
+
+def strip_thinking(text: str) -> str:
+    """Remove Qwen/reasoning <think>...</think> blocks, unclosed trailing blocks, and stray </think> tags."""
+    if not text:
+        return ""
+    cleaned = re.sub(r"<think>.*?</think>", "", text, flags=re.S)
+    if "<think>" in cleaned:
+        cleaned = cleaned.split("<think>", 1)[0]
+    cleaned = cleaned.replace("</think>", "")
+    return cleaned.strip()
+
+
+def extract_reasoning_content(resp: dict[str, Any] | None) -> str:
+    """Extract assistant reasoning text from an OpenAI-style or flat response dict."""
+    if not isinstance(resp, dict):
+        return ""
+    choices = resp.get("choices")
+    if isinstance(choices, list) and choices:
+        first = choices[0]
+        if isinstance(first, dict):
+            msg = first.get("message")
+            if isinstance(msg, dict):
+                for key in ("reasoning_content", "reasoning"):
+                    val = msg.get(key)
+                    if isinstance(val, str):
+                        return val
+    for key in ("reasoning_content", "reasoning"):
+        val = resp.get(key)
+        if isinstance(val, str):
+            return val
+    return ""
+
+
+def extract_finish_reason(resp: dict[str, Any] | None) -> str | None:
+    """Extract finish_reason from an OpenAI-style response dict if present."""
+    if not isinstance(resp, dict):
+        return None
+    choices = resp.get("choices")
+    if isinstance(choices, list) and choices:
+        first = choices[0]
+        if isinstance(first, dict):
+            val = first.get("finish_reason")
+            if isinstance(val, str):
+                return val
+            msg = first.get("message")
+            if isinstance(msg, dict):
+                val = msg.get("finish_reason")
+                if isinstance(val, str):
+                    return val
+    return None
+
+
+def extract_json_value(
+    text: str,
+    *,
+    expected_type: type[dict[str, Any]] | type[list[Any]] = dict,
+    required_keys: Sequence[str] | None = None,
+    validator: Callable[[Any], bool] | None = None,
+) -> Any:
+    """Extract the last valid JSON dict or list matching constraints after stripping thinking tags."""
+    cleaned = strip_thinking(text)
+    if not cleaned:
+        raise ValueError("empty response after stripping thinking")
+
+    def _matches(val: Any) -> bool:
+        if not isinstance(val, expected_type):
+            return False
+        if expected_type is dict and required_keys:
+            if not all(k in val for k in required_keys):
+                return False
+        if validator is not None and not validator(val):
+            return False
+        return True
+
+    open_char = "{" if expected_type is dict else "["
+    decoder = json.JSONDecoder()
+
+    def _scan_candidates(src: str) -> list[Any]:
+        matches: list[Any] = []
+        pos = 0
+        while True:
+            idx = src.find(open_char, pos)
+            if idx == -1:
+                break
+            try:
+                val, end = decoder.raw_decode(src, idx)
+            except json.JSONDecodeError:
+                pos = idx + 1
+                continue
+            if _matches(val):
+                matches.append(val)
+                pos = end
+            else:
+                pos = idx + 1
+        return matches
+
+    fenced_candidates: list[Any] = []
+    for block_match in re.finditer(r"```(?:json)?\s*(.*?)```", cleaned, flags=re.S | re.I):
+        block = block_match.group(1).strip()
+        if not block:
+            continue
+        direct_matched = False
+        try:
+            direct = json.loads(block)
+            if _matches(direct):
+                fenced_candidates.append(direct)
+                direct_matched = True
+        except json.JSONDecodeError:
+            pass
+        if not direct_matched:
+            fenced_candidates.extend(_scan_candidates(block))
+
+    if fenced_candidates:
+        return fenced_candidates[-1]
+
+    candidates = _scan_candidates(cleaned)
+    if candidates:
+        return candidates[-1]
+
+    preview = " ".join(cleaned[:160].split())
+    raise ValueError(f"no valid JSON {expected_type.__name__} found (preview={preview!r})")
 
 
 def default_max_concurrency_for_url(base_url: str) -> int:
@@ -502,8 +625,11 @@ async def _stream_chat(
     api_key: str = "",
 ) -> dict[str, Any]:
     content_parts: list[str] = []
+    reasoning_parts: list[str] = []
     tool_calls_map: dict[int, dict[str, Any]] = {}
     finish_reason: str | None = None
+    seen_sse_data = False
+    non_sse_lines: list[str] = []
     url = f"{(base_url or settings.llm_base_url).rstrip('/')}/chat/completions"
     stream_kwargs: dict[str, Any] = {"json": payload}
     if api_key:
@@ -516,7 +642,12 @@ async def _stream_chat(
         resp.raise_for_status()
         async for line in resp.aiter_lines():
             if not line.startswith("data:"):
+                if not seen_sse_data:
+                    stripped = line.strip()
+                    if stripped and not stripped.startswith((":", "event:", "id:", "retry:")):
+                        non_sse_lines.append(stripped)
                 continue
+            seen_sse_data = True
             data_str = line[5:].strip()
             if data_str == "[DONE]":
                 break
@@ -524,8 +655,8 @@ async def _stream_chat(
                 chunk = json.loads(data_str)
             except Exception:
                 continue
-            delta = (chunk.get("choices") or [{}])[0].get("delta") or {}
             choice = (chunk.get("choices") or [{}])[0]
+            delta = choice.get("delta") or {}
             if choice.get("finish_reason") is not None:
                 finish_reason = choice["finish_reason"]
             tok = delta.get("content")
@@ -533,6 +664,9 @@ async def _stream_chat(
                 content_parts.append(tok)
                 if on_token is not None:
                     await on_token(tok)
+            rtok = delta.get("reasoning_content") or delta.get("reasoning")
+            if isinstance(rtok, str) and rtok:
+                reasoning_parts.append(rtok)
             for tc in delta.get("tool_calls") or []:
                 idx = int(tc.get("index", 0))
                 entry = tool_calls_map.setdefault(
@@ -546,11 +680,50 @@ async def _stream_chat(
                 if fn.get("arguments"):
                     entry["function"]["arguments"] += fn["arguments"]
 
+    if not seen_sse_data and non_sse_lines:
+        try:
+            payload_json = json.loads("\n".join(non_sse_lines))
+        except Exception:
+            payload_json = None
+        if isinstance(payload_json, dict) and isinstance(payload_json.get("choices"), list) and payload_json["choices"]:
+            first = payload_json["choices"][0]
+            if isinstance(first, dict):
+                raw_msg = first.get("message") or {}
+                if isinstance(raw_msg, dict):
+                    raw_content = raw_msg.get("content")
+                    if isinstance(raw_content, str) and raw_content:
+                        content_parts.append(raw_content)
+                        if on_token is not None:
+                            await on_token(raw_content)
+                    raw_reasoning = raw_msg.get("reasoning_content") or raw_msg.get("reasoning")
+                    if isinstance(raw_reasoning, str) and raw_reasoning:
+                        reasoning_parts.append(raw_reasoning)
+                    raw_tcs = raw_msg.get("tool_calls")
+                    if isinstance(raw_tcs, list):
+                        for i, tc in enumerate(raw_tcs):
+                            if isinstance(tc, dict):
+                                fn = tc.get("function") or {}
+                                raw_args = fn.get("arguments")
+                                args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args or {})
+                                tool_calls_map[i] = {
+                                    "id": tc.get("id") or f"call_{i}",
+                                    "type": tc.get("type") or "function",
+                                    "function": {
+                                        "name": str(fn.get("name") or ""),
+                                        "arguments": args_str,
+                                    },
+                                }
+                    finish_reason = first.get("finish_reason") or raw_msg.get("finish_reason")
+                else:
+                    finish_reason = first.get("finish_reason")
+
     msg: dict[str, Any] = {"role": "assistant", "content": "".join(content_parts)}
     msg["finish_reason"] = finish_reason
+    if reasoning_parts:
+        msg["reasoning_content"] = "".join(reasoning_parts)
     if tool_calls_map:
         msg["tool_calls"] = [tool_calls_map[i] for i in sorted(tool_calls_map)]
-    return {"choices": [{"message": msg}]}
+    return {"choices": [{"message": msg, "finish_reason": finish_reason}]}
 
 
 async def _provider_queue_worker(provider_key: str, state: _ProviderQueueState) -> None:

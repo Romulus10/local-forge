@@ -19,7 +19,18 @@ from .git_ops import (
     resolve_card_workspace,
 )
 from .inbox import create_inbox_item
-from .llm import Priority, chat_completion, compute_context_budget, extract_message_content, is_local_url, probe_ctx_size, resolve_llm_target
+from .llm import (
+    Priority,
+    chat_completion,
+    compute_context_budget,
+    extract_finish_reason,
+    extract_json_value,
+    extract_message_content,
+    extract_reasoning_content,
+    is_local_url,
+    probe_ctx_size,
+    resolve_llm_target,
+)
 from .memory import add_memory, extract_existing_paths, record_skill_outcome, reflect_and_learn, retrieve_context
 from .planner import decompose_breakdown_card, run_triage_discovery
 from .tools import TOOL_DEFINITIONS, execute_tool
@@ -446,6 +457,101 @@ def _scan_diff_for_stubs(diff_text: str) -> dict[str, Any]:
     }
 
 
+class _ReviewParseError(ValueError):
+    """Structured parse failure carrying response diagnostics for logging and reporting."""
+
+    def __init__(self, detail: str, content: str, reasoning: str, finish_reason: str | None) -> None:
+        super().__init__(detail)
+        self.detail = detail
+        self.content = content
+        self.reasoning = reasoning
+        self.finish_reason = finish_reason
+
+
+def _coerce_passed(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        lowered = val.strip().lower()
+        if lowered == "true":
+            return True
+        if lowered == "false":
+            return False
+    raise ValueError(f"Invalid 'passed' value: {val!r}")
+
+
+def _is_coercible_review_payload(obj: Any) -> bool:
+    if not isinstance(obj, dict) or "passed" not in obj:
+        return False
+    try:
+        _coerce_passed(obj.get("passed"))
+    except ValueError:
+        return False
+    return True
+
+
+def _is_strict_review_payload(obj: Any) -> bool:
+    return (
+        isinstance(obj, dict)
+        and isinstance(obj.get("passed"), bool)
+        and isinstance(obj.get("summary"), str)
+        and isinstance(obj.get("issues"), list)
+    )
+
+
+def _normalize_review_payload(parsed: dict[str, Any]) -> dict[str, Any]:
+    raw_issues = parsed.get("issues")
+    issues = [str(i) for i in raw_issues] if isinstance(raw_issues, list) else []
+    return {
+        "passed": _coerce_passed(parsed.get("passed")),
+        "summary": str(parsed.get("summary") or ""),
+        "issues": issues,
+        "review_error": False,
+    }
+
+
+def _parse_review_response(resp: dict[str, Any] | None) -> dict[str, Any]:
+    content = extract_message_content(resp)
+    reasoning = extract_reasoning_content(resp)
+    finish_reason = extract_finish_reason(resp)
+
+    if content.strip():
+        try:
+            parsed = extract_json_value(
+                content,
+                expected_type=dict,
+                required_keys=("passed",),
+                validator=_is_coercible_review_payload,
+            )
+            return _normalize_review_payload(parsed)
+        except ValueError:
+            pass
+
+    if finish_reason != "length" and reasoning.strip():
+        try:
+            parsed = extract_json_value(
+                reasoning,
+                expected_type=dict,
+                validator=_is_strict_review_payload,
+            )
+            return _normalize_review_payload(parsed)
+        except ValueError:
+            pass
+
+    if not content.strip():
+        detail = (
+            f"LLM returned empty content (finish_reason={finish_reason or 'unknown'}, "
+            f"reasoning_chars={len(reasoning)})"
+        )
+    else:
+        preview = " ".join(content.strip()[:120].split())
+        detail = (
+            f"LLM returned non-JSON output (finish_reason={finish_reason or 'unknown'}, "
+            f"preview={preview!r})"
+        )
+    raise _ReviewParseError(detail, content, reasoning, finish_reason)
+
+
 async def _run_fresh_llm_review(
     title: str,
     desc: str,
@@ -457,49 +563,145 @@ async def _run_fresh_llm_review(
         f"- {c['name']} (`{c['command']}`): {'PASS' if c['passed'] else 'FAIL'}\n  Output tail: {c['output'][-400:]}"
         for c in check_results
     ) or "(no automated checks configured/detected)"
+    checks_summary = checks_summary[:2500]
+    checks_passed = all(c.get("passed", False) for c in check_results) if check_results else True
 
-    prompt = (
-        f"You are an independent code reviewer evaluating a completed task before it goes to human review.\n\n"
-        f"Task: {title}\n"
-        f"Requirements:\n{desc[:2000]}\n\n"
-        f"Automated Check Results:\n{checks_summary}\n\n"
-        f"Git Diff:\n{diff_text[:8000] if diff_text else '(no diff)'}\n\n"
-        "Evaluate:\n"
-        "1. Consistency with codebase patterns and conventions\n"
-        "2. Correctness, edge cases, and error handling\n"
-        "3. Adherence to original task requirements/acceptance criteria\n"
-        "4. Security and performance anti-patterns\n"
-        "5. Completeness (no stubbed-out functions, TODOs, or placeholders)\n\n"
-        'Respond ONLY with valid JSON: {"passed": true/false, "summary": "brief 1-2 sentence summary", "issues": ["issue 1", ...]}'
+    target_label = "unknown"
+    target_model = "unknown"
+    try:
+        target = resolve_llm_target("reviewing")
+        target_label = target.provider_name or target.base_url
+        target_model = target.model
+    except Exception:
+        pass
+
+    review_system = (
+        "You are an independent code reviewer evaluating a completed task before human review. "
+        "Respond ONLY with a single valid JSON object matching "
+        '{"passed": true/false, "summary": "brief 1-2 sentence summary", "issues": ["issue 1", ...]}. '
+        "Do not include prose, explanations, or markdown code fences outside the JSON object."
     )
-    last_exc: Exception | None = None
-    for _attempt in range(2):
-        try:
-            resp = await chat_completion(
-                messages=[{"role": "user", "content": prompt}],
+
+    def _build_review_user_prompt(diff_limit: int) -> str:
+        return (
+            f"Task: {title}\n"
+            f"Requirements:\n{desc[:2000]}\n\n"
+            f"Automated Check Results:\n{checks_summary}\n\n"
+            f"Git Diff:\n{diff_text[:diff_limit] if diff_text else '(no diff)'}\n\n"
+            "Evaluate:\n"
+            "1. Consistency with codebase patterns and conventions\n"
+            "2. Correctness, edge cases, and error handling\n"
+            "3. Adherence to original task requirements/acceptance criteria\n"
+            "4. Security and performance anti-patterns\n"
+            "5. Completeness (no stubbed-out functions, TODOs, or placeholders)\n\n"
+            'Respond ONLY with valid JSON: {"passed": true/false, "summary": "brief 1-2 sentence summary", "issues": ["issue 1", ...]}'
+        )
+
+    last_error_detail = "unknown error"
+    seed_text = ""
+
+    # Attempt 1: full fresh review
+    try:
+        resp = await chat_completion(
+            messages=[
+                {"role": "system", "content": review_system},
+                {"role": "user", "content": _build_review_user_prompt(8000)},
+            ],
+            temperature=0.0,
+            max_tokens=3072,
+            route_key="reviewing",
+            priority=Priority.HIGH,
+        )
+        return _parse_review_response(resp)
+    except _ReviewParseError as exc:
+        last_error_detail = exc.detail
+        seed_text = exc.content.strip() or exc.reasoning.strip()
+        logger.warning(
+            "Fresh LLM review parse failed (provider=%s model=%s attempt=1/2 finish_reason=%s "
+            "content_len=%d content_preview=%r reasoning_len=%d reasoning_preview=%r detail=%s)",
+            target_label,
+            target_model,
+            exc.finish_reason or "unknown",
+            len(exc.content),
+            exc.content[:200],
+            len(exc.reasoning),
+            exc.reasoning[:200],
+            exc.detail,
+        )
+    except Exception as exc:
+        last_error_detail = str(exc)
+        seed_text = ""
+        logger.warning(
+            "Fresh LLM review request failed (provider=%s model=%s attempt=1/2 error=%s)",
+            target_label,
+            target_model,
+            exc,
+        )
+
+    # Attempt 2: compact JSON repair pass if Attempt 1 yielded text/reasoning, else tighter fresh retry
+    try:
+        if seed_text:
+            repair_system = (
+                "Convert the provided code review notes into ONLY a single valid JSON object matching "
+                '{"passed": true/false, "summary": "brief 1-2 sentence summary", "issues": ["issue 1", ...]}. '
+                'If the notes are incomplete, cut off, or inconclusive, set "passed": false and add an issue '
+                "explaining what needs re-checking. Do not include markdown or extra commentary."
+            )
+            repair_user = (
+                f"Task: {title}\n"
+                f"Automated checks passed: {checks_passed}\n\n"
+                f"Review notes to convert:\n{seed_text[-4000:]}"
+            )
+            resp2 = await chat_completion(
+                messages=[
+                    {"role": "system", "content": repair_system},
+                    {"role": "user", "content": repair_user},
+                ],
+                temperature=0.0,
+                max_tokens=2048,
                 route_key="reviewing",
                 priority=Priority.HIGH,
             )
-            raw = extract_message_content(resp).strip()
-            raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.S).strip()
-            if raw.startswith("```"):
-                raw = re.sub(r"^```(?:json)?\s*", "", raw)
-                raw = re.sub(r"\s*```$", "", raw).strip()
-            parsed = json.loads(raw)
-            if not isinstance(parsed, dict):
-                raise ValueError(f"Expected JSON object, got {type(parsed).__name__}")
-            return {
-                "passed": bool(parsed.get("passed", False)),
-                "summary": str(parsed.get("summary") or ""),
-                "issues": [str(i) for i in (parsed.get("issues") or [])],
-            }
-        except Exception as exc:
-            last_exc = exc
+        else:
+            resp2 = await chat_completion(
+                messages=[
+                    {"role": "system", "content": review_system},
+                    {"role": "user", "content": _build_review_user_prompt(4000)},
+                ],
+                temperature=0.0,
+                max_tokens=3072,
+                route_key="reviewing",
+                priority=Priority.HIGH,
+            )
+        return _parse_review_response(resp2)
+    except _ReviewParseError as exc:
+        last_error_detail = exc.detail
+        logger.warning(
+            "Fresh LLM review parse failed (provider=%s model=%s attempt=2/2 finish_reason=%s "
+            "content_len=%d content_preview=%r reasoning_len=%d reasoning_preview=%r detail=%s)",
+            target_label,
+            target_model,
+            exc.finish_reason or "unknown",
+            len(exc.content),
+            exc.content[:200],
+            len(exc.reasoning),
+            exc.reasoning[:200],
+            exc.detail,
+        )
+    except Exception as exc:
+        last_error_detail = str(exc)
+        logger.warning(
+            "Fresh LLM review request failed (provider=%s model=%s attempt=2/2 error=%s)",
+            target_label,
+            target_model,
+            exc,
+        )
 
     return {
         "passed": False,
-        "summary": f"Fresh-context review failed/unavailable ({last_exc}); flagged for re-check.",
-        "issues": [f"Fresh-context LLM review error: {last_exc}"],
+        "summary": f"Fresh-context review failed/unavailable ({last_error_detail}); flagged for re-check.",
+        "issues": [f"Fresh-context LLM review error: {last_error_detail}"],
+        "review_error": True,
     }
 
 
@@ -756,13 +958,23 @@ async def execute_kanban_card(card: Any) -> None:
         )
         await emit({"type": "message", "data": g_msg})
 
+        review_errored = bool(llm_review.get("review_error"))
         if gate_passed or gate_attempt > max_gate_retries:
             break
+        if checks_passed and review_errored:
+            logger.warning(
+                "Stopping pre-review gate for card #%s after reviewer error without invoking coding agent: %s",
+                card_id,
+                llm_review.get("summary") or "LLM review unavailable",
+            )
+            break
+
+        code_review_issues = [] if review_errored else (llm_review.get("issues") or [])
 
         # Anti-spinning: detect repeated identical failures
         failure_sig = "|".join(
             f"{c['name']}:{c['output'][-200:]}" for c in check_results if not c["passed"]
-        ) + "|" + "|".join(llm_review.get("issues", []))
+        ) + "|" + "|".join(code_review_issues)
         if failure_sig == last_failure_sig:
             identical_failure_count += 1
         else:
@@ -774,7 +986,7 @@ async def execute_kanban_card(card: Any) -> None:
             for c in check_results
             if not c["passed"]
         )
-        issues_txt = "\n".join(f"- {i}" for i in llm_review.get("issues", []))
+        issues_txt = "\n".join(f"- {i}" for i in code_review_issues)
 
         if identical_failure_count >= 3:
             await asyncio.sleep(2)
@@ -1035,8 +1247,13 @@ async def ship_kanban_card(card: dict[str, Any]) -> None:
                     (json.dumps(qa_report), card_id),
                 )
 
+            review_errored = bool(llm_review.get("review_error"))
             if qa_passed:
                 break
+            if checks_passed and review_errored:
+                raise RuntimeError(
+                    f"Pre-push QA blocked by reviewer error: {llm_review.get('summary') or 'LLM review unavailable'}"
+                )
             if qa_attempt > max_qa_retries:
                 failed_names = ", ".join(c["name"] for c in check_results if not c["passed"]) or "LLM review"
                 raise RuntimeError(f"Pre-push QA failed after {qa_attempt} attempts ({failed_names}).")
@@ -1046,7 +1263,8 @@ async def ship_kanban_card(card: dict[str, Any]) -> None:
                 for c in check_results
                 if not c["passed"]
             )
-            issues_txt = "\n".join(f"- {i}" for i in llm_review.get("issues", []))
+            code_review_issues = [] if review_errored else (llm_review.get("issues") or [])
+            issues_txt = "\n".join(f"- {i}" for i in code_review_issues)
             fix_prompt = (
                 f"Pre-push QA failed (attempt {qa_attempt}/{max_qa_retries + 1}) before pushing '{branch_name}'.\n"
                 "Fix all reported issues:\n\n"
