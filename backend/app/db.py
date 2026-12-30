@@ -1,3 +1,4 @@
+import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -27,6 +28,7 @@ def init_db() -> None:
                 name TEXT NOT NULL UNIQUE,
                 path TEXT NOT NULL,
                 description TEXT DEFAULT '',
+                workspace_type TEXT NOT NULL DEFAULT 'git',
                 created_at TEXT NOT NULL
             );
 
@@ -60,6 +62,7 @@ def init_db() -> None:
                 role TEXT NOT NULL,
                 content TEXT NOT NULL,
                 tool_calls_json TEXT,
+                attachments_json TEXT,
                 created_at TEXT NOT NULL
             );
 
@@ -212,9 +215,54 @@ def init_db() -> None:
             );
             """
         )
+        proj_cols = [r["name"] for r in conn.execute("PRAGMA table_info(projects)").fetchall()]
+        if "workspace_type" not in proj_cols:
+            conn.execute("ALTER TABLE projects ADD COLUMN workspace_type TEXT NOT NULL DEFAULT 'git'")
+        msg_cols = [r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()]
+        if "attachments_json" not in msg_cols:
+            conn.execute("ALTER TABLE messages ADD COLUMN attachments_json TEXT")
         prov_cols = [r["name"] for r in conn.execute("PRAGMA table_info(llm_providers)").fetchall()]
         if "max_concurrency" not in prov_cols:
             conn.execute("ALTER TABLE llm_providers ADD COLUMN max_concurrency INTEGER NOT NULL DEFAULT 1")
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS mcp_servers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                command TEXT NOT NULL,
+                args_json TEXT NOT NULL DEFAULT '[]',
+                env_json TEXT NOT NULL DEFAULT '{}',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS scheduled_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                prompt TEXT NOT NULL DEFAULT '',
+                job_type TEXT NOT NULL DEFAULT 'agent_prompt',
+                interval_seconds INTEGER NOT NULL DEFAULT 3600,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                last_run_at TEXT,
+                last_result TEXT NOT NULL DEFAULT '',
+                last_error TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS rag_documents (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                source_path TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                chunk_count INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL,
+                UNIQUE(project_id, source_path)
+            );
+            """
+        )
         existing_providers = conn.execute("SELECT COUNT(*) AS cnt FROM llm_providers").fetchone()["cnt"]
         if existing_providers == 0:
             now = utc_now()
@@ -226,6 +274,10 @@ def init_db() -> None:
                 ("Local llama.cpp", settings.llm_base_url, settings.llm_model, settings.llm_ctx_size, now, now),
             )
         sync_projects_from_disk(conn)
+    try:
+        os.chmod(settings.db_path, 0o600)
+    except OSError:
+        pass
 
 
 def sync_projects_from_disk(conn: sqlite3.Connection) -> None:
@@ -383,4 +435,13 @@ def has_replanning_parent(conn: sqlite3.Connection, parent_card_id: int | None) 
         return False
     row = conn.execute("SELECT status FROM cards WHERE id = ?", (parent_card_id,)).fetchone()
     return bool(row and row["status"] in _REPLANNING_STATUSES)
+
+
+def get_project_workspace_type(project_id: int) -> str:
+    """Return 'general' or 'git' for the given project (defaulting to 'git')."""
+    with get_conn() as conn:
+        row = conn.execute("SELECT workspace_type FROM projects WHERE id = ?", (project_id,)).fetchone()
+    if row and row["workspace_type"] == "general":
+        return "general"
+    return "git"
 

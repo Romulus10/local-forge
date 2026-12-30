@@ -36,6 +36,23 @@ vi.mock("./api", () => ({
     updateInboxItem: vi.fn(),
     markAllInboxRead: vi.fn(),
     deleteInboxItem: vi.fn(),
+    listApprovals: vi.fn().mockResolvedValue([]),
+    resolveApproval: vi.fn().mockResolvedValue({ ok: true, approved: true }),
+    cancelActiveTask: vi.fn().mockResolvedValue({ ok: true, cancelled: true }),
+    getPermissionSettings: vi.fn().mockResolvedValue({ approval_policy: "off", valid_policies: ["off", "interactive_only", "always"] }),
+    savePermissionSettings: vi.fn(),
+    listMCPServers: vi.fn().mockResolvedValue([]),
+    createMCPServer: vi.fn(),
+    deleteMCPServer: vi.fn(),
+    toggleMCPServer: vi.fn(),
+    listSchedules: vi.fn().mockResolvedValue([]),
+    createSchedule: vi.fn(),
+    updateSchedule: vi.fn(),
+    deleteSchedule: vi.fn(),
+    runScheduleNow: vi.fn(),
+    indexProjectRag: vi.fn(),
+    searchProjectRag: vi.fn(),
+    listProjectRagDocuments: vi.fn().mockResolvedValue([]),
   },
 }));
 
@@ -650,5 +667,66 @@ describe("Local Forge UI", () => {
     const doneSelect = doneCard.querySelector("select[aria-label='Card status']") as HTMLSelectElement;
     expect((doneSelect.querySelector("option[value='triage']") as HTMLOptionElement).disabled).toBe(true);
     expect((doneSelect.querySelector("option[value='breakdown']") as HTMLOptionElement).disabled).toBe(true);
+  });
+
+  it("handles WebSocket approval_requested, Approve click, and mid-turn Stop cancel", async () => {
+    const sockets: Array<{ close: ReturnType<typeof vi.fn>; onmessage: ((ev: { data: string }) => void) | null }> = [];
+    (globalThis as unknown as { WebSocket: unknown }).WebSocket = vi.fn(() => {
+      const ws = { close: vi.fn(), onmessage: null };
+      sockets.push(ws);
+      return ws;
+    });
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("CODEBASE MIND MAP")).toBeTruthy());
+
+    const ws = sockets[sockets.length - 1];
+    ws.onmessage?.({
+      data: JSON.stringify({
+        type: "approval_requested",
+        data: {
+          approval_id: "apr-ws-1",
+          tool_name: "run_command",
+          arguments: { command: "echo ok" },
+          tier: "system_exec",
+        },
+      }),
+    });
+
+    await waitFor(() => expect(screen.getByRole("region", { name: "Pending Tool Approvals" })).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+    await waitFor(() => expect(api.resolveApproval).toHaveBeenCalledWith("apr-ws-1", true));
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Pending Tool Approvals" })).toBeNull());
+
+    // Switch to Kanban & Comms and verify Stop button triggers cancelActiveTask
+    fireEvent.click(screen.getByText("Kanban & Comms"));
+    ws.onmessage?.({
+      data: JSON.stringify({ type: "agent_status", data: { busy: true, project_id: 1, card_id: null } }),
+    });
+    const stopBtn = await waitFor(() => screen.getByRole("button", { name: "Stop generation" }));
+    fireEvent.click(stopBtn);
+    await waitFor(() => expect(api.cancelActiveTask).toHaveBeenCalledWith("chat:1"));
+  });
+
+  it("creates a general workspace and shows its DOCS badge", async () => {
+    vi.mocked(api.createProject).mockResolvedValueOnce({
+      id: 9,
+      name: "Notes",
+      path: "/projects/Notes",
+      relative_path: "Notes",
+      description: "",
+      workspace_type: "general",
+      created_at: "2026-01-01",
+    });
+
+    render(<App />);
+    await waitFor(() => expect(screen.getByText("CODEBASE MIND MAP")).toBeTruthy());
+
+    fireEvent.change(screen.getByPlaceholderText("New project..."), { target: { value: "Notes" } });
+    fireEvent.change(screen.getByLabelText("Workspace type"), { target: { value: "general" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add project" }));
+
+    await waitFor(() => expect(api.createProject).toHaveBeenCalledWith("Notes", "", undefined, "general"));
+    await waitFor(() => expect(screen.getByText("DOCS")).toBeTruthy());
   });
 });

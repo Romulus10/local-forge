@@ -2,15 +2,22 @@ import { WorkQueue,
   Card,
   CardDiffResponse,
   CardStatus,
+  ChatAttachment,
   GitSettings,
   InboxItem,
   LLMState,
+  MCPServer,
   Memory,
   Message,
   MindMapNode,
+  PendingApproval,
+  PermissionSettings,
   Project,
   ProjectDirectoryListing,
+  RagDocument,
+  RagSearchHit,
   ReviewComment,
+  ScheduledJob,
   Skill,
 } from "./types";
 
@@ -42,8 +49,16 @@ export const api = {
     const query = path ? `?path=${encodeURIComponent(path)}` : "";
     return req<ProjectDirectoryListing>(`/api/project-directories${query}`);
   },
-  createProject: (name: string, description = "", path?: string) =>
-    req<Project>("/api/projects", { method: "POST", body: JSON.stringify({ name, description, path }) }),
+  createProject: (name: string, description = "", path?: string, workspaceType?: "git" | "general") =>
+    req<Project>("/api/projects", {
+      method: "POST",
+      body: JSON.stringify({
+        name,
+        description,
+        path,
+        ...(workspaceType ? { workspace_type: workspaceType } : {}),
+      }),
+    }),
   deleteProject: (projectId: number) =>
     req<{ ok: boolean }>(`/api/projects/${projectId}`, { method: "DELETE" }),
   updateProjectPath: (projectId: number, path: string) =>
@@ -101,10 +116,14 @@ export const api = {
     const q = cardId === null ? "" : `?card_id=${cardId}`;
     return req<Message[]>(`/api/projects/${projectId}/messages${q}`);
   },
-  sendChat: (projectId: number, message: string, cardId: number | null) =>
-    req<{ status: string }>(`/api/projects/${projectId}/chat`, {
+  sendChat: (projectId: number, message: string, cardId: number | null, attachments?: ChatAttachment[]) =>
+    req<{ status: string; task_key?: string }>(`/api/projects/${projectId}/chat`, {
       method: "POST",
-      body: JSON.stringify({ message, card_id: cardId }),
+      body: JSON.stringify({
+        message,
+        card_id: cardId,
+        ...(attachments && attachments.length > 0 ? { attachments } : {}),
+      }),
     }),
 
   listMemories: (projectId: number) => req<Memory[]>(`/api/projects/${projectId}/memories`),
@@ -175,6 +194,70 @@ export const api = {
     body: JSON.stringify({ card_ids: cardIds }),
   }),
   deleteInboxItem: (itemId: number) => req<{ ok: boolean }>(`/api/inbox/${itemId}`, { method: "DELETE" }),
+
+  listApprovals: () => req<PendingApproval[]>("/api/approvals"),
+  resolveApproval: (approvalId: string, approved: boolean) =>
+    req<{ ok: boolean; approved: boolean }>(`/api/approvals/${approvalId}`, {
+      method: "POST",
+      body: JSON.stringify({ approved }),
+    }),
+  cancelActiveTask: (taskKey: string) =>
+    req<{ ok: boolean; cancelled: boolean }>(`/api/tasks/${encodeURIComponent(taskKey)}/cancel`, {
+      method: "POST",
+    }),
+
+  getPermissionSettings: () => req<PermissionSettings>("/api/settings/permissions"),
+  savePermissionSettings: (approvalPolicy: "off" | "interactive_only" | "always") =>
+    req<PermissionSettings>("/api/settings/permissions", {
+      method: "PUT",
+      body: JSON.stringify({ approval_policy: approvalPolicy }),
+    }),
+
+  listMCPServers: () => req<MCPServer[]>("/api/mcp/servers"),
+  createMCPServer: (body: { name: string; command: string; args?: string[]; env?: Record<string, string>; enabled?: boolean }) =>
+    req<MCPServer>("/api/mcp/servers", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  deleteMCPServer: (serverId: number) =>
+    req<{ ok: boolean }>(`/api/mcp/servers/${serverId}`, { method: "DELETE" }),
+  toggleMCPServer: (serverId: number) =>
+    req<MCPServer>(`/api/mcp/servers/${serverId}/toggle`, { method: "POST" }),
+
+  listSchedules: () => req<ScheduledJob[]>("/api/schedules"),
+  createSchedule: (body: {
+    project_id: number;
+    name: string;
+    prompt?: string;
+    job_type: "agent_prompt" | "rag_reindex";
+    interval_seconds: number;
+    enabled?: boolean;
+  }) =>
+    req<ScheduledJob>("/api/schedules", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  updateSchedule: (jobId: number, patch: Partial<ScheduledJob>) =>
+    req<ScheduledJob>(`/api/schedules/${jobId}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  deleteSchedule: (jobId: number) =>
+    req<{ ok: boolean }>(`/api/schedules/${jobId}`, { method: "DELETE" }),
+  runScheduleNow: (jobId: number) =>
+    req<ScheduledJob>(`/api/schedules/${jobId}/run`, { method: "POST" }),
+
+  indexProjectRag: (projectId: number) =>
+    req<{ indexed_files: number; skipped_files: number; total_chunks: number }>(`/api/projects/${projectId}/rag/index`, {
+      method: "POST",
+    }),
+  searchProjectRag: (projectId: number, query: string, limit = 5) =>
+    req<RagSearchHit[]>(`/api/projects/${projectId}/rag/search`, {
+      method: "POST",
+      body: JSON.stringify({ query, limit }),
+    }),
+  listProjectRagDocuments: (projectId: number) =>
+    req<RagDocument[]>(`/api/projects/${projectId}/rag/documents`),
 };
 
 export const listLLMProviders = () => req<import("./types").LLMProvider[]>("/api/llm/providers");
@@ -274,4 +357,13 @@ export const scanProjectKnowledge = (projectId: number) =>
   req<ProjectKnowledge>(`/api/projects/${projectId}/knowledge/scan`, {
     method: "POST",
   });
+
+export type { PendingApproval } from "./types";
+
+export const listApprovals = () => api.listApprovals();
+
+export const resolveApproval = (approvalId: string, approved: boolean) => api.resolveApproval(approvalId, approved);
+
+export const cancelActiveTask = (taskKey: string) => api.cancelActiveTask(taskKey);
+
 

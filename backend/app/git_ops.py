@@ -458,6 +458,9 @@ def ensure_parent_worktree(card_id: int) -> Path:
             raise ValueError(f"Project {root['project_id']} not found")
 
     repo_root = Path(proj["path"]).resolve()
+    workspace_type = proj["workspace_type"] if "workspace_type" in proj.keys() else "git"
+    if workspace_type == "general":
+        return repo_root
     with _repo_lock(repo_root):
         return _ensure_parent_worktree_locked(card_id, root, repo_root)
 
@@ -645,10 +648,14 @@ def _scope_worktree_to_project(worktree_path: Path, project_path: Path) -> Path:
 def resolve_card_workspace(project_id: int, card_id: int | None) -> Path:
     """Return the card's isolated worktree path (lazily creating it if needed), or the main project path."""
     with get_conn() as conn:
-        proj = conn.execute("SELECT path FROM projects WHERE id = ?", (project_id,)).fetchone()
+        proj = conn.execute("SELECT path, workspace_type FROM projects WHERE id = ?", (project_id,)).fetchone()
         if not proj:
             raise ValueError(f"Project {project_id} not found")
         repo_root = Path(proj["path"]).resolve()
+        workspace_type = proj["workspace_type"] if "workspace_type" in proj.keys() else "git"
+
+    if workspace_type == "general":
+        return repo_root
 
     if card_id is not None:
         root = get_root_card(card_id)
@@ -670,9 +677,12 @@ def auto_commit_subtask(card_id: int, title: str) -> str | None:
         return None
 
     with get_conn() as conn:
-        proj = conn.execute("SELECT path FROM projects WHERE id = ?", (root["project_id"],)).fetchone()
+        proj = conn.execute("SELECT path, workspace_type FROM projects WHERE id = ?", (root["project_id"],)).fetchone()
         if not proj:
             return None
+        workspace_type = proj["workspace_type"] if "workspace_type" in proj.keys() else "git"
+    if workspace_type == "general":
+        return None
     repo_root = Path(proj["path"]).resolve()
     if not repo_root.exists():
         return None
@@ -763,6 +773,20 @@ def inspect_card_diff(card_id: int) -> dict[str, Any]:
 
     root = get_root_card(card_id)
     assert root is not None
+    workspace_type = proj["workspace_type"] if "workspace_type" in proj.keys() else "git"
+    if workspace_type == "general":
+        return {
+            "is_git": False,
+            "editable": True,
+            "is_root_card": card["parent_card_id"] is None,
+            "root_card_id": root["id"],
+            "branch_name": None,
+            "base_branch": None,
+            "commit_sha": None,
+            "has_origin": False,
+            "commits": [],
+            "files": [],
+        }
     repo_root = Path(proj["path"]).resolve()
     wt_str = root.get("worktree_path")
     inspect_root = Path(wt_str).resolve() if (wt_str and Path(wt_str).exists()) else repo_root

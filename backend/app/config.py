@@ -22,6 +22,10 @@ class Settings(BaseSettings):
     git_https_token: str = ""
     git_command_timeout: int = 120
     run_command_timeout: int = 120
+    qdrant_url: str = ""
+    embedding_base_url: str = ""
+    embedding_model: str = "local-embed"
+    rag_collection: str = "local_forge_docs"
 
     @property
     def db_path(self) -> Path:

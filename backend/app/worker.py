@@ -488,6 +488,12 @@ async def _execute_job(job: dict[str, Any]) -> None:
         job_info["stage"],
         provider_name,
     )
+    from .scheduler import cancel_registry
+
+    current_task = asyncio.current_task()
+    task_key = f"card:{card_id}"
+    if current_task is not None:
+        cancel_registry.register(task_key, current_task)
     await acquire_agent_busy(card["project_id"], card_id)
     await emit({"type": "queue_updated", "data": {}})
     try:
@@ -514,6 +520,17 @@ async def _execute_job(job: dict[str, Any]) -> None:
                 job_info["stage"],
                 after_status,
             )
+    except asyncio.CancelledError:
+        logger.info("Worker job cancelled by user: card #%s (%s)", card_id, job_info["title"])
+        now = utc_now()
+        with get_conn() as conn:
+            cur = conn.execute(
+                "UPDATE cards SET status = 'on_deck', updated_at = ? WHERE id = ? AND status = 'in_progress'",
+                (now, card_id),
+            )
+            moved = cur.rowcount > 0
+        if moved:
+            await emit({"type": "card_updated", "data": {"id": card_id, "status": "on_deck"}})
     except Exception as exc:
         logger.exception(
             "Worker job failed: card #%s (%s) stage=%s",
@@ -540,6 +557,7 @@ async def _execute_job(job: dict[str, Any]) -> None:
             )
             await emit({"type": "error", "data": f"Card #{card_id} ({job_info['stage_label']}) failed: {exc}"})
     finally:
+        cancel_registry.unregister(task_key, current_task)
         if override_token is not None:
             _override_provider_id.reset(override_token)
         _active_jobs.pop(card_id, None)

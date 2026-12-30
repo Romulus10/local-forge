@@ -838,7 +838,20 @@ def get_queue_stats() -> dict[str, Any]:
 
 
 def _msg_char_len(msg: dict[str, Any]) -> int:
-    total = len(str(msg.get("content") or ""))
+    content = msg.get("content")
+    if isinstance(content, list):
+        total = 0
+        for part in content:
+            if not isinstance(part, dict):
+                total += len(str(part))
+            elif part.get("type") == "text":
+                total += len(str(part.get("text") or ""))
+            elif part.get("type") == "image_url":
+                total += 1000
+            else:
+                total += len(json.dumps(part))
+    else:
+        total = len(str(content or ""))
     if msg.get("tool_calls"):
         total += len(json.dumps(msg["tool_calls"]))
     return total
@@ -871,7 +884,10 @@ def compact_messages_for_ctx(
     for idx in tool_indices[:-2]:
         if total_chars <= char_budget:
             break
-        old = str(compacted[idx].get("content") or "")
+        raw_content = compacted[idx].get("content")
+        if isinstance(raw_content, list):
+            continue
+        old = str(raw_content or "")
         if len(old) > 280:
             short = old[:240].rstrip() + "\n...(earlier tool output compacted to fit context)"
             total_chars -= len(old) - len(short)
@@ -883,7 +899,23 @@ def compact_messages_for_ctx(
         for idx in range(start_idx, len(compacted) - 2):
             if total_chars <= char_budget:
                 break
-            old = str(compacted[idx].get("content") or "")
+            raw_content = compacted[idx].get("content")
+            if isinstance(raw_content, list):
+                new_parts: list[Any] = []
+                for part in raw_content:
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        txt = str(part.get("text") or "")
+                        if len(txt) > 400:
+                            short = txt[:320].rstrip() + "\n...(compacted to fit context)"
+                            total_chars -= len(txt) - len(short)
+                            new_parts.append({**part, "text": short})
+                        else:
+                            new_parts.append(part)
+                    else:
+                        new_parts.append(part)
+                compacted[idx]["content"] = new_parts
+                continue
+            old = str(raw_content or "")
             if len(old) > 400:
                 short = old[:320].rstrip() + "\n...(compacted to fit context)"
                 total_chars -= len(old) - len(short)

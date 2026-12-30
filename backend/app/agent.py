@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any, Callable, Coroutine
 
 from .config import settings
-from .db import get_conn, utc_now
+from .db import get_conn, get_project_workspace_type, utc_now
 from .git_ops import (
     abort_merge,
     auto_commit_subtask,
@@ -115,15 +115,16 @@ def _save_message(
     role: str,
     content: str,
     tool_calls_json: str | None = None,
+    attachments_json: str | None = None,
 ) -> dict[str, Any]:
     now = utc_now()
     with get_conn() as conn:
         cur = conn.execute(
             """
-            INSERT INTO messages (project_id, card_id, role, content, tool_calls_json, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO messages (project_id, card_id, role, content, tool_calls_json, attachments_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (project_id, card_id, role, content, tool_calls_json, now),
+            (project_id, card_id, role, content, tool_calls_json, attachments_json, now),
         )
         msg_id = cur.lastrowid
     return {
@@ -133,12 +134,22 @@ def _save_message(
         "role": role,
         "content": content,
         "tool_calls_json": tool_calls_json,
+        "attachments_json": attachments_json,
         "created_at": now,
     }
 
 
-def _build_static_system_prompt(project_name: str, project_path: str) -> str:
+def _build_static_system_prompt(project_name: str, project_path: str, workspace_type: str = "git") -> str:
     """100% static per-project system prompt so llama.cpp can reuse prompt KV cache across turns."""
+    if workspace_type == "general":
+        return (
+            f"You are Local Forge, a concise, local-first multipurpose AI assistant working in general workspace '{project_name}' at {project_path}.\n"
+            "Use the provided tools (search_code, list_files, read_file, parse_document, search_knowledge_base, replace_in_file, write_file, run_command, lan_http_fetch, spawn_subagent, send_inbox_report, finish_task) to inspect, organize, analyze, and update files or documents.\n"
+            "This is a non-Git document/automation workspace; do not run Git commands unless the user explicitly asks.\n"
+            "Use search_knowledge_base to query indexed workspace documents and project memories, parse_document for CSV/JSON/Markdown/text documents, and lan_http_fetch only for local/LAN services.\n"
+            "Use send_inbox_report when you want to send a formal summary, blocker, or question to the user's Inbox.\n"
+            "Verify your results when appropriate, then call finish_task(summary) as soon as the job is complete."
+        )
     return (
         f"You are Local Forge, a concise, self-improving local coding agent working on project '{project_name}' at {project_path}.\n"
         "Use the provided tools (search_code, list_files, read_file, replace_in_file, write_file, run_command, send_inbox_report, finish_task) to inspect and modify code.\n"
@@ -152,8 +163,13 @@ def _build_static_system_prompt(project_name: str, project_path: str) -> str:
     )
 
 
-def _format_dynamic_context(ctx: dict[str, list[dict[str, Any]]]) -> str:
+def _format_dynamic_context(ctx: dict[str, list[dict[str, Any]]], rag_hits: list[dict[str, Any]] | None = None) -> str:
     parts: list[str] = []
+    if rag_hits:
+        parts.append("[Relevant Workspace Documents]")
+        for h in rag_hits:
+            src = h.get("source_path") or "document"
+            parts.append(f"- ({src}) {str(h.get('text') or '')[:350]}")
     if ctx["memories"]:
         parts.append("[Relevant Project Memories]")
         for m in ctx["memories"]:
@@ -182,12 +198,131 @@ def _parse_fallback_tool_call(text: str) -> tuple[str, dict[str, Any]] | None:
     return None
 
 
+_SUBAGENT_READ_ONLY_TOOLS = frozenset({
+    "list_files",
+    "read_file",
+    "search_code",
+    "parse_document",
+    "search_knowledge_base",
+    "finish_task",
+})
+
+
+async def _run_subagent(
+    project_id: int,
+    workspace_path: Path,
+    task: str,
+    workspace_type: str = "git",
+    max_steps: int = 6,
+) -> str:
+    """Run an isolated read-only subagent loop without writing to main chat messages."""
+    from .tool_registry import tool_registry
+
+    if not task or not task.strip():
+        return "Error: spawn_subagent requires a non-empty 'task'."
+
+    sub_tools = [
+        t for t in tool_registry.list_definitions(workspace_type)
+        if t.get("function", {}).get("name") in _SUBAGENT_READ_ONLY_TOOLS
+    ]
+    sub_messages: list[dict[str, Any]] = [
+        {
+            "role": "system",
+            "content": (
+                "You are a focused read-only research subagent for Local Forge. "
+                "Inspect the workspace with your read-only tools and return a concise, factual summary. "
+                "Call finish_task(summary) as soon as you have the answer."
+            ),
+        },
+        {"role": "user", "content": task.strip()},
+    ]
+
+    for _ in range(max_steps):
+        resp = await chat_completion(
+            sub_messages,
+            tools=sub_tools,
+            priority=Priority.NORMAL,
+            route_key="chat",
+        )
+        choice = resp["choices"][0]["message"]
+        content = choice.get("content") or ""
+        tool_calls = choice.get("tool_calls") or []
+        if not tool_calls and content:
+            fb = _parse_fallback_tool_call(content)
+            if fb:
+                tool_calls = [{"id": "sub_fb_1", "function": {"name": fb[0], "arguments": json.dumps(fb[1])}}]
+        if not tool_calls:
+            return content.strip() or "(Subagent returned empty summary.)"
+
+        finish_tc = next((tc for tc in tool_calls if tc["function"]["name"] == "finish_task"), None)
+        if finish_tc is not None:
+            raw_args = finish_tc["function"].get("arguments", "{}")
+            try:
+                f_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+            except Exception:
+                f_args = {}
+            summary = str(f_args.get("summary") or "").strip() or content.strip()
+            return summary or "(Subagent completed.)"
+
+        sub_messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
+        for tc in tool_calls:
+            fn_name = tc["function"]["name"]
+            if fn_name not in _SUBAGENT_READ_ONLY_TOOLS:
+                res = f"Error: subagent tool '{fn_name}' is not permitted (read-only)."
+            else:
+                raw_args = tc["function"].get("arguments", "{}")
+                try:
+                    args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                    if not isinstance(args, dict):
+                        res = f"Error: expected JSON object for {fn_name}."
+                    elif tool_registry.get(fn_name) is not None:
+                        res = await tool_registry.execute(workspace_path, fn_name, args, project_id, None)
+                    else:
+                        res = await asyncio.to_thread(execute_tool, workspace_path, fn_name, args, project_id, None)
+                except Exception as exc:
+                    res = f"Tool error ({fn_name}): {exc}"
+            sub_messages.append({
+                "role": "tool",
+                "tool_call_id": tc.get("id", "sub_call_1"),
+                "content": res[:2400],
+            })
+    return "Subagent reached step limit without finishing."
+
+
+def _build_user_message_content(
+    dynamic_prefix: str,
+    user_text: str,
+    attachments: list[dict[str, Any]] | None,
+) -> str | list[dict[str, Any]]:
+    text_parts = [f"{dynamic_prefix}{user_text}"]
+    image_parts: list[dict[str, Any]] = []
+    for att in attachments or []:
+        name = str(att.get("name") or "attachment")
+        mime = str(att.get("mime_type") or "")
+        text_content = att.get("text_content")
+        data_url = att.get("data_url")
+        if mime.startswith("image/") and data_url:
+            image_parts.append({"type": "image_url", "image_url": {"url": str(data_url)}})
+        elif isinstance(text_content, str) and text_content:
+            text_parts.append(f"\n[Attached file: {name}]\n{text_content[:8000]}")
+    combined_text = "\n".join(text_parts)
+    if image_parts:
+        return [{"type": "text", "text": combined_text}, *image_parts]
+    return combined_text
+
+
 async def run_agent_turn(
     project_id: int,
     card_id: int | None,
     user_text: str,
     used_skill_ids: list[int] | None = None,
+    attachments: list[dict[str, Any]] | None = None,
 ) -> str:
+    from .mcp_client import mcp_manager
+    from .permissions import approval_manager, get_tool_tier, requires_approval
+    from .rag import search_documents
+    from .tool_registry import tool_registry
+
     route_key = "in_progress" if card_id is not None else "chat"
     target = resolve_llm_target(route_key)
     if not target.ctx_explicit and (target.is_local_default or is_local_url(target.base_url)):
@@ -202,6 +337,7 @@ async def run_agent_turn(
             raise ValueError(f"Project {project_id} not found")
         project_name = proj["name"]
         project_path = Path(proj["path"])
+        workspace_type = proj["workspace_type"] if "workspace_type" in proj.keys() else "git"
 
         history_rows = conn.execute(
             """
@@ -213,7 +349,18 @@ async def run_agent_turn(
         ).fetchall()
 
     workspace_path = resolve_card_workspace(project_id, card_id)
-    user_msg = _save_message(project_id, card_id, "user", user_text)
+    att_meta = None
+    if attachments:
+        att_meta = json.dumps([
+            {
+                "name": str(a.get("name") or "file"),
+                "mime_type": str(a.get("mime_type") or ""),
+                **({"data_url": a["data_url"]} if str(a.get("mime_type") or "").startswith("image/") and a.get("data_url") else {}),
+                **({"preview": str(a["text_content"])[:200]} if a.get("text_content") else {}),
+            }
+            for a in attachments
+        ])
+    user_msg = _save_message(project_id, card_id, "user", user_text, attachments_json=att_meta)
     await emit({"type": "message", "data": user_msg})
 
     ctx = await asyncio.to_thread(
@@ -224,10 +371,16 @@ async def run_agent_turn(
             if s["id"] not in used_skill_ids:
                 used_skill_ids.append(s["id"])
 
+    rag_hits: list[dict[str, Any]] = []
+    try:
+        rag_hits = await search_documents(project_id, user_text, limit=3)
+    except Exception:
+        rag_hits = []
+
     from .knowledge import get_project_brief
     brief = await asyncio.to_thread(get_project_brief, project_id, budget.brief_max_chars)
-    system_prompt = _build_static_system_prompt(project_name, str(project_path))
-    dynamic_prefix = _format_dynamic_context(ctx)
+    system_prompt = _build_static_system_prompt(project_name, str(project_path), workspace_type=workspace_type)
+    dynamic_prefix = _format_dynamic_context(ctx, rag_hits=rag_hits)
     if brief:
         dynamic_prefix = f"Project Brief:\n{brief}\n\n{dynamic_prefix}"
 
@@ -235,7 +388,15 @@ async def run_agent_turn(
     for r in reversed(history_rows):
         if r["role"] in ("user", "assistant"):
             llm_messages.append({"role": r["role"], "content": r["content"]})
-    llm_messages.append({"role": "user", "content": f"{dynamic_prefix}{user_text}"})
+    llm_messages.append({"role": "user", "content": _build_user_message_content(dynamic_prefix, user_text, attachments)})
+
+    tools = tool_registry.list_definitions(workspace_type)
+    try:
+        mcp_tools = await mcp_manager.list_all_tools()
+        if mcp_tools:
+            tools = [*tools, *mcp_tools]
+    except Exception:
+        pass
 
     final_reply = ""
     transcript_parts = [f"User: {user_text}"]
@@ -244,6 +405,8 @@ async def run_agent_turn(
 
     prio = Priority.HIGH if card_id is None else Priority.NORMAL
     max_steps = settings.max_agent_steps
+    custom_tiers = tool_registry.tier_map()
+    is_interactive = card_id is None
 
     async def _on_token(delta: str) -> None:
         await emit({"type": "token", "data": {"project_id": project_id, "card_id": card_id, "delta": delta}})
@@ -261,7 +424,7 @@ async def run_agent_turn(
                 })
             resp = await chat_completion(
                 llm_messages,
-                tools=TOOL_DEFINITIONS,
+                tools=tools,
                 priority=prio,
                 on_token=_on_token,
                 route_key="in_progress" if card_id is not None else "chat",
@@ -317,8 +480,26 @@ async def run_agent_turn(
 
                 if args_error is not None:
                     result = args_error
+                elif requires_approval(fn_name, is_interactive=is_interactive, custom_tiers=custom_tiers):
+                    tier = get_tool_tier(fn_name, custom_tiers)
+                    approved = await approval_manager.request_approval(
+                        fn_name,
+                        args,
+                        tier,
+                        broadcaster=emit,
+                        context={"project_id": project_id, "card_id": card_id},
+                    )
+                    if not approved:
+                        result = f"Tool execution denied by user or timed out: {fn_name}"
+                    else:
+                        result = await _dispatch_agent_tool(
+                            workspace_path, fn_name, args, project_id, card_id, workspace_type
+                        )
                 else:
-                    result = await asyncio.to_thread(execute_tool, workspace_path, fn_name, args, project_id, card_id)
+                    result = await _dispatch_agent_tool(
+                        workspace_path, fn_name, args, project_id, card_id, workspace_type
+                    )
+
                 tool_msg = _save_message(project_id, card_id, "tool", f"[{fn_name}] {result[:1500]}")
                 await emit({"type": "message", "data": tool_msg})
                 if fn_name == "send_inbox_report":
@@ -334,10 +515,40 @@ async def run_agent_turn(
             final_reply = "Reached maximum agent steps for this turn."
             msg = _save_message(project_id, card_id, "assistant", final_reply)
             await emit({"type": "message", "data": msg})
+    except asyncio.CancelledError:
+        cancel_msg = _save_message(project_id, card_id, "assistant", "(Turn cancelled by user)")
+        await emit({"type": "message", "data": cancel_msg})
+        raise
     finally:
         await release_agent_busy(project_id, card_id)
 
     return "\n".join(transcript_parts)
+
+
+async def _dispatch_agent_tool(
+    workspace_path: Path,
+    fn_name: str,
+    args: dict[str, Any],
+    project_id: int,
+    card_id: int | None,
+    workspace_type: str,
+) -> str:
+    """Dispatch tool calls preserving app.agent.execute_tool patching compatibility for built-ins."""
+    from .mcp_client import mcp_manager
+    from .tool_registry import tool_registry
+
+    if fn_name == "spawn_subagent":
+        return await _run_subagent(
+            project_id=project_id,
+            workspace_path=workspace_path,
+            task=str(args.get("task") or ""),
+            workspace_type=workspace_type,
+        )
+    if mcp_manager.has_tool(fn_name):
+        return await mcp_manager.call_tool(fn_name, args)
+    if tool_registry.get(fn_name) is not None:
+        return await tool_registry.execute(workspace_path, fn_name, args, project_id, card_id)
+    return await asyncio.to_thread(execute_tool, workspace_path, fn_name, args, project_id, card_id)
 
 
 async def _run_deterministic_verify(project_id: int, card_id: int, verify_cmd: str) -> tuple[bool, str]:
@@ -740,9 +951,12 @@ async def execute_kanban_card(card: Any) -> None:
         except Exception:
             return None
 
-    # Provision (or reuse) the top-level parent's Git branch
+    workspace_type = get_project_workspace_type(project_id)
+    is_general = workspace_type == "general"
+
+    # Provision (or reuse) the top-level parent's Git branch (or return project folder for general workspaces)
     repo_path = await asyncio.to_thread(ensure_parent_branch, card_id)
-    before_head = await asyncio.to_thread(_get_head_sha, repo_path)
+    before_head = None if is_general else await asyncio.to_thread(_get_head_sha, repo_path)
     await emit({"type": "card_updated", "data": {"id": card_id, "status": "in_progress"}})
 
     desc = card["description"] or "No extra details."
@@ -796,7 +1010,7 @@ async def execute_kanban_card(card: Any) -> None:
         prompt = f"Execute Kanban task: {card['title']}\n\nDetails:\n{desc}{retriage_ctx}{preflight_ctx}{resume_ctx}"
         transcript = await run_agent_turn(project_id, card_id, prompt, used_skill_ids=used_skills)
 
-    max_review_passes = max(0, settings.execution_review_passes)
+    max_review_passes = 0 if is_general else max(0, settings.execution_review_passes)
     if max_review_passes > 0:
         from .worker import update_current_job_label
 
@@ -900,116 +1114,113 @@ async def execute_kanban_card(card: Any) -> None:
                 except Exception:
                     pass
 
-    # Final pre-review gate: automated checks + stub scan + fresh-context LLM review
-    max_gate_retries = 5
-    last_failure_sig = ""
-    identical_failure_count = 0
-    for gate_attempt in range(1, max_gate_retries + 2):
-        from .worker import update_current_job_label
+    # Final pre-review gate: automated checks + stub scan + fresh-context LLM review (Git workspaces only)
+    if not is_general:
+        max_gate_retries = 5
+        last_failure_sig = ""
+        identical_failure_count = 0
+        for gate_attempt in range(1, max_gate_retries + 2):
+            from .worker import is_execution_enabled, update_current_job_label
 
-        # Respect user pause / status change between gate iterations
-        with get_conn() as conn:
-            card_row = conn.execute("SELECT status FROM cards WHERE id = ?", (card_id,)).fetchone()
-            try:
-                proj_row = conn.execute("SELECT execution_enabled FROM projects WHERE id = ?", (project_id,)).fetchone()
-            except Exception:
-                proj_row = None
-        if (proj_row and not proj_row["execution_enabled"]) or (card_row and card_row["status"] != "in_progress"):
-            break
+            # Respect user pause / status change between gate iterations
+            with get_conn() as conn:
+                card_row = conn.execute("SELECT status FROM cards WHERE id = ?", (card_id,)).fetchone()
+            if not is_execution_enabled() or (card_row and card_row["status"] != "in_progress"):
+                break
 
-        await update_current_job_label(card_id, f"Execution (Pre-Review Gate {gate_attempt}/{max_gate_retries + 1})")
-        check_results = await asyncio.to_thread(_run_automated_checks, repo_path)
+            await update_current_job_label(card_id, f"Execution (Pre-Review Gate {gate_attempt}/{max_gate_retries + 1})")
+            check_results = await asyncio.to_thread(_run_automated_checks, repo_path)
 
-        _, gate_diff = await asyncio.to_thread(
-            lambda p: (
-                "",
-                __import__("subprocess").run(
-                    ["git", "diff", "HEAD"], cwd=p, capture_output=True, text=True, timeout=settings.git_command_timeout
-                ).stdout.strip(),
-            ),
-            repo_path,
-        )
-        stub_check = _scan_diff_for_stubs(gate_diff)
-        check_results.append(stub_check)
-        checks_passed = all(c["passed"] for c in check_results)
-
-        llm_review = await _run_fresh_llm_review(card["title"], desc, gate_diff, check_results)
-        gate_passed = checks_passed and llm_review["passed"]
-
-        pre_review_report = {
-            "passed": gate_passed,
-            "attempts": gate_attempt,
-            "checks": check_results,
-            "llm_review": llm_review,
-            "updated_at": utc_now(),
-        }
-        with get_conn() as conn:
-            conn.execute(
-                "UPDATE cards SET pre_review_report_json = ? WHERE id = ?",
-                (json.dumps(pre_review_report), card_id),
+            _, gate_diff = await asyncio.to_thread(
+                lambda p: (
+                    "",
+                    __import__("subprocess").run(
+                        ["git", "diff", "HEAD"], cwd=p, capture_output=True, text=True, timeout=settings.git_command_timeout
+                    ).stdout.strip(),
+                ),
+                repo_path,
             )
+            stub_check = _scan_diff_for_stubs(gate_diff)
+            check_results.append(stub_check)
+            checks_passed = all(c["passed"] for c in check_results)
 
-        gate_status = "PASS" if gate_passed else "FAIL"
-        g_msg = _save_message(
-            project_id,
-            card_id,
-            "tool",
-            f"[pre-review gate {gate_attempt}/{max_gate_retries + 1}: {gate_status}] {llm_review.get('summary', '')}",
-        )
-        await emit({"type": "message", "data": g_msg})
+            llm_review = await _run_fresh_llm_review(card["title"], desc, gate_diff, check_results)
+            gate_passed = checks_passed and llm_review["passed"]
 
-        review_errored = bool(llm_review.get("review_error"))
-        if gate_passed or gate_attempt > max_gate_retries:
-            break
-        if checks_passed and review_errored:
-            logger.warning(
-                "Stopping pre-review gate for card #%s after reviewer error without invoking coding agent: %s",
+            pre_review_report = {
+                "passed": gate_passed,
+                "attempts": gate_attempt,
+                "checks": check_results,
+                "llm_review": llm_review,
+                "updated_at": utc_now(),
+            }
+            with get_conn() as conn:
+                conn.execute(
+                    "UPDATE cards SET pre_review_report_json = ? WHERE id = ?",
+                    (json.dumps(pre_review_report), card_id),
+                )
+
+            gate_status = "PASS" if gate_passed else "FAIL"
+            g_msg = _save_message(
+                project_id,
                 card_id,
-                llm_review.get("summary") or "LLM review unavailable",
+                "tool",
+                f"[pre-review gate {gate_attempt}/{max_gate_retries + 1}: {gate_status}] {llm_review.get('summary', '')}",
             )
-            break
+            await emit({"type": "message", "data": g_msg})
 
-        code_review_issues = [] if review_errored else (llm_review.get("issues") or [])
+            review_errored = bool(llm_review.get("review_error"))
+            if gate_passed or gate_attempt > max_gate_retries:
+                break
+            if checks_passed and review_errored:
+                logger.warning(
+                    "Stopping pre-review gate for card #%s after reviewer error without invoking coding agent: %s",
+                    card_id,
+                    llm_review.get("summary") or "LLM review unavailable",
+                )
+                break
 
-        # Anti-spinning: detect repeated identical failures
-        failure_sig = "|".join(
-            f"{c['name']}:{c['output'][-200:]}" for c in check_results if not c["passed"]
-        ) + "|" + "|".join(code_review_issues)
-        if failure_sig == last_failure_sig:
-            identical_failure_count += 1
-        else:
-            last_failure_sig = failure_sig
-            identical_failure_count = 1
+            code_review_issues = [] if review_errored else (llm_review.get("issues") or [])
 
-        failed_checks_txt = "\n".join(
-            f"- {c['name']} (`{c['command']}`):\n{c['output'][-800:]}"
-            for c in check_results
-            if not c["passed"]
-        )
-        issues_txt = "\n".join(f"- {i}" for i in code_review_issues)
+            # Anti-spinning: detect repeated identical failures
+            failure_sig = "|".join(
+                f"{c['name']}:{c['output'][-200:]}" for c in check_results if not c["passed"]
+            ) + "|" + "|".join(code_review_issues)
+            if failure_sig == last_failure_sig:
+                identical_failure_count += 1
+            else:
+                last_failure_sig = failure_sig
+                identical_failure_count = 1
 
-        if identical_failure_count >= 3:
-            await asyncio.sleep(2)
-            fix_instructions = (
-                f"ROOT-CAUSE RE-APPROACH (identical failure repeated {identical_failure_count} times):\n"
-                "Stop repeating the same edit. Step back, re-read the failing files and tests from scratch, "
-                "identify the underlying root cause, and try a fundamentally different fix.\n\n"
-                + (f"Failed Automated Checks:\n{failed_checks_txt}\n\n" if failed_checks_txt else "")
-                + (f"Code Review Issues:\n{issues_txt}\n\n" if issues_txt else "")
+            failed_checks_txt = "\n".join(
+                f"- {c['name']} (`{c['command']}`):\n{c['output'][-800:]}"
+                for c in check_results
+                if not c["passed"]
             )
-        else:
-            fix_instructions = (
-                f"Pre-review gate failed (attempt {gate_attempt}/{max_gate_retries + 1}). "
-                "Please fix the following issues before this task can move to Reviewing:\n\n"
-                + (f"Failed Automated Checks:\n{failed_checks_txt}\n\n" if failed_checks_txt else "")
-                + (f"Code Review Issues:\n{issues_txt}\n\n" if issues_txt else "")
-                + "Fix all reported issues and verify your changes."
-            )
-        gate_fix_transcript = await run_agent_turn(project_id, card_id, fix_instructions, used_skill_ids=used_skills)
-        transcript += "\n" + gate_fix_transcript
+            issues_txt = "\n".join(f"- {i}" for i in code_review_issues)
 
-    # Auto-commit completed subtask changes onto the parent worktree branch
-    commit_sha = await asyncio.to_thread(auto_commit_subtask, card_id, card["title"])
+            if identical_failure_count >= 3:
+                await asyncio.sleep(2)
+                fix_instructions = (
+                    f"ROOT-CAUSE RE-APPROACH (identical failure repeated {identical_failure_count} times):\n"
+                    "Stop repeating the same edit. Step back, re-read the failing files and tests from scratch, "
+                    "identify the underlying root cause, and try a fundamentally different fix.\n\n"
+                    + (f"Failed Automated Checks:\n{failed_checks_txt}\n\n" if failed_checks_txt else "")
+                    + (f"Code Review Issues:\n{issues_txt}\n\n" if issues_txt else "")
+                )
+            else:
+                fix_instructions = (
+                    f"Pre-review gate failed (attempt {gate_attempt}/{max_gate_retries + 1}). "
+                    "Please fix the following issues before this task can move to Reviewing:\n\n"
+                    + (f"Failed Automated Checks:\n{failed_checks_txt}\n\n" if failed_checks_txt else "")
+                    + (f"Code Review Issues:\n{issues_txt}\n\n" if issues_txt else "")
+                    + "Fix all reported issues and verify your changes."
+                )
+            gate_fix_transcript = await run_agent_turn(project_id, card_id, fix_instructions, used_skill_ids=used_skills)
+            transcript += "\n" + gate_fix_transcript
+
+    # Auto-commit completed subtask changes onto the parent worktree branch (Git workspaces only)
+    commit_sha = None if is_general else await asyncio.to_thread(auto_commit_subtask, card_id, card["title"])
     if commit_sha:
         c_msg = _save_message(project_id, card_id, "tool", f"[git worktree commit] {commit_sha} — task(#{card_id}): {card['title']}")
         await emit({"type": "message", "data": c_msg})
@@ -1028,10 +1239,14 @@ async def execute_kanban_card(card: Any) -> None:
             return True, "Agent reported a blocker or failure without modifying any files"
         return False, None
 
-    after_head = await asyncio.to_thread(_get_head_sha, repo_path)
-    made_changes = bool(commit_sha) or (
+    after_head = None if is_general else await asyncio.to_thread(_get_head_sha, repo_path)
+    made_changes = is_general or bool(commit_sha) or (
         before_head is not None and after_head is not None and after_head != before_head
     )
+    if is_general:
+        is_failure, failure_reason = _detect_no_change_failure(transcript, verify_passed)
+        if is_failure:
+            made_changes = False
     if not made_changes:
         is_failure, failure_reason = _detect_no_change_failure(transcript, verify_passed)
         if is_failure:
@@ -1163,7 +1378,7 @@ async def _resolve_merge_conflicts_with_agent(
         resp = await chat_completion(
             messages=messages,
             tools=TOOL_DEFINITIONS,
-            priority=Priority.CODING,
+            priority=Priority.NORMAL,
             route_key="reviewing",
         )
         msg = resp["choices"][0]["message"]
@@ -1194,6 +1409,38 @@ async def ship_kanban_card(card: dict[str, Any]) -> None:
     project_id = card["project_id"]
 
     try:
+        if get_project_workspace_type(project_id) == "general":
+            now = utc_now()
+            ship_comment = "[Ship] Completed general workspace task (no Git push required)."
+            with get_conn() as conn:
+                conn.execute(
+                    "UPDATE cards SET status = 'done', updated_at = ? WHERE id = ? AND status = 'shipping'",
+                    (now, card_id),
+                )
+                child_rows = conn.execute(
+                    "SELECT id FROM cards WHERE parent_card_id = ? AND status = 'reviewing'",
+                    (card_id,),
+                ).fetchall()
+                shipped_children = [r["id"] for r in child_rows]
+                if shipped_children:
+                    conn.execute(
+                        "UPDATE cards SET status = 'done', updated_at = ? WHERE parent_card_id = ? AND status = 'reviewing'",
+                        (now, card_id),
+                    )
+                comment_id = conn.execute(
+                    "INSERT INTO card_comments (card_id, author, body, created_at) VALUES (?, 'agent', ?, ?)",
+                    (card_id, ship_comment, now),
+                ).lastrowid
+            inbox_item = create_inbox_item(
+                project_id, card_id, "report", f"Shipped: {card['title']}", ship_comment
+            )
+            await emit({"type": "card_updated", "data": {"id": card_id, "status": "done"}})
+            for child_id in shipped_children:
+                await emit({"type": "card_updated", "data": {"id": child_id, "status": "done"}})
+            await emit({"type": "comment_added", "data": {"id": comment_id, "card_id": card_id, "author": "agent", "body": ship_comment, "created_at": now}})
+            await emit({"type": "inbox_updated", "data": inbox_item})
+            return
+
         root_info = await asyncio.to_thread(get_root_card, card_id)
         repo_path = await asyncio.to_thread(ensure_parent_branch, card_id)
         root_info = await asyncio.to_thread(get_root_card, card_id)
