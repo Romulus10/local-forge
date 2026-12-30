@@ -49,11 +49,14 @@ async def _generate_branch_slug_llm(title: str, description: str = "") -> str | 
         prompt += f"\nDescription: {description.strip()[:400]}"
 
     try:
-        resp = await chat_completion(
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.1,
-            max_tokens=32,
-            wait_timeout=15.0,
+        resp = await asyncio.wait_for(
+            chat_completion(
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.1,
+                max_tokens=32,
+                wait_timeout=2.0,
+            ),
+            timeout=2.0,
         )
         raw = (resp.get("content") or "").strip().splitlines()[0].strip("`\"' ")
         slug = _slugify(raw)[:30].strip("-")
