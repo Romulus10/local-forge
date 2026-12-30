@@ -624,6 +624,20 @@ async def kanban_worker_loop() -> None:
         try:
             jobs = await _next_eligible_jobs()
             for job in jobs:
+                card_id = job["card"]["id"]
+                if card_id in _active_jobs:
+                    continue
+                _active_jobs[card_id] = {
+                    "card_id": card_id,
+                    "project_id": job["card"]["project_id"],
+                    "title": job["card"]["title"],
+                    "stage": job["stage"],
+                    "stage_label": job["stage_label"],
+                    "provider_id": job["provider_key"] if isinstance(job["provider_key"], int) else None,
+                    "provider_key": job["provider_key"],
+                    "provider_name": job["provider_name"],
+                    "started_at": utc_now(),
+                }
                 task = asyncio.create_task(_execute_job(job))
                 running_tasks.add(task)
                 dispatched = True

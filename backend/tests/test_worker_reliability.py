@@ -883,3 +883,66 @@ async def test_provider_max_concurrency_two_with_project_mutating_serialization(
     assert all(j["provider_key"] == p1 for j in jobs)
     assert mut_p1_b not in {j["card"]["id"] for j in jobs}
     assert triage_p1 not in {j["card"]["id"] for j in jobs}
+
+
+@pytest.mark.asyncio
+async def test_kanban_worker_loop_pre_registers_active_jobs_for_max_concurrency_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker.reset_retry_state()
+    worker._active_jobs.clear()
+    now = utc_now()
+    with get_conn() as conn:
+        conn.execute("DELETE FROM llm_routes")
+        conn.execute("DELETE FROM llm_providers")
+        conn.execute(
+            """
+            INSERT INTO llm_providers
+            (name, base_url, api_key, default_model, ctx_size, max_concurrency, is_default, created_at, updated_at)
+            VALUES ('LocalOne', 'http://localhost:11434/v1', '', 'm1', 8192, 1, 1, ?, ?)
+            """,
+            (now, now),
+        )
+        for i in range(3):
+            conn.execute(
+                "INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at) VALUES (1, ?, '', 'triage', ?, ?, ?)",
+                (f"Triage {i}", 3 - i, now, now),
+            )
+
+    from app import llm
+
+    monkeypatch.setattr(llm, "is_llm_ready", lambda: True)
+    monkeypatch.setattr(worker, "recover_interrupted_work", lambda: [])
+
+    dispatched_ids: list[int] = []
+    release_job = asyncio.Event()
+
+    async def slow_execute_job(job: dict) -> None:
+        dispatched_ids.append(job["card"]["id"])
+        await release_job.wait()
+        worker._active_jobs.pop(job["card"]["id"], None)
+
+    monkeypatch.setattr(worker, "_execute_job", slow_execute_job)
+
+    sleep_calls = 0
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(_delay: float) -> None:
+        nonlocal sleep_calls
+        sleep_calls += 1
+        await real_sleep(0)
+        if sleep_calls >= 2:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(worker.asyncio, "sleep", fake_sleep)
+
+    with pytest.raises(asyncio.CancelledError):
+        await worker.kanban_worker_loop()
+
+    assert len(dispatched_ids) == 1
+    assert len(worker._active_jobs) == 1
+
+    release_job.set()
+    await real_sleep(0)
+    worker._active_jobs.clear()
+
