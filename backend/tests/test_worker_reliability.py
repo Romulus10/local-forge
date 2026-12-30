@@ -909,6 +909,7 @@ async def test_kanban_worker_loop_pre_registers_active_jobs_for_max_concurrency_
                 (f"Triage {i}", 3 - i, now, now),
             )
 
+    import asyncio
     from app import llm
 
     monkeypatch.setattr(llm, "is_llm_ready", lambda: True)
