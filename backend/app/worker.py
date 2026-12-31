@@ -521,16 +521,22 @@ async def _execute_job(job: dict[str, Any]) -> None:
                 after_status,
             )
     except asyncio.CancelledError:
-        logger.info("Worker job cancelled by user: card #%s (%s)", card_id, job_info["title"])
-        now = utc_now()
-        with get_conn() as conn:
-            cur = conn.execute(
-                "UPDATE cards SET status = 'on_deck', updated_at = ? WHERE id = ? AND status = 'in_progress'",
-                (now, card_id),
-            )
-            moved = cur.rowcount > 0
-        if moved:
-            await emit({"type": "card_updated", "data": {"id": card_id, "status": "on_deck"}})
+        if cancel_registry.was_cancelled(task_key):
+            logger.info("Worker job cancelled by user: card #%s (%s)", card_id, job_info["title"])
+            now = utc_now()
+            with get_conn() as conn:
+                cur = conn.execute(
+                    "UPDATE cards SET status = 'on_deck', updated_at = ? WHERE id = ? AND status = 'in_progress'",
+                    (now, card_id),
+                )
+                moved = cur.rowcount > 0
+            if moved:
+                await emit({"type": "card_updated", "data": {"id": card_id, "status": "on_deck"}})
+        else:
+            reason = f"Card #{card_id} ({job_info['stage_label']}) was cancelled unexpectedly."
+            logger.warning("Unexpected cancellation of worker job: card #%s (%s)", card_id, job_info["title"])
+            await _fail_job_card(job_info, reason)
+            await emit({"type": "error", "data": reason})
     except Exception as exc:
         logger.exception(
             "Worker job failed: card #%s (%s) stage=%s",
@@ -549,6 +555,10 @@ async def _execute_job(job: dict[str, Any]) -> None:
                 PROVIDER_COOLDOWN_SECONDS,
                 card_id,
             )
+            await emit({
+                "type": "error",
+                "data": f"Provider {provider_name} unreachable for Card #{card_id} ({job_info['stage_label']}): {exc}",
+            })
         else:
             await _fail_job_card(
                 job_info,

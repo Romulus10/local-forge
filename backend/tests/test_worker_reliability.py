@@ -947,3 +947,127 @@ async def test_kanban_worker_loop_pre_registers_active_jobs_for_max_concurrency_
     await real_sleep(0)
     worker._active_jobs.clear()
 
+
+@pytest.mark.asyncio
+async def test_unexpected_cancellation_surfaces_error_and_inbox_blocker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    worker.reset_retry_state()
+    now = utc_now()
+    with get_conn() as conn:
+        card_id = conn.execute(
+            "INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at) "
+            "VALUES (1, 'Unexpected cancel task', '', 'ready', 2, ?, ?)",
+            (now, now),
+        ).lastrowid
+
+    emitted: list[dict] = []
+
+    async def fake_emit(event: dict) -> None:
+        emitted.append(event)
+
+    async def fake_run_job(job: dict) -> None:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr("app.agent.emit", fake_emit)
+    monkeypatch.setattr(worker, "_run_job", fake_run_job)
+
+    jobs = worker._next_eligible_jobs_sync()
+    job = next(j for j in jobs if j["card"]["id"] == card_id)
+    await worker._execute_job(job)
+
+    error_events = [e for e in emitted if e.get("type") == "error"]
+    assert len(error_events) == 1
+    assert "cancelled unexpectedly" in error_events[0]["data"].lower()
+
+    with get_conn() as conn:
+        inbox_rows = conn.execute(
+            "SELECT * FROM inbox_items WHERE card_id = ?", (card_id,)
+        ).fetchall()
+    assert len(inbox_rows) == 1
+    assert "cancelled unexpectedly" in inbox_rows[0]["body"].lower()
+
+
+@pytest.mark.asyncio
+async def test_user_cancellation_moves_in_progress_to_on_deck_without_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from app.scheduler import cancel_registry
+
+    worker.reset_retry_state()
+    cancel_registry.reset()
+    now = utc_now()
+    with get_conn() as conn:
+        card_id = conn.execute(
+            "INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at) "
+            "VALUES (1, 'User cancel task', '', 'in_progress', 2, ?, ?)",
+            (now, now),
+        ).lastrowid
+
+    emitted: list[dict] = []
+
+    async def fake_emit(event: dict) -> None:
+        emitted.append(event)
+
+    started = asyncio.Event()
+
+    async def fake_run_job(job: dict) -> None:
+        started.set()
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr("app.agent.emit", fake_emit)
+    monkeypatch.setattr(worker, "_run_job", fake_run_job)
+
+    jobs = worker._next_eligible_jobs_sync()
+    job = next(j for j in jobs if j["card"]["id"] == card_id)
+    task = asyncio.create_task(worker._execute_job(job))
+    await started.wait()
+
+    assert cancel_registry.cancel(f"card:{card_id}") is True
+    await task
+
+    assert [e for e in emitted if e.get("type") == "error"] == []
+    with get_conn() as conn:
+        row = conn.execute("SELECT status FROM cards WHERE id = ?", (card_id,)).fetchone()
+        inbox_rows = conn.execute("SELECT id FROM inbox_items WHERE card_id = ?", (card_id,)).fetchall()
+    assert row["status"] == "on_deck"
+    assert inbox_rows == []
+
+
+@pytest.mark.asyncio
+async def test_provider_unreachable_emits_error_banner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    worker.reset_retry_state()
+    now = utc_now()
+    with get_conn() as conn:
+        card_id = conn.execute(
+            "INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at) "
+            "VALUES (1, 'Unreachable task', '', 'ready', 2, ?, ?)",
+            (now, now),
+        ).lastrowid
+
+    emitted: list[dict] = []
+
+    async def fake_emit(event: dict) -> None:
+        emitted.append(event)
+
+    async def fake_run_job(job: dict) -> None:
+        raise httpx.ConnectError("connection refused")
+
+    monkeypatch.setattr("app.agent.emit", fake_emit)
+    monkeypatch.setattr(worker, "_run_job", fake_run_job)
+
+    jobs = worker._next_eligible_jobs_sync()
+    job = next(j for j in jobs if j["card"]["id"] == card_id)
+    await worker._execute_job(job)
+
+    error_events = [e for e in emitted if e.get("type") == "error"]
+    assert len(error_events) == 1
+    assert "unreachable" in error_events[0]["data"].lower()
+
