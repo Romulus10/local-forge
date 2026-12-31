@@ -23,6 +23,7 @@ from .agent import (
 from .worker import is_execution_enabled, set_execution_enabled
 from .config import settings
 from .db import (
+    SIBLING_READY_STATUSES,
     add_card_dependency,
     enrich_card_dependencies,
     get_conn,
@@ -402,6 +403,7 @@ async def update_card(card_id: int, body: CardUpdate) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=f"Invalid status: {body.status}")
     now = utc_now()
     paused_children: list[dict[str, Any]] = []
+    merged_children: list[dict[str, Any]] = []
     with get_conn() as conn:
         existing = conn.execute("SELECT * FROM cards WHERE id = ?", (card_id,)).fetchone()
         if not existing:
@@ -409,6 +411,15 @@ async def update_card(card_id: int, body: CardUpdate) -> dict[str, Any]:
         title = body.title if body.title is not None else existing["title"]
         desc = body.description if body.description is not None else existing["description"]
         status = body.status if body.status is not None else existing["status"]
+        if existing["parent_card_id"] is not None and status in ("ready_to_merge", "finalizing") and existing["status"] != status:
+            target_label = "Ready to Merge" if status == "ready_to_merge" else "Finalizing"
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Subtask #{card_id} cannot enter {target_label} directly. "
+                    f"Run Prepare Merge on parent card #{existing['parent_card_id']} instead."
+                ),
+            )
         if status == "in_progress" and existing["status"] != "in_progress":
             unmet = get_unmet_blockers(conn, card_id)
             if unmet:
@@ -462,6 +473,19 @@ async def update_card(card_id: int, body: CardUpdate) -> dict[str, Any]:
                 "UPDATE cards SET title = ?, description = ?, status = ?, priority = ?, updated_at = ? WHERE id = ?",
                 (title, desc, status, priority, now, card_id),
             )
+        if existing["parent_card_id"] is None and status == "merged" and existing["status"] != "merged":
+            child_rows = conn.execute(
+                "SELECT id FROM cards WHERE parent_card_id = ? AND status IN ('done', 'safe_to_merge')",
+                (card_id,),
+            ).fetchall()
+            if child_rows:
+                child_ids = [r["id"] for r in child_rows]
+                placeholders = ",".join("?" for _ in child_ids)
+                conn.execute(
+                    f"UPDATE cards SET status = 'merged', updated_at = ? WHERE id IN ({placeholders})",
+                    (now, *child_ids),
+                )
+                merged_children = [{"id": cid, "status": "merged"} for cid in child_ids]
         if existing["parent_card_id"] is None and status in ("triage", "breakdown") and existing["status"] != status:
             ready_children = conn.execute(
                 "SELECT * FROM cards WHERE parent_card_id = ? AND status = 'ready' ORDER BY id ASC",
@@ -475,9 +499,9 @@ async def update_card(card_id: int, body: CardUpdate) -> dict[str, Any]:
                     )
                     paused_children.append({"id": child["id"], "status": "on_deck"})
         parent_id = existing["parent_card_id"]
-        if parent_id is not None and status in ("reviewing", "done"):
+        if parent_id is not None and status in SIBLING_READY_STATUSES:
             siblings = conn.execute("SELECT status FROM cards WHERE parent_card_id = ?", (parent_id,)).fetchall()
-            if siblings and all(s["status"] in ("reviewing", "done") for s in siblings):
+            if siblings and all(s["status"] in SIBLING_READY_STATUSES for s in siblings):
                 conn.execute(
                     "UPDATE cards SET status = 'reviewing', updated_at = ? WHERE id = ? AND status = 'on_deck'",
                     (now, parent_id),
@@ -488,6 +512,9 @@ async def update_card(card_id: int, body: CardUpdate) -> dict[str, Any]:
         )
     clear_failed_card(card_id)
     for child in paused_children:
+        clear_failed_card(child["id"])
+        await emit({"type": "card_updated", "data": child})
+    for child in merged_children:
         clear_failed_card(child["id"])
         await emit({"type": "card_updated", "data": child})
     await emit({"type": "card_updated", "data": card})
@@ -902,7 +929,7 @@ async def submit_card_review(card_id: int, body: ReviewSubmitRequest) -> dict[st
             if parent_id is not None:
                 conn.execute("UPDATE cards SET status = 'reviewing', updated_at = ? WHERE id = ?", (now, card_id))
                 siblings = conn.execute("SELECT status FROM cards WHERE parent_card_id = ?", (parent_id,)).fetchall()
-                if siblings and all(s["status"] in ("reviewing", "done") for s in siblings):
+                if siblings and all(s["status"] in SIBLING_READY_STATUSES for s in siblings):
                     conn.execute(
                         "UPDATE cards SET status = 'reviewing', updated_at = ? WHERE id = ? AND status = 'on_deck'",
                         (now, parent_id),

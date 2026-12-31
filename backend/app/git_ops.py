@@ -399,11 +399,20 @@ def ensure_repo_initialized(repo_root: Path) -> str:
     return base_branch or "HEAD"
 
 
-def _remove_branch_worktree(repo_root: Path, branch_name: str, env: dict[str, str] | None = None) -> None:
-    """Force-remove any leftover worktree (other than repo_root) that has branch_name checked out."""
+def _remove_branch_worktree(
+    repo_root: Path,
+    branch_name: str,
+    env: dict[str, str] | None = None,
+    *,
+    require_clean: bool = False,
+) -> None:
+    """Force-remove any leftover worktree (other than repo_toplevel) that has branch_name checked out."""
     wt_list = _run_git(repo_root, ["worktree", "list", "--porcelain"], env=env)
     if wt_list.returncode != 0:
         raise _git_failure("git worktree list --porcelain", wt_list)
+
+    top_proc = _run_git(repo_root, ["rev-parse", "--show-toplevel"], env=env)
+    repo_toplevel = Path(top_proc.stdout.strip()).resolve() if (top_proc.returncode == 0 and top_proc.stdout.strip()) else repo_root.resolve()
 
     target_ref = f"refs/heads/{branch_name}"
     target_worktrees: list[Path] = []
@@ -413,12 +422,21 @@ def _remove_branch_worktree(repo_root: Path, branch_name: str, env: dict[str, st
             current_wt = Path(line[len("worktree "):].strip()).resolve()
         elif line.startswith("branch ") and current_wt is not None:
             ref = line[len("branch "):].strip()
-            if ref == target_ref and current_wt != repo_root:
+            if ref == target_ref and current_wt != repo_toplevel:
                 target_worktrees.append(current_wt)
         elif line == "":
             current_wt = None
 
     for worktree_path in target_worktrees:
+        if require_clean and worktree_path.exists():
+            dirty_proc = _run_git(worktree_path, ["status", "--porcelain"], env=env)
+            if dirty_proc.returncode != 0:
+                raise _git_failure("git status --porcelain", dirty_proc)
+            if dirty_proc.stdout.strip():
+                raise DirtyWorktreeError(
+                    f"Branch '{branch_name}' is checked out in worktree '{worktree_path}' with uncommitted changes. "
+                    "Commit or discard them before finalizing."
+                )
         removed = _run_git(repo_root, ["worktree", "remove", "--force", str(worktree_path)], env=env)
         if removed.returncode != 0:
             # A deleted/moved worktree can leave only its administrative entry behind.
@@ -435,7 +453,7 @@ def _remove_branch_worktree(repo_root: Path, branch_name: str, env: dict[str, st
             if line.startswith("worktree "):
                 current_wt = Path(line[len("worktree "):].strip()).resolve()
             elif line.startswith("branch ") and current_wt is not None:
-                if line[len("branch "):].strip() == target_ref and current_wt != repo_root:
+                if line[len("branch "):].strip() == target_ref and current_wt != repo_toplevel:
                     raise RuntimeError(
                         f"Branch '{branch_name}' is still checked out in worktree '{current_wt}'. "
                         "Close that worktree or remove it before retrying."
@@ -1013,4 +1031,243 @@ def push_branch_to_origin(repo_root: Path | str, branch_name: str) -> None:
     fetch_proc = _run_git(repo_root, ["fetch", "local-forge"], env=env)
     if fetch_proc.returncode != 0:
         logger.warning("Fetch from local-forge failed for %s: %s", repo_root, fetch_proc.stderr.strip())
+
+
+def get_git_diff(repo_root: Path | str, rev_spec: str, *, stat: bool = False) -> str:
+    """Return stripped git diff output (or --stat overview) using _run_git and raising on failure."""
+    cwd = Path(repo_root)
+    args = ["diff", "--stat", rev_spec] if stat else ["diff", rev_spec]
+    proc = _run_git(cwd, args)
+    if proc.returncode != 0:
+        raise _git_failure(f"git {' '.join(args)}", proc)
+    return proc.stdout.strip()
+
+
+def _ensure_existing_branch_worktree_locked(root: dict[str, Any], repo_root: Path) -> Path:
+    """Attach/reuse a clean isolated worktree on an existing branch without creating a new branch."""
+    env = _git_env()
+    branch_name = str(root["branch_name"])
+    repo_root_resolved = repo_root.resolve()
+    top_proc = _run_git(repo_root_resolved, ["rev-parse", "--show-toplevel"], env=env)
+    repo_toplevel = (
+        Path(top_proc.stdout.strip()).resolve()
+        if (top_proc.returncode == 0 and top_proc.stdout.strip())
+        else repo_root_resolved
+    )
+    common_proc = _run_git(repo_root_resolved, ["rev-parse", "--git-common-dir"], env=env)
+    if common_proc.returncode != 0 or not common_proc.stdout.strip():
+        raise _git_failure("git rev-parse --git-common-dir", common_proc)
+    repo_common_dir = Path(common_proc.stdout.strip())
+    if not repo_common_dir.is_absolute():
+        repo_common_dir = (repo_root_resolved / repo_common_dir).resolve()
+    else:
+        repo_common_dir = repo_common_dir.resolve()
+
+    if _run_git(repo_root_resolved, ["show-ref", "--verify", f"refs/heads/{branch_name}"], env=env).returncode != 0:
+        has_origin = _run_git(repo_root_resolved, ["remote", "get-url", "origin"], env=env).returncode == 0
+        if not has_origin:
+            raise RuntimeError(f"Branch '{branch_name}' does not exist locally or on origin; cannot finalize.")
+        fetch_proc = _run_git(repo_root_resolved, ["fetch", "--prune", "origin"], env=env)
+        if fetch_proc.returncode != 0:
+            raise _git_failure("git fetch --prune origin", fetch_proc)
+        if _run_git(repo_root_resolved, ["show-ref", "--verify", f"refs/remotes/origin/{branch_name}"], env=env).returncode != 0:
+            raise RuntimeError(f"Branch '{branch_name}' does not exist locally or on origin; cannot finalize.")
+        track_proc = _run_git(repo_root_resolved, ["branch", "--track", branch_name, f"origin/{branch_name}"], env=env)
+        if track_proc.returncode != 0:
+            raise _git_failure(f"git branch --track {branch_name} origin/{branch_name}", track_proc)
+
+    worktree_path = (
+        Path(root["worktree_path"]).resolve()
+        if root.get("worktree_path")
+        else (settings.worktrees_dir / f"project-{root['project_id']}" / f"card-{root['id']}").resolve()
+    )
+    if worktree_path == repo_root_resolved or worktree_path == repo_toplevel:
+        raise RuntimeError(
+            f"Card worktree path '{worktree_path}' points to the main repository checkout; refusing to finalize there."
+        )
+
+    if _is_valid_worktree(worktree_path, env=env):
+        wt_common_proc = _run_git(worktree_path, ["rev-parse", "--git-common-dir"], env=env)
+        if wt_common_proc.returncode != 0 or not wt_common_proc.stdout.strip():
+            raise _git_failure("git rev-parse --git-common-dir in worktree", wt_common_proc)
+        wt_common_dir = Path(wt_common_proc.stdout.strip())
+        if not wt_common_dir.is_absolute():
+            wt_common_dir = (worktree_path / wt_common_dir).resolve()
+        else:
+            wt_common_dir = wt_common_dir.resolve()
+        if wt_common_dir != repo_common_dir:
+            raise RuntimeError(
+                f"Card worktree '{worktree_path}' does not belong to repository '{repo_toplevel}'."
+            )
+
+        wt_branch_proc = _run_git(worktree_path, ["rev-parse", "--abbrev-ref", "HEAD"], env=env)
+        wt_branch = wt_branch_proc.stdout.strip() if wt_branch_proc.returncode == 0 else ""
+        if wt_branch != branch_name:
+            dirty_proc = _run_git(worktree_path, ["status", "--porcelain"], env=env)
+            if dirty_proc.returncode != 0:
+                raise _git_failure("git status --porcelain", dirty_proc)
+            if dirty_proc.stdout.strip():
+                raise DirtyWorktreeError(
+                    f"Worktree for branch '{branch_name}' has uncommitted changes on '{wt_branch or 'unknown'}'. "
+                    "Commit or discard them before finalizing."
+                )
+            co = _run_git(worktree_path, ["checkout", branch_name], env=env)
+            if co.returncode != 0:
+                raise _git_failure(f"git checkout {branch_name} in worktree", co)
+    else:
+        worktrees_root = settings.worktrees_dir.resolve()
+        if worktree_path.exists():
+            if not worktree_path.is_relative_to(worktrees_root):
+                raise RuntimeError(
+                    f"Refusing to remove invalid worktree path '{worktree_path}' outside '{worktrees_root}'."
+                )
+            shutil.rmtree(worktree_path)
+        worktree_path.parent.mkdir(parents=True, exist_ok=True)
+        _run_git(repo_root_resolved, ["worktree", "prune"], env=env)
+
+        cur_proc = _run_git(repo_root_resolved, ["rev-parse", "--abbrev-ref", "HEAD"], env=env)
+        current_branch = cur_proc.stdout.strip() if cur_proc.returncode == 0 else ""
+        if current_branch == branch_name:
+            dirty_proc = _run_git(repo_root_resolved, ["status", "--porcelain"], env=env)
+            if dirty_proc.returncode != 0:
+                raise _git_failure("git status --porcelain", dirty_proc)
+            if dirty_proc.stdout.strip():
+                raise DirtyWorktreeError(
+                    f"Repository has uncommitted changes on '{current_branch}'. "
+                    f"Commit or discard them before finalizing task #{root['id']}."
+                )
+            base_branch = root.get("base_branch")
+            if base_branch and (
+                base_branch == branch_name
+                or _run_git(repo_root_resolved, ["rev-parse", "--verify", f"{base_branch}^{{commit}}"], env=env).returncode != 0
+            ):
+                base_branch = None
+            if not base_branch:
+                detected = detect_default_branch(repo_root_resolved, env=env)
+                if detected and detected != "HEAD" and detected != branch_name:
+                    base_branch = detected
+            if not base_branch:
+                raise RuntimeError(
+                    f"Cannot finalize branch '{branch_name}' because no separate base branch is available to switch the main checkout to."
+                )
+            co_base = _run_git(repo_root_resolved, ["checkout", base_branch], env=env)
+            if co_base.returncode != 0:
+                raise _git_failure(f"git checkout {base_branch}", co_base)
+
+        _remove_branch_worktree(repo_root_resolved, branch_name, env=env, require_clean=True)
+        wt_add = _run_git(repo_root_resolved, ["worktree", "add", str(worktree_path), branch_name], env=env)
+        if wt_add.returncode != 0:
+            raise _git_failure(f"git worktree add {worktree_path}", wt_add)
+
+    status_proc = _run_git(worktree_path, ["status", "--porcelain"], env=env)
+    if status_proc.returncode != 0:
+        raise _git_failure("git status --porcelain", status_proc)
+    if status_proc.stdout.strip():
+        raise DirtyWorktreeError(
+            f"Worktree for branch '{branch_name}' has uncommitted changes. "
+            "Commit or discard them before finalizing."
+        )
+    for op_ref, op_name in (
+        ("MERGE_HEAD", "merge"),
+        ("REBASE_HEAD", "rebase"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+    ):
+        if _run_git(worktree_path, ["rev-parse", "-q", "--verify", op_ref], env=env).returncode == 0:
+            raise DirtyWorktreeError(
+                f"Worktree for branch '{branch_name}' has an in-progress {op_name}. "
+                "Complete or abort it before finalizing."
+            )
+
+    resolved_wt_str = str(worktree_path)
+    if root.get("worktree_path") != resolved_wt_str:
+        with get_conn() as conn:
+            conn.execute(
+                "UPDATE cards SET worktree_path = ?, updated_at = ? WHERE id = ?",
+                (resolved_wt_str, utc_now(), root["id"]),
+            )
+
+    return worktree_path
+
+
+def ensure_existing_branch_worktree(card_id: int) -> Path:
+    """Resolve and validate a clean worktree on an existing task branch for finalization."""
+    root = get_root_card(card_id)
+    if not root:
+        raise ValueError(f"Card {card_id} not found")
+    if not root.get("branch_name"):
+        raise RuntimeError("Card has no associated git branch to finalize.")
+
+    with get_conn() as conn:
+        proj = conn.execute("SELECT path, workspace_type FROM projects WHERE id = ?", (root["project_id"],)).fetchone()
+    if not proj:
+        raise RuntimeError(f"Project {root['project_id']} not found for card #{card_id}.")
+    workspace_type = proj["workspace_type"] if "workspace_type" in proj.keys() else "git"
+    if workspace_type == "general":
+        raise RuntimeError("General workspaces do not use Git merge preparation.")
+
+    repo_root = Path(proj["path"]).resolve()
+    with _repo_lock(repo_root):
+        return _ensure_existing_branch_worktree_locked(root, repo_root)
+
+
+def snapshot_branch_merge_state(
+    repo_root: Path | str, upstream_ref: str, base_branch: str | None = None
+) -> dict[str, Any]:
+    """Capture pre-merge HEAD and diff/ancestry metadata to classify empty post-merge diffs."""
+    cwd = Path(repo_root)
+    with _repo_lock(cwd):
+        head_proc = _run_git(cwd, ["rev-parse", "HEAD"])
+        if head_proc.returncode != 0:
+            raise _git_failure("git rev-parse HEAD", head_proc)
+        pre_merge_head = head_proc.stdout.strip()
+        pre_merge_diff = get_git_diff(cwd, f"{upstream_ref}...HEAD")
+        was_ancestor_of_upstream = (
+            _run_git(cwd, ["merge-base", "--is-ancestor", pre_merge_head, upstream_ref]).returncode == 0
+        )
+        was_merged_as_branch_parent = False
+        if was_ancestor_of_upstream and pre_merge_head:
+            merges_proc = _run_git(
+                cwd,
+                ["rev-list", "--parents", "--merges", "--ancestry-path", f"{pre_merge_head}..{upstream_ref}"],
+            )
+            if merges_proc.returncode == 0:
+                for line in merges_proc.stdout.splitlines():
+                    parents = line.split()[1:]
+                    if len(parents) >= 2 and pre_merge_head in parents[1:]:
+                        was_merged_as_branch_parent = True
+                        break
+        had_commits_ahead_of_base = False
+        if (
+            base_branch
+            and _run_git(cwd, ["rev-parse", "--verify", f"{base_branch}^{{commit}}"]).returncode == 0
+        ):
+            cnt_proc = _run_git(cwd, ["rev-list", "--count", f"{base_branch}..{pre_merge_head}"])
+            if cnt_proc.returncode == 0:
+                try:
+                    had_commits_ahead_of_base = int(cnt_proc.stdout.strip()) > 0
+                except ValueError:
+                    had_commits_ahead_of_base = False
+    return {
+        "head": pre_merge_head,
+        "had_diff_before_merge": bool(pre_merge_diff),
+        "was_ancestor_of_upstream": was_ancestor_of_upstream,
+        "was_merged_as_branch_parent": was_merged_as_branch_parent,
+        "had_commits_ahead_of_base": had_commits_ahead_of_base,
+    }
+
+
+def classify_empty_branch_diff(
+    pre_merge: dict[str, Any], *, has_recorded_commits: bool = False
+) -> str:
+    """Classify an empty post-merge branch diff as 'already_merged' or 'no_changes'."""
+    if pre_merge.get("had_diff_before_merge"):
+        return "already_merged"
+    if pre_merge.get("was_ancestor_of_upstream") and (
+        has_recorded_commits
+        or pre_merge.get("was_merged_as_branch_parent")
+        or pre_merge.get("had_commits_ahead_of_base")
+    ):
+        return "already_merged"
+    return "no_changes"
+
 

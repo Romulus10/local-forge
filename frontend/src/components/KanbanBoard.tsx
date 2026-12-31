@@ -56,8 +56,11 @@ function extractErrorMessage(err: unknown): string {
   return raw.trim() || "Failed to update card status";
 }
 
+const COMPLETED_CARD_STATUSES = new Set<CardStatus>(["done", "safe_to_merge", "merged"]);
+
 function isStatusOptionDisabled(card: Card, target: CardStatus, children: Card[]): boolean {
   if (target === card.status) return false;
+  if (card.parent_card_id !== null && (target === "ready_to_merge" || target === "finalizing")) return true;
   if (target !== "triage" && target !== "breakdown") return false;
   if (card.parent_card_id !== null && target === "breakdown") return true;
   if (card.status === "in_progress" || card.status === "done") return true;
@@ -277,6 +280,13 @@ export default function KanbanBoard({
               if (!cid) return;
               const card = cards.find((x) => x.id === cid);
               if (!card || card.status === col.key) return;
+              const cardChildren = cards.filter((ch) => ch.parent_card_id === card.id);
+              if (isStatusOptionDisabled(card, col.key, cardChildren)) {
+                if (card.parent_card_id !== null && (col.key === "ready_to_merge" || col.key === "finalizing")) {
+                  onError?.(`Subtask #${card.id} cannot enter ${col.label} directly. Run Prepare Merge on parent card #${card.parent_card_id} instead.`);
+                }
+                return;
+              }
               const prevStatus = card.status;
               setCards((prev) => prev.map((x) => (x.id === cid ? { ...x, status: col.key } : x)));
               try {
@@ -344,8 +354,7 @@ export default function KanbanBoard({
             {colCards
               .map((c) => {
                 const children = cards.filter((ch) => ch.parent_card_id === c.id);
-                const doneChildren = children.filter((ch) => ch.status === "done").length;
-                const incompleteChildren = children.filter((ch) => ch.status !== "done");
+                const doneChildren = children.filter((ch) => COMPLETED_CARD_STATUSES.has(ch.status)).length;
                 const onDeckChildren = children.filter((ch) => ch.status === "on_deck");
                 const projectName = c.project_name || projectNamesById.get(c.project_id) || `Project #${c.project_id}`;
                 const tagColor = projectTagColor(c.project_id);
@@ -416,22 +425,21 @@ export default function KanbanBoard({
                         <GitBranch size={10} /> {c.branch_name}
                       </div>
                     )}
-                    {c.is_blocked && c.blocked_by && (
-                      <div
-                        style={{
-                          fontSize: 10,
-                          color: "var(--amber)",
-                          marginBottom: 4,
-                          fontWeight: 500,
-                        }}
-                      >
-                        Blocked by{" "}
-                        {c.blocked_by
-                          .filter((b) => b.status !== "done")
-                          .map((b) => `#${b.id}`)
-                          .join(", ")}
-                      </div>
-                    )}
+                    {(() => {
+                      const unmetBlockers = (c.blocked_by ?? []).filter((b) => !COMPLETED_CARD_STATUSES.has(b.status));
+                      return c.is_blocked && unmetBlockers.length > 0 ? (
+                        <div
+                          style={{
+                            fontSize: 10,
+                            color: "var(--amber)",
+                            marginBottom: 4,
+                            fontWeight: 500,
+                          }}
+                        >
+                          Blocked by {unmetBlockers.map((b) => `#${b.id}`).join(", ")}
+                        </div>
+                      ) : null;
+                    })()}
                     <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 6, marginBottom: 4 }}>
                       <div style={{ fontWeight: 600, minWidth: 0, overflowWrap: "anywhere" }}>{c.title}</div>
                       {(() => {
@@ -626,7 +634,7 @@ export default function KanbanBoard({
                           Ship
                         </button>
                       )}
-                      {c.status === "done" && (
+                      {c.status === "done" && c.parent_card_id === null && projects.find((p) => p.id === c.project_id)?.workspace_type !== "general" && (
                         <button
                           className="primary"
                           title="Run final review, sync upstream, resolve conflicts, and push"
