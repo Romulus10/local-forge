@@ -373,8 +373,12 @@ def get_card_blockers(conn: sqlite3.Connection, card_id: int) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+COMPLETED_CARD_STATUSES = frozenset({"done", "safe_to_merge", "merged"})
+SIBLING_READY_STATUSES = COMPLETED_CARD_STATUSES | frozenset({"reviewing"})
+
+
 def get_unmet_blockers(conn: sqlite3.Connection, card_id: int) -> list[dict]:
-    return [b for b in get_card_blockers(conn, card_id) if b["status"] != "done"]
+    return [b for b in get_card_blockers(conn, card_id) if b["status"] not in COMPLETED_CARD_STATUSES]
 
 
 def get_card_blocking(conn: sqlite3.Connection, card_id: int) -> list[dict]:
@@ -397,11 +401,11 @@ def enrich_card_dependencies(conn: sqlite3.Connection, card_dict: dict) -> dict:
     blocking = get_card_blocking(conn, cid)
     card_dict["blocked_by"] = blocked_by
     card_dict["blocking"] = blocking
-    card_dict["is_blocked"] = any(b["status"] != "done" for b in blocked_by)
+    card_dict["is_blocked"] = any(b["status"] not in COMPLETED_CARD_STATUSES for b in blocked_by)
     return card_dict
 
 
-_PRESERVED_SUBTASK_STATUSES = frozenset({"in_progress", "reviewing", "done"})
+_PRESERVED_SUBTASK_STATUSES = frozenset({"in_progress", "reviewing", "done", "safe_to_merge", "merged"})
 _REPLANNING_STATUSES = frozenset({"triage", "breakdown"})
 
 

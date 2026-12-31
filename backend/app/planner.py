@@ -1367,7 +1367,8 @@ async def decompose_breakdown_card(card_id: int) -> list[dict[str, Any]]:
                         except ValueError:
                             pass
 
-        if not created and latest_preserved and all(c["status"] in ("reviewing", "done") for c in latest_preserved):
+        from .db import SIBLING_READY_STATUSES
+        if not created and latest_preserved and all(c["status"] in SIBLING_READY_STATUSES for c in latest_preserved):
             next_parent_status = "reviewing"
         else:
             next_parent_status = "on_deck"

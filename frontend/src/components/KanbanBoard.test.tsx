@@ -66,3 +66,103 @@ describe("KanbanBoard shipping", () => {
     await waitFor(() => expect(api.updateCard).toHaveBeenCalledWith(child.id, { status: "shipping" }));
   });
 });
+
+describe("KanbanBoard merge preparation and subtask completion", () => {
+  afterEach(cleanup);
+
+  it("shows Prepare Merge only on top-level done cards and disables merge prep options on subtasks", () => {
+    const doneParent: Card = { ...parent, status: "done" };
+    const doneChild: Card = { ...child, status: "done" };
+    renderBoard([doneParent, doneChild]);
+
+    const prepButtons = screen.getAllByRole("button", { name: /Prepare Merge/i });
+    expect(prepButtons).toHaveLength(1);
+
+    const parentCardEl = screen.getByText("Parent task").closest("[draggable='true']") as HTMLElement;
+    const childCardEl = screen.getByText("Incomplete child").closest("[draggable='true']") as HTMLElement;
+    const parentSelect = parentCardEl.querySelector("select[aria-label='Card status']") as HTMLSelectElement;
+    const childSelect = childCardEl.querySelector("select[aria-label='Card status']") as HTMLSelectElement;
+
+    expect((parentSelect.querySelector("option[value='ready_to_merge']") as HTMLOptionElement).disabled).toBe(false);
+    expect((parentSelect.querySelector("option[value='finalizing']") as HTMLOptionElement).disabled).toBe(false);
+    expect((childSelect.querySelector("option[value='ready_to_merge']") as HTMLOptionElement).disabled).toBe(true);
+    expect((childSelect.querySelector("option[value='finalizing']") as HTMLOptionElement).disabled).toBe(true);
+  });
+
+  it("counts done, safe_to_merge, and merged subtasks as complete and hides completed blockers", () => {
+    const doneParent: Card = { ...parent, status: "safe_to_merge" };
+    const cDone: Card = { ...child, id: 201, title: "Done child", status: "done" };
+    const cSafe: Card = { ...child, id: 202, title: "Safe child", status: "safe_to_merge" };
+    const cMerged: Card = { ...child, id: 203, title: "Merged child", status: "merged" };
+    const cReview: Card = { ...child, id: 204, title: "Review child", status: "reviewing" };
+    const blockedCard: Card = {
+      ...parent,
+      id: 300,
+      title: "Blocked task",
+      status: "on_deck",
+      is_blocked: true,
+      blocked_by: [
+        { id: 202, title: "Safe child", status: "safe_to_merge" },
+        { id: 203, title: "Merged child", status: "merged" },
+        { id: 204, title: "Review child", status: "reviewing" },
+      ],
+    };
+    const clearedBlockedCard: Card = {
+      ...parent,
+      id: 301,
+      title: "Cleared task",
+      status: "on_deck",
+      is_blocked: true,
+      blocked_by: [
+        { id: 202, title: "Safe child", status: "safe_to_merge" },
+        { id: 203, title: "Merged child", status: "merged" },
+      ],
+    };
+
+    renderBoard([doneParent, cDone, cSafe, cMerged, cReview, blockedCard, clearedBlockedCard]);
+
+    expect(screen.getByText("Subtasks: 3/4 complete")).toBeTruthy();
+    expect(screen.getByText("Blocked by #204")).toBeTruthy();
+    expect(screen.queryByText(/#202/)).toBeNull();
+    expect(screen.queryByText(/#203/)).toBeNull();
+    const clearedEl = screen.getByText("Cleared task").closest("[draggable='true']") as HTMLElement;
+    expect(clearedEl.textContent).not.toContain("Blocked by");
+  });
+
+  it("blocks dragging a subtask into Ready to Merge without calling updateCard", async () => {
+    const { api } = await import("../api");
+    vi.mocked(api.updateCard).mockClear();
+    const onError = vi.fn();
+    const doneChild: Card = { ...child, status: "done" };
+    render(
+      <KanbanBoard
+        cards={[parent, doneChild]}
+        setCards={vi.fn()}
+        selectedCardId={null}
+        onSelectCard={vi.fn()}
+        newCardTitle=""
+        onNewCardTitleChange={vi.fn()}
+        onCreateCard={vi.fn()}
+        onPlanTask={vi.fn()}
+        onOpenReview={vi.fn()}
+        onPromoteSubtasks={vi.fn()}
+        onDeleteCard={vi.fn()}
+        mobileHidden={false}
+        onError={onError}
+      />,
+    );
+
+    const childCardEl = screen.getByText("Incomplete child").closest("[draggable='true']") as HTMLElement;
+    const readyToMergeCol = screen.getByText("Ready to Merge", { selector: "span" }).parentElement?.parentElement as HTMLElement;
+    const dataTransfer = {
+      getData: () => String(doneChild.id),
+      setData: vi.fn(),
+      effectAllowed: "move",
+    };
+    fireEvent.dragStart(childCardEl, { dataTransfer });
+    fireEvent.drop(readyToMergeCol, { dataTransfer });
+
+    expect(api.updateCard).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledWith(expect.stringContaining(`parent card #${parent.id}`));
+  });
+});
