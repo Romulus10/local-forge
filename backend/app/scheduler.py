@@ -15,21 +15,28 @@ class TaskCancelRegistry:
 
     def __init__(self) -> None:
         self._tasks: dict[str, asyncio.Task[Any]] = {}
+        self._cancelled_keys: set[str] = set()
 
     def register(self, key: str, task: asyncio.Task[Any]) -> None:
+        self._cancelled_keys.discard(key)
         self._tasks[key] = task
 
     def unregister(self, key: str, task: asyncio.Task[Any] | None = None) -> None:
         if task is not None and self._tasks.get(key) is not task:
             return
         self._tasks.pop(key, None)
+        self._cancelled_keys.discard(key)
 
     def cancel(self, key: str) -> bool:
         task = self._tasks.get(key)
         if task is None or task.done():
             return False
+        self._cancelled_keys.add(key)
         task.cancel()
         return True
+
+    def was_cancelled(self, key: str) -> bool:
+        return key in self._cancelled_keys
 
     def list_active(self) -> list[str]:
         return [k for k, t in self._tasks.items() if not t.done()]
@@ -37,6 +44,7 @@ class TaskCancelRegistry:
     def reset(self) -> None:
         """Clear tracked tasks (primarily for test isolation)."""
         self._tasks.clear()
+        self._cancelled_keys.clear()
 
 
 cancel_registry = TaskCancelRegistry()
