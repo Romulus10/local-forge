@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import KanbanBoard from "./KanbanBoard";
 import type { Card } from "../types";
 
-vi.mock("../api", () => ({ api: { updateCard: vi.fn() } }));
+vi.mock("../api", () => ({ api: { updateCard: vi.fn(), archiveMergedCards: vi.fn() } }));
 
 const parent: Card = {
   id: 100,
@@ -164,5 +164,61 @@ describe("KanbanBoard merge preparation and subtask completion", () => {
 
     expect(api.updateCard).not.toHaveBeenCalled();
     expect(onError).toHaveBeenCalledWith(expect.stringContaining(`parent card #${parent.id}`));
+  });
+
+  it("archives merged cards scoped to projectId in workspace mode and projectFilterId in global mode", async () => {
+    const { api } = await import("../api");
+    vi.mocked(api.archiveMergedCards).mockResolvedValue({ ok: true, archived_ids: [401] });
+    const setCards = vi.fn();
+    const mergedCard: Card = { ...parent, id: 401, project_id: 7, title: "Merged item", status: "merged", archived: 0 };
+
+    render(
+      <KanbanBoard
+        projectId={7}
+        cards={[mergedCard]}
+        setCards={setCards}
+        selectedCardId={null}
+        onSelectCard={vi.fn()}
+        newCardTitle=""
+        onNewCardTitleChange={vi.fn()}
+        onCreateCard={vi.fn()}
+        onPlanTask={vi.fn()}
+        onOpenReview={vi.fn()}
+        onPromoteSubtasks={vi.fn()}
+        onDeleteCard={vi.fn()}
+        mobileHidden={false}
+      />,
+    );
+
+    fireEvent.click(screen.getByTitle("Archive all merged tasks"));
+    await waitFor(() => expect(api.archiveMergedCards).toHaveBeenCalledWith(7));
+    await waitFor(() => expect(setCards).toHaveBeenCalled());
+    const updater = setCards.mock.calls[0][0] as (prev: Card[]) => Card[];
+    expect(updater([mergedCard])).toEqual([{ ...mergedCard, archived: 1 }]);
+
+    cleanup();
+    vi.mocked(api.archiveMergedCards).mockClear();
+    const globalMergedCard: Card = { ...mergedCard, id: 402, project_id: 12 };
+    render(
+      <KanbanBoard
+        globalMode
+        projectFilterId={12}
+        cards={[globalMergedCard]}
+        setCards={vi.fn()}
+        selectedCardId={null}
+        onSelectCard={vi.fn()}
+        newCardTitle=""
+        onNewCardTitleChange={vi.fn()}
+        onCreateCard={vi.fn()}
+        onPlanTask={vi.fn()}
+        onOpenReview={vi.fn()}
+        onPromoteSubtasks={vi.fn()}
+        onDeleteCard={vi.fn()}
+        mobileHidden={false}
+      />,
+    );
+
+    fireEvent.click(screen.getByTitle("Archive all merged tasks"));
+    await waitFor(() => expect(api.archiveMergedCards).toHaveBeenCalledWith(12));
   });
 });

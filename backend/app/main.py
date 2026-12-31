@@ -723,25 +723,28 @@ async def unarchive_card(card_id: int) -> dict[str, Any]:
     return {"ok": True, "unarchived_ids": unarchived_ids}
 
 
-@app.post("/api/cards/archive-done")
-async def archive_done_cards(project_id: int | None = None) -> dict[str, Any]:
+async def _archive_cards_by_status(
+    target_status: str, project_id: int | None = None
+) -> dict[str, Any]:
     now = utc_now()
     with get_conn() as conn:
         if project_id is not None:
-            done_rows = conn.execute(
-                "SELECT id FROM cards WHERE project_id = ? AND status = 'done' AND archived = 0",
-                (project_id,),
+            rows = conn.execute(
+                "SELECT id FROM cards WHERE project_id = ? AND status = ? AND archived = 0",
+                (project_id, target_status),
             ).fetchall()
         else:
-            done_rows = conn.execute(
-                "SELECT id FROM cards WHERE status = 'done' AND archived = 0"
+            rows = conn.execute(
+                "SELECT id FROM cards WHERE status = ? AND archived = 0",
+                (target_status,),
             ).fetchall()
         archived_ids: list[int] = []
-        updated_cards: list[dict[str, Any]] = []
-        for row in done_rows:
+        archived_id_set: set[int] = set()
+        updated_cards_by_id: dict[int, dict[str, Any]] = {}
+        for row in rows:
             cid = row["id"]
             active_child = conn.execute(
-                "SELECT id FROM cards WHERE parent_card_id = ? AND status = 'in_progress' LIMIT 1",
+                "SELECT id FROM cards WHERE parent_card_id = ? AND status IN ('in_progress', 'shipping', 'finalizing') LIMIT 1",
                 (cid,),
             ).fetchone()
             if active_child:
@@ -750,7 +753,13 @@ async def archive_done_cards(project_id: int | None = None) -> dict[str, Any]:
                 "SELECT id FROM cards WHERE (id = ? OR parent_card_id = ?) AND archived = 0",
                 (cid, cid),
             ).fetchall()
-            archived_ids.extend(r["id"] for r in sub_rows)
+            if not sub_rows:
+                continue
+            for r in sub_rows:
+                rid = r["id"]
+                if rid not in archived_id_set:
+                    archived_id_set.add(rid)
+                    archived_ids.append(rid)
             conn.execute(
                 "UPDATE cards SET archived = 1, updated_at = ? WHERE id = ? OR parent_card_id = ?",
                 (now, cid, cid),
@@ -759,11 +768,22 @@ async def archive_done_cards(project_id: int | None = None) -> dict[str, Any]:
                 "SELECT * FROM cards WHERE id = ? OR parent_card_id = ?",
                 (cid, cid),
             ).fetchall():
-                updated_cards.append(enrich_card_dependencies(conn, dict(urow)))
-    for card in updated_cards:
+                enriched = enrich_card_dependencies(conn, dict(urow))
+                updated_cards_by_id[enriched["id"]] = enriched
+    for card in updated_cards_by_id.values():
         await emit({"type": "card_updated", "data": card})
     await emit({"type": "queue_updated", "data": {}})
     return {"ok": True, "archived_ids": archived_ids}
+
+
+@app.post("/api/cards/archive-done")
+async def archive_done_cards(project_id: int | None = None) -> dict[str, Any]:
+    return await _archive_cards_by_status("done", project_id)
+
+
+@app.post("/api/cards/archive-merged")
+async def archive_merged_cards(project_id: int | None = None) -> dict[str, Any]:
+    return await _archive_cards_by_status("merged", project_id)
 
 
 @app.post("/api/projects/{project_id}/plan")
