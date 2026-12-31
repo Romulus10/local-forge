@@ -631,3 +631,89 @@ async def test_finalize_empty_diff_no_ff_merge_without_recorded_sha_returns_done
 
     mock_review.assert_not_awaited()
     assert _card_row(parent["id"])["status"] == "done"
+
+
+def test_archive_merged_and_archive_done_endpoints(tmp_path: Path) -> None:
+    repo1, _ = _init_repo_with_origin(tmp_path, name="arch-repo-1")
+    repo2, _ = _init_repo_with_origin(tmp_path, name="arch-repo-2")
+    proj1_id, p1_merged = _insert_project_and_parent(repo1, name="arch-proj-1", status="merged", branch_name="feat/m1")
+    p1_merged_sub = _insert_subtask(proj1_id, p1_merged["id"], "Merged sub", status="merged")
+    _, p1b_done_parent = _insert_project_and_parent(repo1, name="arch-proj-1b", status="done", branch_name="feat/d1")
+    p1b_done_sub = _insert_subtask(
+        _card_row(p1b_done_parent["id"])["project_id"], p1b_done_parent["id"], "Done sub", status="done"
+    )
+    now = utc_now()
+    with get_conn() as conn:
+        p1_safe_id = conn.execute(
+            "INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at) VALUES (?, 'Safe card', '', 'safe_to_merge', 0, ?, ?)",
+            (proj1_id, now, now),
+        ).lastrowid
+        p1_done_card_id = conn.execute(
+            "INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at) VALUES (?, 'Done card', '', 'done', 0, ?, ?)",
+            (proj1_id, now, now),
+        ).lastrowid
+        p1_guarded_parent_id = conn.execute(
+            "INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at) VALUES (?, 'Guarded shipping', '', 'merged', 0, ?, ?)",
+            (proj1_id, now, now),
+        ).lastrowid
+        p1_shipping_child_id = conn.execute(
+            "INSERT INTO cards (project_id, parent_card_id, title, description, status, priority, created_at, updated_at) VALUES (?, ?, 'Shipping child', '', 'shipping', 0, ?, ?)",
+            (proj1_id, p1_guarded_parent_id, now, now),
+        ).lastrowid
+        p1_guarded_inprog_id = conn.execute(
+            "INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at) VALUES (?, 'Guarded in_progress', '', 'merged', 0, ?, ?)",
+            (proj1_id, now, now),
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO cards (project_id, parent_card_id, title, description, status, priority, created_at, updated_at) VALUES (?, ?, 'Running child', '', 'in_progress', 0, ?, ?)",
+            (proj1_id, p1_guarded_inprog_id, now, now),
+        )
+        p1_guarded_fin_id = conn.execute(
+            "INSERT INTO cards (project_id, title, description, status, priority, created_at, updated_at) VALUES (?, 'Guarded finalizing', '', 'merged', 0, ?, ?)",
+            (proj1_id, now, now),
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO cards (project_id, parent_card_id, title, description, status, priority, created_at, updated_at) VALUES (?, ?, 'Finalizing child', '', 'finalizing', 0, ?, ?)",
+            (proj1_id, p1_guarded_fin_id, now, now),
+        )
+
+    _, p2_merged = _insert_project_and_parent(repo2, name="arch-proj-2", status="merged", branch_name="feat/m2")
+
+    client = TestClient(app)
+    events: list[dict[str, Any]] = []
+
+    async def listener(ev: dict[str, Any]) -> None:
+        events.append(ev)
+
+    agent.register_listener(listener)
+    try:
+        res = client.post(f"/api/cards/archive-merged?project_id={proj1_id}")
+    finally:
+        agent.unregister_listener(listener)
+
+    assert res.status_code == 200
+    body = res.json()
+    assert body["ok"] is True
+    assert sorted(body["archived_ids"]) == sorted([p1_merged["id"], p1_merged_sub["id"]])
+    assert len(body["archived_ids"]) == len(set(body["archived_ids"]))
+
+    emitted_ids = [e["data"]["id"] for e in events if e["type"] == "card_updated"]
+    assert sorted(emitted_ids) == sorted([p1_merged["id"], p1_merged_sub["id"]])
+    assert len(emitted_ids) == len(set(emitted_ids))
+
+    assert _card_row(p1_merged["id"])["archived"] == 1
+    assert _card_row(p1_merged_sub["id"])["archived"] == 1
+    assert _card_row(p1_done_card_id)["archived"] == 0
+    assert _card_row(p1_safe_id)["archived"] == 0
+    assert _card_row(p1_guarded_parent_id)["archived"] == 0
+    assert _card_row(p1_shipping_child_id)["archived"] == 0
+    assert _card_row(p1_guarded_inprog_id)["archived"] == 0
+    assert _card_row(p1_guarded_fin_id)["archived"] == 0
+    assert _card_row(p2_merged["id"])["archived"] == 0
+
+    res_done = client.post(f"/api/cards/archive-done?project_id={proj1_id}")
+    assert res_done.status_code == 200
+    assert res_done.json()["archived_ids"] == [p1_done_card_id]
+    assert _card_row(p1_done_card_id)["archived"] == 1
+    assert _card_row(p2_merged["id"])["archived"] == 0
+    assert _card_row(p1b_done_sub["id"])["archived"] == 0

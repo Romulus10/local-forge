@@ -833,6 +833,8 @@ export default function App() {
         {tab === "workspace" && mobileTab !== "projects" && (
           <div className="workspace-split">
             <KanbanBoard
+              projectId={activeProject?.id ?? null}
+              projects={projects}
               cards={cards}
               setCards={setCards}
               selectedCardId={selectedCardId}

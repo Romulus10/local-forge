@@ -96,4 +96,25 @@ describe("api client", () => {
     await api.listMessages(7, null);
     expect(fetchMock).toHaveBeenLastCalledWith("/api/projects/7/messages", expect.any(Object));
   });
+
+  it("builds POST requests for archiveMergedCards with optional project_id", async () => {
+    const fetchMock = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        new Response(JSON.stringify({ ok: true, archived_ids: [1, 2] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      )
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await api.archiveMergedCards();
+    expect(fetchMock).toHaveBeenLastCalledWith("/api/cards/archive-merged", expect.objectContaining({ method: "POST" }));
+
+    await api.archiveMergedCards(42);
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      "/api/cards/archive-merged?project_id=42",
+      expect.objectContaining({ method: "POST" })
+    );
+  });
 });

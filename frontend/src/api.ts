@@ -102,6 +102,10 @@ export const api = {
     const q = projectId ? `?project_id=${projectId}` : "";
     return req<{ ok: boolean; archived_ids: number[] }>(`/api/cards/archive-done${q}`, { method: "POST" });
   },
+  archiveMergedCards: (projectId?: number | null) => {
+    const q = projectId ? `?project_id=${projectId}` : "";
+    return req<{ ok: boolean; archived_ids: number[] }>(`/api/cards/archive-merged${q}`, { method: "POST" });
+  },
   addCardDependency: (cardId: number, blockerCardId: number) =>
     req<Card>(`/api/cards/${cardId}/dependencies`, {
       method: "POST",

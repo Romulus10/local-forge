@@ -84,6 +84,7 @@ interface Props {
   onDeleteCard: (cardId: number) => void;
   mobileHidden: boolean;
   globalMode?: boolean;
+  projectId?: number | null;
   projects?: Project[];
   projectFilterId?: number | null;
   onProjectFilterChange?: (projectId: number | null) => void;
@@ -112,6 +113,7 @@ export default function KanbanBoard({
   onDeleteCard,
   mobileHidden,
   globalMode = false,
+  projectId = null,
   projects = [],
   projectFilterId = null,
   onProjectFilterChange,
@@ -333,7 +335,10 @@ export default function KanbanBoard({
                     type="button"
                     onClick={async () => {
                       try {
-                        const res = await api.archiveDoneCards(globalMode ? projectFilterId : null);
+                        const targetProjectId = globalMode
+                          ? projectFilterId
+                          : (projectId ?? colCards[0]?.project_id ?? null);
+                        const res = await api.archiveMergedCards(targetProjectId);
                         const archivedSet = new Set(res.archived_ids);
                         setCards((prev) =>
                           prev.map((x) => (archivedSet.has(x.id) ? { ...x, archived: 1 } : x))
