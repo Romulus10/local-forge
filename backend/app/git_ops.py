@@ -1011,13 +1011,99 @@ def ensure_local_forge_remote(repo_root: Path | str) -> Path:
     return bare_repo
 
 
-def push_branch_to_origin(repo_root: Path | str, branch_name: str) -> None:
+class ShippingWorktree:
+    """Keep Shipping on the card's isolated checkout without switching or cleaning it."""
+
+    def __init__(self, root: dict[str, Any], project_id: int):
+        from .config import settings
+
+        if root["project_id"] != project_id:
+            raise RuntimeError("Shipping card belongs to a different project.")
+        with get_conn() as conn:
+            project = conn.execute("SELECT path FROM projects WHERE id = ?", (project_id,)).fetchone()
+        self.branch = root["branch_name"]
+        self.path = Path(root.get("worktree_path") or (
+            settings.worktrees_dir / f"project-{project_id}" / f"card-{root['id']}"
+        )).resolve()
+        repo = Path(project["path"]).resolve()
+        self.common = Path(self._git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve()
+        if Path(self._git(repo, "rev-parse", "--show-toplevel")).resolve() == self.path:
+            raise RuntimeError("Shipping requires an isolated task worktree.")
+        if not self.path.exists():
+            self._git(repo, "show-ref", "--verify", f"refs/heads/{self.branch}")
+            self._git(repo, "worktree", "add", str(self.path), self.branch)
+            with get_conn() as conn:
+                conn.execute("UPDATE cards SET worktree_path = ? WHERE id = ?", (str(self.path), root["id"]))
+        self.clean_head()
+
+    @staticmethod
+    def _git(path: Path, *args: str) -> str:
+        result = _run_git(path, list(args))
+        if result.returncode:
+            raise _git_failure(f"Shipping git {args[0]}", result)
+        return result.stdout.rstrip("\n")
+
+    def _head(self) -> str:
+        git = self._git
+        path = self.path
+        if (
+            Path(git(path, "rev-parse", "--show-toplevel")).resolve() != path
+            or Path(git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")).resolve() != self.common
+            or Path(git(path, "rev-parse", "--absolute-git-dir")).resolve().parent != self.common / "worktrees"
+            or git(path, "symbolic-ref", "HEAD") != f"refs/heads/{self.branch}"
+        ):
+            raise RuntimeError("Incorrect Shipping worktree or branch.")
+        return git(path, "rev-parse", "HEAD")
+
+    def clean_head(self, expected: str | None = None) -> str:
+        head = self._head()
+        if expected and head != expected:
+            raise RuntimeError("Shipping HEAD changed during QA.")
+        if self._git(self.path, "status", "--porcelain", "-uall", "--ignore-submodules=none"):
+            raise RuntimeError("Shipping worktree or index has uncommitted changes.")
+        return head
+
+    def resolve_upstream(self, ref: str) -> str:
+        return self._git(self.path, "rev-parse", "--verify", f"{ref}^{{commit}}")
+
+    def persist_repair(self, before: str, upstream: str) -> str:
+        path = self.path
+        git = self._git
+
+        def files(revision: str) -> set[str]:
+            return set(git(path, "diff", "--no-renames", "--name-only", "-z", revision).split("\0")) - {""}
+
+        allowed = files(f"{upstream}...{before}")
+        if self._head() == before:
+            changed = files(before)
+            if (git(path, "diff", "--cached", "--name-only")
+                    or git(path, "ls-files", "--others", "--exclude-standard")
+                    or not changed <= allowed):
+                raise RuntimeError("Unsafe QA repair: staged, untracked or unrelated changes.")
+            if changed:
+                self._head_checked_commit(before, changed)
+
+        after = self.clean_head()
+        if git(path, "rev-parse", f"{before}^{{tree}}") == git(path, "rev-parse", f"{after}^{{tree}}"):
+            raise RuntimeError("QA repair made no content changes.")
+        if git(path, "rev-parse", f"{after}^@") != before or not files(f"{before}..{after}") <= allowed:
+            raise RuntimeError("QA repair changed unrelated files or unexpected history.")
+        return after
+
+    def _head_checked_commit(self, before: str, changed: set[str]) -> None:
+        if self._head() != before:
+            raise RuntimeError("Shipping HEAD changed before repair commit.")
+        self._git(self.path, "--literal-pathspecs", "commit", "--only", "-m",
+                  "Fix pre-push QA findings", "--", *sorted(changed))
+
+
+def push_branch_to_origin(repo_root: Path | str, branch_name: str, *, revision: str = "HEAD") -> None:
     """Push branch_name's current HEAD to origin, falling back to a local-forge bare remote."""
     env = _git_env()
     repo_root = Path(repo_root)
     has_origin = _run_git(repo_root, ["remote", "get-url", "origin"], env=env).returncode == 0
     if has_origin:
-        proc = _run_git(repo_root, ["push", "-u", "origin", f"HEAD:refs/heads/{branch_name}"], env=env)
+        proc = _run_git(repo_root, ["push", "-u", "origin", f"{revision}:refs/heads/{branch_name}"], env=env)
         if proc.returncode == 0:
             return
         logger.warning("Push to origin failed for %s (%s); falling back to local-forge remote", repo_root, proc.stderr.strip())
@@ -1025,7 +1111,7 @@ def push_branch_to_origin(repo_root: Path | str, branch_name: str) -> None:
         logger.info("No origin remote for %s; falling back to local-forge remote", repo_root)
 
     ensure_local_forge_remote(repo_root)
-    fallback_proc = _run_git(repo_root, ["push", "-u", "local-forge", f"HEAD:refs/heads/{branch_name}"], env=env)
+    fallback_proc = _run_git(repo_root, ["push", "-u", "local-forge", f"{revision}:refs/heads/{branch_name}"], env=env)
     if fallback_proc.returncode != 0:
         raise _git_failure(f"git push -u local-forge HEAD:refs/heads/{branch_name}", fallback_proc)
     fetch_proc = _run_git(repo_root, ["fetch", "local-forge"], env=env)
