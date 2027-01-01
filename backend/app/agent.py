@@ -9,6 +9,7 @@ from .config import settings
 from .db import SIBLING_READY_STATUSES, get_conn, get_project_workspace_type, utc_now
 from .git_ops import (
     DirtyWorktreeError,
+    ShippingWorktree,
     abort_merge,
     auto_commit_subtask,
     classify_empty_branch_diff,
@@ -773,6 +774,7 @@ async def _run_fresh_llm_review(
     desc: str,
     diff_text: str,
     check_results: list[dict[str, Any]],
+    *, shipping: bool = False,
 ) -> dict[str, Any]:
     """Run a fresh-context LLM review using the 'reviewing' route key."""
     checks_summary = "\n".join(
@@ -797,6 +799,12 @@ async def _run_fresh_llm_review(
         '{"passed": true/false, "summary": "brief 1-2 sentence summary", "issues": ["issue 1", ...]}. '
         "Do not include prose, explanations, or markdown code fences outside the JSON object."
     )
+
+    if shipping:
+        review_system += (
+            " For Shipping, report only unresolved actionable issues in the current diff. "
+            "Omit already fixed findings. A passing verdict requires an empty issues list."
+        )
 
     def _build_review_user_prompt(diff_limit: int) -> str:
         return (
@@ -828,6 +836,13 @@ async def _run_fresh_llm_review(
             route_key="reviewing",
             priority=Priority.HIGH,
         )
+        if shipping:
+            verdict = json.loads(extract_message_content(resp))
+            if not _is_strict_review_payload(verdict) or not all(
+                isinstance(issue, str) and issue.strip() for issue in verdict["issues"]
+            ):
+                raise ValueError("Invalid Shipping review verdict")
+            return _normalize_review_payload(verdict)
         return _parse_review_response(resp)
     except _ReviewParseError as exc:
         last_error_detail = exc.detail
@@ -853,6 +868,10 @@ async def _run_fresh_llm_review(
             target_model,
             exc,
         )
+
+    if shipping:
+        # Never convert malformed notes or reasoning into approval.
+        return {"passed": False, "summary": last_error_detail, "issues": [], "review_error": True}
 
     # Attempt 2: compact JSON repair pass if Attempt 1 yielded text/reasoning, else tighter fresh retry
     try:
@@ -1497,12 +1516,13 @@ async def ship_kanban_card(card: Any) -> None:
             await emit({"type": "inbox_updated", "data": inbox_item})
             return
 
-        repo_path = await asyncio.to_thread(ensure_parent_branch, card_id)
         root_info = await asyncio.to_thread(get_root_card, card_id)
         branch_name = root_info.get("branch_name") if root_info else None
         if not root_info or not branch_name:
             raise RuntimeError("Card has no associated git branch to ship.")
 
+        worktree = await asyncio.to_thread(ShippingWorktree, root_info, project_id)
+        repo_path = worktree.path
         base_branch = root_info.get("base_branch")
         await emit({"type": "agent_step", "data": {"card_id": card_id, "message": f"Fetching upstream for {branch_name}"}})
         upstream_ref = await asyncio.to_thread(fetch_and_detect_upstream, repo_path, base_branch)
@@ -1519,10 +1539,13 @@ async def ship_kanban_card(card: Any) -> None:
                 raise RuntimeError(f"Unresolved merge conflicts remain after agent resolution: {', '.join(remaining)}")
 
         # Pre-push QA loop: automated checks + stub scan + fresh-context LLM review
+        upstream_sha = await asyncio.to_thread(worktree.resolve_upstream, upstream_ref)
+        reviewed_head = await asyncio.to_thread(worktree.clean_head)
         max_qa_retries = 2
         for qa_attempt in range(1, max_qa_retries + 2):
             await emit({"type": "agent_step", "data": {"card_id": card_id, "message": f"Running pre-push QA ({qa_attempt}/{max_qa_retries + 1})"}})
-            branch_diff = await asyncio.to_thread(get_git_diff, repo_path, f"{upstream_ref}...HEAD")
+            await asyncio.to_thread(worktree.clean_head, reviewed_head)
+            branch_diff = await asyncio.to_thread(get_git_diff, repo_path, f"{upstream_sha}...{reviewed_head}")
             if not branch_diff:
                 if qa_attempt > 1:
                     raise RuntimeError(
@@ -1542,12 +1565,20 @@ async def ship_kanban_card(card: Any) -> None:
                     f"Branch '{branch_name}' has no committed changes relative to '{upstream_ref}'; "
                     "nothing to review or ship."
                 )
+            await asyncio.to_thread(worktree.clean_head, reviewed_head)
             check_results = await asyncio.to_thread(_run_automated_checks, repo_path)
             check_results.append(_scan_diff_for_stubs(branch_diff))
             checks_passed = all(c["passed"] for c in check_results)
-            llm_review = await _run_fresh_llm_review(card.get("title", ""), card.get("description", ""), branch_diff, check_results)
+            await asyncio.to_thread(worktree.clean_head, reviewed_head)
+            llm_review = await _run_fresh_llm_review(card.get("title", ""), card.get("description", ""), branch_diff, check_results, shipping=True)
+            await asyncio.to_thread(worktree.clean_head, reviewed_head)
             review_errored = bool(llm_review.get("review_error"))
-            qa_passed = checks_passed and llm_review["passed"] and not review_errored
+            issues = llm_review.get("issues")
+            if (not _is_strict_review_payload(llm_review) or not llm_review["summary"].strip()
+                    or not all(isinstance(i, str) and i.strip() for i in issues)
+                    or (llm_review["passed"] and issues)):
+                review_errored = True
+            qa_passed = checks_passed and not review_errored and llm_review["passed"] is True
 
             qa_report = {
                 "passed": qa_passed,
@@ -1568,6 +1599,8 @@ async def ship_kanban_card(card: Any) -> None:
                 raise RuntimeError(
                     f"Pre-push QA blocked by reviewer error: {llm_review.get('summary') or 'LLM review unavailable'}"
                 )
+            if checks_passed and not issues:
+                raise RuntimeError("Pre-push QA failed without actionable review issues.")
             if qa_attempt > max_qa_retries:
                 failed_names = ", ".join(c["name"] for c in check_results if not c["passed"]) or "LLM review"
                 raise RuntimeError(f"Pre-push QA failed after {qa_attempt} attempts ({failed_names}).")
@@ -1585,10 +1618,13 @@ async def ship_kanban_card(card: Any) -> None:
                 + (f"Failed Checks:\n{failed_checks_txt}\n\n" if failed_checks_txt else "")
                 + (f"Review Issues:\n{issues_txt}\n\n" if issues_txt else "")
             )
+            await asyncio.to_thread(worktree.clean_head, reviewed_head)
             await run_agent_turn(project_id, card_id, fix_prompt)
+            reviewed_head = await asyncio.to_thread(worktree.persist_repair, reviewed_head, upstream_sha)
 
         await emit({"type": "agent_step", "data": {"card_id": card_id, "message": f"Pushing current commits from {branch_name} to origin"}})
-        await asyncio.to_thread(push_branch_to_origin, repo_path, branch_name)
+        await asyncio.to_thread(worktree.clean_head, reviewed_head)
+        await asyncio.to_thread(push_branch_to_origin, repo_path, branch_name, revision=reviewed_head)
 
         now = utc_now()
         shipped_children: list[int] = []
